@@ -35,20 +35,50 @@ func queueHandler(db *sql.DB) http.HandlerFunc {
 
 func createOrderHandler(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		_, err := db.Exec(`
+		tx, err := db.Begin()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		defer tx.Rollback()
+
+		var remaining int
+		err = tx.QueryRow(`
+			SELECT remaining_tickets
+			FROM activities
+			WHERE id = 1
+			FOR UPDATE
+		`).Scan(&remaining)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+
+		if remaining <= 0 {
+			http.Error(w, "sold out", 409)
+			return
+		}
+
+		_, err = tx.Exec(`
 			UPDATE activities
 			SET remaining_tickets = remaining_tickets - 1
-			WHERE id = 1 AND remaining_tickets > 0
+			WHERE id = 1
 		`)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
 
-		_, err = db.Exec(`
-			INSERT INTO orders (activity_id, status, created_at)
-			VALUES (1, 'pending', NOW())
+		_, err = tx.Exec(`
+			INSERT INTO orders (activity_id, status)
+			VALUES (1, 'pending')
 		`)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+
+		err = tx.Commit()
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
