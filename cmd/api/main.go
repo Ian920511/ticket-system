@@ -22,8 +22,8 @@ func queueHandler(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := uuid.New().String()
 
-		_, err := db.Exec(`INSERT INTO queue_tokens (id, event_id, position, expires_at)
-		VALUES ($1, 1, 1, NOW() + INTERVAL '5 minutes')`, token)
+		_, err := db.Exec(`INSERT INTO queue_tokens (id, activity_id, position, expires_at)
+			VALUES ($1, 1, 1, NOW() + INTERVAL '5 minutes')`, token)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
@@ -36,7 +36,7 @@ func queueHandler(db *sql.DB) http.HandlerFunc {
 func createOrderHandler(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		_, err := db.Exec(`
-			UPDATE events
+			UPDATE activities
 			SET remaining_tickets = remaining_tickets - 1
 			WHERE id = 1 AND remaining_tickets > 0
 		`)
@@ -46,7 +46,7 @@ func createOrderHandler(db *sql.DB) http.HandlerFunc {
 		}
 
 		_, err = db.Exec(`
-			INSERT INTO orders (event_id, status, created_at)
+			INSERT INTO orders (activity_id, status, created_at)
 			VALUES (1, 'pending', NOW())
 		`)
 		if err != nil {
