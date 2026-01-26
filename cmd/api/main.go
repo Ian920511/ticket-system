@@ -1,0 +1,70 @@
+package main
+
+import (
+	"database/sql"
+	"log"
+	"net/http"
+	"os"
+
+	"github.com/google/uuid"
+	_ "github.com/lib/pq"
+)
+
+func mustConnectDB() *sql.DB {
+	db, err := sql.Open("postgres", os.Getenv("DATABASE_URL"))
+	if err != nil {
+		panic(err)
+	}
+	return db
+}
+
+func queueHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token := uuid.New().String()
+
+		_, err := db.Exec(`INSERT INTO queue_tokens (id, event_id, position, expires_at)
+		VALUES ($1, 1, 1, NOW() + INTERVAL '5 minutes')`, token)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+
+		w.Write([]byte(token))
+	}
+}
+
+func createOrderHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, err := db.Exec(`
+			UPDATE events
+			SET remaining_tickets = remaining_tickets - 1
+			WHERE id = 1 AND remaining_tickets > 0
+		`)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+
+		_, err = db.Exec(`
+			INSERT INTO orders (event_id, status, created_at)
+			VALUES (1, 'pending', NOW())
+		`)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+
+		w.Write([]byte("ok"))
+	}
+}
+
+func main() {
+	db := mustConnectDB()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/queue", queueHandler(db))
+	mux.HandleFunc("/orders", createOrderHandler(db))
+
+	log.Println("listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
