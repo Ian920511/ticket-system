@@ -6,9 +6,13 @@ import (
 	"net/http"
 	"os"
 
+	"ticket-system/internal/queue"
+
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
 )
+
+var limiter = queue.NewLimiter(5)
 
 func mustConnectDB() *sql.DB {
 	db, err := sql.Open("postgres", os.Getenv("DATABASE_URL"))
@@ -33,8 +37,14 @@ func queueHandler(db *sql.DB) http.HandlerFunc {
 	}
 }
 
-func createOrderHandler(db *sql.DB) http.HandlerFunc {
+func createOrderHandler(db *sql.DB, limiter *queue.Limiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !limiter.TryEnter() {
+			http.Error(w, "too many requests", 429)
+			return
+		}
+		defer limiter.Leave()
+
 		result, err := db.Exec(`
 			UPDATE activities
 			SET remaining_tickets = remaining_tickets - 1
@@ -74,7 +84,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/queue", queueHandler(db))
-	mux.HandleFunc("/orders", createOrderHandler(db))
+	mux.HandleFunc("/orders", createOrderHandler(db, limiter))
 
 	log.Println("listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", mux))

@@ -45,3 +45,53 @@ to determine success.
 **Trade-off**
 - Requires careful handling of update results
 - Inventory update and order creation are no longer in a single transaction
+
+## Decision 3: Introduce Queue as a System Boundary
+
+### Problem
+
+Even with optimistic locking, the database remains the final choke point
+under high concurrency. Sudden traffic spikes can cause unpredictable
+latency and degraded user experience.
+
+### Decision
+
+Introduce a queue in front of order creation to regulate request flow.
+Only a limited number of requests are allowed to proceed to inventory
+deduction at any given time.
+
+### Rationale
+
+- Protect the database from sudden traffic spikes
+- Provide predictable user experience (explicit waiting)
+- Enable backpressure and traffic shaping at the system level
+
+### Trade-off
+
+- Increased system complexity
+- Additional latency for queued users
+- Requires state management for queue positions
+
+## Decision 4: Introduce In-Memory Queue Gate
+
+### Problem
+
+Even with optimistic locking, high concurrency causes unpredictable
+latency and excessive pressure on the database.
+
+### Decision
+
+Introduce a minimal in-memory queue gate that limits the number of
+concurrent requests allowed to enter the order creation flow.
+
+### Rationale
+
+- Protect the database from sudden traffic spikes
+- Reduce tail latency by limiting contention
+- Keep implementation minimal to validate architectural value
+
+### Trade-off
+
+- Queue state is lost on process restart
+- No fairness guarantees beyond basic FIFO
+- Single-node only
