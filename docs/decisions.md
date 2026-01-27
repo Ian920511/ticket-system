@@ -95,3 +95,27 @@ concurrent requests allowed to enter the order creation flow.
 - Queue state is lost on process restart
 - No fairness guarantees beyond basic FIFO
 - Single-node only
+
+## Decision 5: Abstract Queue Behind Interface
+
+### Problem
+
+The initial in-memory queue implementation is tightly coupled to the
+application, making it difficult to evolve toward Redis or message queues.
+
+### Decision
+
+Introduce a minimal queue interface (`Gate`) that abstracts the queue
+behavior. The application depends only on the interface, not the concrete
+implementation.
+
+### Rationale
+
+- Enables future replacement with Redis / Kafka without touching business logic
+- Keeps current implementation simple
+- Establishes clear system boundary
+
+### Trade-off
+
+- Slight increase in abstraction complexity
+- Interface may need evolution as queue semantics grow

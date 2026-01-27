@@ -12,8 +12,6 @@ import (
 	_ "github.com/lib/pq"
 )
 
-var limiter = queue.NewLimiter(5)
-
 func mustConnectDB() *sql.DB {
 	db, err := sql.Open("postgres", os.Getenv("DATABASE_URL"))
 	if err != nil {
@@ -37,13 +35,13 @@ func queueHandler(db *sql.DB) http.HandlerFunc {
 	}
 }
 
-func createOrderHandler(db *sql.DB, limiter *queue.Limiter) http.HandlerFunc {
+func createOrderHandler(db *sql.DB, gate queue.Gate) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !limiter.TryEnter() {
+		if !gate.TryEnter() {
 			http.Error(w, "too many requests", 429)
 			return
 		}
-		defer limiter.Leave()
+		defer gate.Leave()
 
 		result, err := db.Exec(`
 			UPDATE activities
@@ -82,9 +80,12 @@ func createOrderHandler(db *sql.DB, limiter *queue.Limiter) http.HandlerFunc {
 func main() {
 	db := mustConnectDB()
 
+	var gate queue.Gate
+	gate = queue.NewInMemoryGate(5)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/queue", queueHandler(db))
-	mux.HandleFunc("/orders", createOrderHandler(db, limiter))
+	mux.HandleFunc("/orders", createOrderHandler(db, gate))
 
 	log.Println("listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", mux))

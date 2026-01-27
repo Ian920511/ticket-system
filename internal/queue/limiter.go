@@ -2,35 +2,35 @@ package queue
 
 import "sync"
 
-type Limiter struct {
+type InMemoryGate struct {
 	capacity int
 	current  int
 	mutex    sync.Mutex
 }
 
-func NewLimiter(capacity int) *Limiter {
-	return &Limiter{
+func NewInMemoryGate(capacity int) *InMemoryGate {
+	return &InMemoryGate{
 		capacity: capacity,
 	}
 }
 
-func (l *Limiter) TryEnter() bool {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
+func (g *InMemoryGate) TryEnter() bool {
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
 
-	if l.current >= l.capacity {
+	if g.current >= g.capacity {
 		return false
 	}
 
-	l.current++
+	g.current++
 	return true
 }
 
-func (l *Limiter) Leave() {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
+func (g *InMemoryGate) Leave() {
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
 
-	if l.current > 0 {
-		l.current--
+	if g.current > 0 {
+		g.current--
 	}
 }
