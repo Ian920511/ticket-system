@@ -119,3 +119,26 @@ implementation.
 
 - Slight increase in abstraction complexity
 - Interface may need evolution as queue semantics grow
+
+## Decision 6: Database Constraint as Final Safety Net
+
+### Problem
+
+Application-level safeguards (locking, queue, optimistic concurrency)
+can be bypassed or broken due to bugs, refactors, or unexpected execution paths.
+
+### Decision
+
+Add a database-level CHECK constraint to ensure that
+`remaining_tickets` never becomes negative.
+
+### Rationale
+
+- Enforce business invariant at the lowest possible layer
+- Fail fast and loudly if application logic is violated
+- Provide a final line of defense against overselling
+
+### Trade-off
+
+- Constraint violations surface as database errors
+- Requires proper error handling and observability
