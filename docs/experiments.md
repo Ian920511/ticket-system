@@ -53,3 +53,46 @@ except for the locking strategy.
   under the same workload.
 - The performance gap widens as concurrency increases, indicating that
   optimistic locking scales better for high-demand activities.
+
+---
+
+## Experiment: Queue vs No Queue
+
+### Setup
+- Same optimistic locking logic
+- Same database and hardware
+- Difference: in-memory queue gate enabled or disabled
+
+### Results
+
+| Mode     | RPS   | Avg Latency | P95 Latency |
+|----------|-------|-------------|-------------|
+| No Queue | 3621  | 40.8ms      | 195.3ms     |
+| Queue    | 41720 |  3.9ms      | 11.3ms      |
+
+### Observation
+
+- Without a queue, high concurrency causes significant tail latency,
+  with P95 latency reaching nearly 200ms, indicating severe contention
+  at the database layer.
+
+- With a queue gate enabled, the system rapidly rejects excess requests,
+  resulting in substantially lower average and tail latency for accepted
+  requests.
+
+- Although overall throughput (RPS) appears higher with the queue enabled,
+  this is primarily due to fast rejection of excess requests rather than
+  increased processing capacity.
+
+- The queue effectively protects the database by smoothing traffic spikes
+  and preventing resource saturation.
+
+### Conclusion
+
+Introducing a queue gate does not increase the system’s absolute processing
+capacity. Instead, it stabilizes performance by limiting the number of
+concurrent requests allowed to enter the critical section.
+
+This trade-off sacrifices immediate acceptance of all requests in favor of
+predictable latency, controlled database load, and improved system stability
+under high concurrency.
