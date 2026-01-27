@@ -29,3 +29,27 @@ a database transaction with row-level locking:
 Result:
 - No oversell under any tested concurrency
 - Orders count never exceeds total tickets
+
+## Decision: Remove Row Lock, Use Conditional Update
+
+To reduce lock contention while preserving correctness, the row-level lock
+(`SELECT ... FOR UPDATE`) was removed.
+
+Instead, inventory decrement is done via a conditional UPDATE:
+
+- UPDATE activities SET remaining_tickets = remaining_tickets - 1
+  WHERE remaining_tickets > 0
+- Check affected rows to determine success
+
+Only requests that successfully decrement inventory are allowed to create orders.
+
+### Result
+
+- No oversell under high concurrency
+- Reduced lock contention compared to row-level locking
+- Correctness preserved at the database write boundary
+
+### Trade-off
+
+- Requires careful handling of affected rows
+- Order creation and inventory update are no longer in a single transaction
