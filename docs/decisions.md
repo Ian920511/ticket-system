@@ -46,6 +46,8 @@ to determine success.
 - Requires careful handling of update results
 - Inventory update and order creation are no longer in a single transaction
 
+---
+
 ## Decision 3: Introduce Queue as a System Boundary
 
 ### Problem
@@ -72,6 +74,8 @@ deduction at any given time.
 - Additional latency for queued users
 - Requires state management for queue positions
 
+---
+
 ## Decision 4: Introduce In-Memory Queue Gate
 
 ### Problem
@@ -95,6 +99,8 @@ concurrent requests allowed to enter the order creation flow.
 - Queue state is lost on process restart
 - No fairness guarantees beyond basic FIFO
 - Single-node only
+
+---
 
 ## Decision 5: Abstract Queue Behind Interface
 
@@ -120,6 +126,8 @@ implementation.
 - Slight increase in abstraction complexity
 - Interface may need evolution as queue semantics grow
 
+---
+
 ## Decision 6: Database Constraint as Final Safety Net
 
 ### Problem
@@ -142,3 +150,39 @@ Add a database-level CHECK constraint to ensure that
 
 - Constraint violations surface as database errors
 - Requires proper error handling and observability
+
+---
+
+## Decision 7: Map Expected Failures to Business Responses
+
+Constraint violations and optimistic update failures are expected outcomes
+under high concurrency and should be treated as business results rather than
+system errors.
+
+The application explicitly maps these cases to appropriate HTTP status codes
+(e.g. 409, 429), reserving 500-level responses for true system failures.
+
+---
+
+## Decision 8: Bounded Retry for Contention Failures
+
+### Problem
+
+Under optimistic concurrency and queue gating, some valid purchase
+opportunities are lost due to transient contention.
+
+### Decision
+
+Introduce a bounded server-side retry mechanism for retryable failures
+(e.g. optimistic update conflicts), with limited attempts and delay.
+
+### Rationale
+
+- Improve ticket utilization without sacrificing system stability
+- Avoid infinite retry loops and thundering herd problems
+- Keep retry logic close to business rules
+
+### Trade-off
+
+- Slightly increased latency for retried requests
+- Requires careful classification of retryable errors
