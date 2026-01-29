@@ -186,3 +186,45 @@ Introduce a bounded server-side retry mechanism for retryable failures
 
 - Slightly increased latency for retried requests
 - Requires careful classification of retryable errors
+
+---
+
+## Decision 9: Retry Inside Queue Gate Reduces Completion Rate
+
+### Context
+
+After introducing a queue gate to limit concurrent access to the database,
+a bounded retry mechanism was added to improve ticket utilization under
+optimistic concurrency control.
+
+### Observation
+
+Under high concurrency, enabling retries inside the queue gate resulted in
+unstable and often lower ticket completion rates. In some cases, fewer tickets
+were sold compared to a configuration without retries.
+
+### Root Cause
+
+Retries were executed while holding a queue gate slot. Requests that failed
+due to optimistic contention remained inside the gate during retry delays,
+effectively blocking new requests from entering.
+
+As a result:
+- Failed requests occupied limited gate capacity for extended periods
+- New requests were rejected before having a chance to compete
+- Remaining inventory could not be fully utilized despite availability
+
+### Decision
+
+Retries are not used to compete for scarce shared resources while holding
+queue capacity. Retrying contention failures inside the gate is explicitly
+avoided.
+
+Retry mechanisms are reserved for transient system failures and are executed
+outside of critical sections.
+
+### Implication
+
+Improving ticket completion rate under high contention requires explicit
+reservation semantics rather than retries. Queue gating and retry serve
+different purposes and must not be conflated.
