@@ -12,7 +12,6 @@ import (
 	httpHandler "ticket-system/internal/http"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
-	"ticket-system/internal/retry"
 	"ticket-system/internal/service"
 )
 
@@ -46,16 +45,12 @@ func main() {
 	orderRepo := repository.NewOrderRepo(db)
 
 	// --- Queue ---
-	gate := queue.NewInMemoryGate(5)
-
-	// --- Retry Policy ---
-	retryPolicy := retry.Default()
+	queue := queue.NewFIFOQueue()
 
 	// --- Services ---
 	orderService := service.NewOrderService(
 		orderRepo,
-		gate,
-		retryPolicy,
+		queue,
 	)
 
 	// --- HTTP Handlers ---

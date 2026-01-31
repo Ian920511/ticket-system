@@ -1,6 +1,9 @@
 package queue
 
-type Gate interface {
-	TryEnter() bool
-	Leave()
+type Token string
+
+type Queue interface {
+	Enqueue() (Token, error)
+	WaitTurn(token Token) error
+	Leave(token Token)
 }
