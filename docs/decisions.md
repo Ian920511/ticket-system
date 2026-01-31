@@ -228,3 +228,101 @@ outside of critical sections.
 Improving ticket completion rate under high contention requires explicit
 reservation semantics rather than retries. Queue gating and retry serve
 different purposes and must not be conflated.
+
+---
+
+## Decision 10: Introduce FIFO Queue for Fair Admission
+
+### Problem
+
+The existing concurrency gate limits simultaneous access to the database but
+does not provide ordering or fairness guarantees. Under high contention, earlier
+requests may repeatedly lose to later ones, resulting in unpredictable outcomes
+and poor user experience.
+
+Retry-based approaches were evaluated but found insufficient to provide fairness
+or deterministic progress.
+
+### Decision
+
+Introduce a FIFO (First-In-First-Out) in-memory queue to explicitly order
+requests before attempting inventory allocation.
+
+Only the request at the head of the queue is allowed to proceed to the purchase
+attempt, ensuring fair admission based on arrival order.
+
+### Rationale
+
+- Fairness requires explicit ordering, which cannot be achieved through retries
+  or concurrency limits alone.
+- A FIFO queue provides deterministic progress guarantees: every enqueued request
+  will eventually be served or explicitly rejected.
+- An in-memory implementation allows focusing on allocation semantics without
+  introducing distributed system complexity.
+
+### Trade-offs
+
+- Queue state is lost on process restart.
+- The queue is currently unbounded and relies on external admission control
+  to prevent resource exhaustion.
+- Fairness guarantees are limited to a single process and do not extend across
+  multiple nodes.
+
+### Future Considerations
+
+In production scenarios, the FIFO queue must be combined with explicit admission
+control (bounded queue or rate limiting) and potentially externalized to a shared
+store (e.g., Redis) to support multi-node deployments.
+
+---
+
+## Decision 11: Bound FIFO Queue with Explicit Admission Control
+
+### Context
+
+After introducing an in-memory FIFO queue to provide fair admission under
+high contention, the queue is initially implemented as unbounded to validate
+ordering and allocation semantics.
+
+However, an unbounded queue is not suitable for production environments due
+to resource exhaustion risks and unbounded waiting times.
+
+### Problem
+
+An unbounded FIFO queue allows all incoming requests to enqueue, which can
+lead to excessive memory usage, long wait times, and client timeouts under
+traffic spikes or abusive patterns.
+
+Fairness alone is insufficient if the system cannot protect itself from
+overload.
+
+### Decision
+
+Introduce an explicit upper bound on the FIFO queue size and reject new
+requests once the queue reaches capacity.
+
+Requests rejected due to a full queue are immediately failed rather than
+displacing or reordering existing queued requests.
+
+### Rationale
+
+- Bounding the queue protects system resources and prevents memory exhaustion.
+- Rejecting new requests preserves fairness guarantees for already queued
+  requests.
+- Explicit admission control separates system protection concerns from
+  allocation semantics.
+- This aligns the queue behavior with production-grade traffic management
+  practices.
+
+### Trade-offs
+
+- Some requests will be rejected even though inventory may still be available.
+- Clients may need to retry or surface back-pressure to users.
+- Queue capacity selection requires tuning based on traffic patterns and
+  latency targets.
+
+### Outcome
+
+The system achieves a balance between fairness and stability by combining
+FIFO ordering with bounded admission control, clearly separating resource
+protection from allocation guarantees.

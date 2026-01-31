@@ -9,14 +9,17 @@ import (
 )
 
 type queue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []Token
-	closed bool
+	mu      sync.Mutex
+	cond    *sync.Cond
+	queue   []Token
+	closed  bool
+	maxSize int
 }
 
-func NewFIFOQueue() Queue {
-	q := &queue{}
+func NewFIFOQueue(maxSize int) Queue {
+	q := &queue{
+		maxSize: maxSize,
+	}
 	q.cond = sync.NewCond(&q.mu)
 	return q
 }
@@ -27,6 +30,10 @@ func (q *queue) Enqueue() (Token, error) {
 
 	if q.closed {
 		return "", appErr.ErrQueueClosed
+	}
+
+	if q.maxSize > 0 && len(q.queue) >= q.maxSize {
+		return "", appErr.ErrQueueFull
 	}
 
 	token := Token(uuid.NewString())
