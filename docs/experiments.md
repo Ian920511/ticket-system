@@ -96,3 +96,64 @@ concurrent requests allowed to enter the critical section.
 This trade-off sacrifices immediate acceptance of all requests in favor of
 predictable latency, controlled database load, and improved system stability
 under high concurrency.
+
+---
+
+## Experiment: Bounded vs Unbounded FIFO Queue
+
+### Setup
+- Same optimistic locking logic
+- Same database and hardware
+- Same FIFO queue implementation
+- Difference: queue admission control
+  - Unbounded FIFO queue
+  - Bounded FIFO queue (size = 1000)
+- Load test: 100,000 requests, concurrency = 2,000
+
+### Results
+
+#### Throughput & Latency
+
+| Mode        | RPS    | Avg Latency | P95 Latency | P99 Latency |
+|-------------|--------|-------------|-------------|-------------|
+| Unbounded   | 1079   | 1.84s       | 1.997s      | 2.338s      |
+| Bounded     | 3812   | 244ms       | 577ms       | 601ms       |
+
+#### Response Distribution
+
+| Mode      | 200 | 409 | 429 | 500 |
+|-----------|-----|-----|-----|-----|
+| Unbounded | 100 | 99,900 | 0 | 0 |
+| Bounded   | 100 | 45,404 | 54,496 | 0 |
+
+### Observation
+
+- In the unbounded FIFO queue configuration, all requests were allowed to
+  enqueue, resulting in extremely long wait times. Tail latency exceeded
+  2 seconds for a significant portion of requests, indicating unbounded
+  queuing delay rather than database contention.
+
+- The bounded FIFO queue introduced explicit admission control. Once the
+  queue reached capacity, excess requests were immediately rejected with
+  HTTP 429, preventing further growth of waiting time.
+
+- Although both configurations successfully completed the same number of
+  orders (100), their system behavior differed significantly:
+  - The unbounded queue preserved fairness but allowed latency to grow
+    without bound.
+  - The bounded queue sacrificed acceptance of all requests in exchange
+    for predictable latency and system stability.
+
+- The higher RPS observed in the bounded queue configuration is primarily
+  due to fast rejection of excess requests rather than increased processing
+  capacity.
+
+### Conclusion
+
+Bounding the FIFO queue does not increase the system’s absolute ability to
+process orders. Instead, it introduces explicit back-pressure that limits
+waiting time, protects system resources, and produces predictable tail
+latency under extreme load.
+
+This experiment demonstrates that fairness mechanisms must be paired with
+admission control to be viable in production systems.
