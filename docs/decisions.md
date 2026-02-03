@@ -326,3 +326,63 @@ displacing or reordering existing queued requests.
 The system achieves a balance between fairness and stability by combining
 FIFO ordering with bounded admission control, clearly separating resource
 protection from allocation guarantees.
+
+---
+
+## Decision 12: Make FIFO Queue Context-Aware to Prevent Dead Tokens
+
+### Context
+
+After introducing a FIFO queue to provide fair admission and bounding it with
+explicit admission control, the queue relies on blocking waits to preserve
+ordering.
+
+However, the queue operates within an HTTP request lifecycle, where clients
+may disconnect, timeout, or abandon requests at any time.
+
+### Problem
+
+A blocking FIFO queue assumes that every enqueued request will eventually
+complete its critical section and explicitly leave the queue.
+
+In practice, HTTP clients may disconnect before their turn is reached. If such
+a request remains at the head of the queue, it permanently blocks all subsequent
+requests, resulting in a head-of-line deadlock.
+
+The queue has no intrinsic way to detect abandoned requests without external
+signals.
+
+### Decision
+
+Make the FIFO queue context-aware by associating each queue entry with the
+request context.
+
+If the request context is canceled (e.g., client disconnects or times out),
+the corresponding queue token is automatically removed, allowing the next
+request to proceed.
+
+### Rationale
+
+- HTTP request lifecycles are inherently unreliable and cannot be assumed to
+  complete normally.
+- Context cancellation provides a standard, explicit signal for request
+  abandonment in Go.
+- Integrating context awareness into the queue prevents head-of-line blocking
+  without introducing time-based heuristics or retry logic.
+- This preserves fairness guarantees while ensuring liveness of the queue.
+
+### Trade-offs
+
+- Queue logic becomes more complex due to the need to handle asynchronous
+  cancellation.
+- Removal of a token from the middle of the queue slightly weakens strict FIFO
+  guarantees, but only in cases where the request has already been abandoned.
+- Context cancellation does not address long-running or stalled handlers that
+  remain active but unresponsive.
+
+### Outcome
+
+The queue guarantees progress even under client disconnects or timeouts,
+preventing dead tokens from permanently blocking the system while maintaining
+fair admission semantics for active requests.
+

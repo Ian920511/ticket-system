@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"context"
 	"sync"
 
 	appErr "ticket-system/internal/errors"
@@ -24,7 +25,7 @@ func NewFIFOQueue(maxSize int) Queue {
 	return q
 }
 
-func (q *queue) Enqueue() (Token, error) {
+func (q *queue) Enqueue(ctx context.Context) (Token, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -38,10 +39,17 @@ func (q *queue) Enqueue() (Token, error) {
 
 	token := Token(uuid.NewString())
 	q.queue = append(q.queue, token)
+
+	go func() {
+		<-ctx.Done()
+		q.Leave(token)
+	}()
+
+	q.cond.Broadcast()
 	return token, nil
 }
 
-func (q *queue) WaitTurn(token Token) error {
+func (q *queue) WaitTurn(ctx context.Context, token Token) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -54,7 +62,13 @@ func (q *queue) WaitTurn(token Token) error {
 			return nil
 		}
 
-		q.cond.Wait()
+		select {
+		case <-ctx.Done():
+			q.Leave(token)
+			return ctx.Err()
+		default:
+			q.cond.Wait()
+		}
 	}
 }
 
@@ -66,8 +80,11 @@ func (q *queue) Leave(token Token) {
 		return
 	}
 
-	if q.queue[0] == token {
-		q.queue = q.queue[1:]
-		q.cond.Broadcast()
+	for i, t := range q.queue {
+		if t == token {
+			q.queue = append(q.queue[:i], q.queue[i+1:]...)
+			q.cond.Broadcast()
+			return
+		}
 	}
 }

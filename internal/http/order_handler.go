@@ -18,7 +18,7 @@ func NewOrderHandler(svc *service.OrderService) *OrderHandler {
 func (h *OrderHandler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 	activityID := 1
 
-	err := h.svc.CreateOrder(activityID)
+	err := h.svc.CreateOrder(r.Context(), activityID)
 
 	switch err {
 	case nil:

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
 )
@@ -20,13 +21,13 @@ func NewOrderService(
 	}
 }
 
-func (s *OrderService) CreateOrder(activityID int) error {
-	token, err := s.queue.Enqueue()
+func (s *OrderService) CreateOrder(ctx context.Context, activityID int) error {
+	token, err := s.queue.Enqueue(ctx)
 	if err != nil {
 		return err
 	}
 
-	if err := s.queue.WaitTurn(token); err != nil {
+	if err := s.queue.WaitTurn(ctx, token); err != nil {
 		return err
 	}
 
