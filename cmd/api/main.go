@@ -45,7 +45,7 @@ func main() {
 	orderRepo := repository.NewOrderRepo(db)
 
 	// --- Queue ---
-	queue := queue.NewFIFOQueue(1000)
+	queue := queue.NewFIFOQueue(1000, 10*time.Second)
 
 	// --- Services ---
 	orderService := service.NewOrderService(

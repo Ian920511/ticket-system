@@ -24,6 +24,8 @@ func (h *OrderHandler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 	case nil:
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("ok"))
+	case appErr.ErrQueueTimeout:
+		http.Error(w, "queue timeout", http.StatusRequestTimeout)
 	case appErr.ErrQueueFull:
 		http.Error(w, "queue full", http.StatusTooManyRequests)
 	case appErr.ErrSoldOut, appErr.ErrRetryExceed:

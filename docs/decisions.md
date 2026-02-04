@@ -386,3 +386,54 @@ The queue guarantees progress even under client disconnects or timeouts,
 preventing dead tokens from permanently blocking the system while maintaining
 fair admission semantics for active requests.
 
+---
+
+## Decision 13: Introduce Queue-Level Abandon Timeout
+
+### Context
+
+The FIFO queue is context-aware and removes entries when a client disconnects
+or explicitly cancels the request.
+
+However, requests may remain active while waiting in the queue for an
+unacceptably long duration due to high contention or slow processing ahead
+in the queue.
+
+### Problem
+
+A request that remains connected but waits excessively long in the queue
+provides no meaningful value to the user and consumes system resources.
+
+Relying solely on client-side timeouts or retries couples queue liveness to
+external behavior and leads to unpredictable load patterns.
+
+### Decision
+
+Introduce a queue-level abandon timeout that limits the maximum time a request
+is allowed to wait in the queue.
+
+If a request does not reach the head of the queue within the configured timeout,
+it is automatically removed and failed.
+
+### Rationale
+
+- Waiting indefinitely in a queue does not improve user experience.
+- Queue-level timeout provides an explicit upper bound on waiting time,
+  independent of client behavior.
+- Abandoning stale requests preserves queue liveness and protects system
+  capacity under sustained contention.
+- This keeps retry behavior outside of the queue, avoiding retry-based
+  fairness issues.
+
+### Trade-offs
+
+- Some requests may be abandoned even though inventory is still available.
+- Timeout values require tuning based on expected load and SLA targets.
+- Removing queued requests weakens strict FIFO ordering, but only for requests
+  that exceed acceptable waiting time.
+
+### Outcome
+
+The queue maintains forward progress and bounded waiting time, ensuring that
+active requests are either served promptly or explicitly abandoned rather than
+waiting indefinitely.
