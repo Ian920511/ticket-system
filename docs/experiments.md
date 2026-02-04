@@ -157,3 +157,73 @@ latency under extreme load.
 
 This experiment demonstrates that fairness mechanisms must be paired with
 admission control to be viable in production systems.
+
+---
+
+## Experiment: Queue-Level Timeout (Abandon)
+
+### Setup
+- FIFO queue with explicit admission control
+- Queue size: small (intentionally constrained)
+- Queue-level timeout enabled
+- Timeout value: ~500ms
+- Same optimistic locking logic
+- Same database and hardware
+- Load test: 20 requests, concurrency = 20
+
+### Results
+
+#### Summary
+
+| Metric            | Value        |
+|-------------------|--------------|
+| Total Requests    | 20           |
+| Total Duration    | 0.63s        |
+| Requests / sec    | 31.85        |
+| Avg Latency       | 125.7ms      |
+| Slowest Request   | 627.6ms      |
+| Fastest Request   | 3.3ms        |
+
+#### Status Code Distribution
+
+| Status | Count | Meaning                         |
+|-------:|------:|---------------------------------|
+| 200    | 2     | Order successfully created      |
+| 408    | 3     | Queue wait timeout (abandoned)  |
+| 429    | 15    | Queue full (admission rejected) |
+
+#### Latency Distribution
+
+| Percentile | Latency |
+|-----------:|---------|
+| P50        | 3.6ms   |
+| P75        | 318ms   |
+| P90        | 505ms   |
+| P95        | 628ms   |
+
+### Observation
+
+- Only a small number of requests were able to enter and progress through the
+  queue, resulting in two successful order creations (HTTP 200).
+- The majority of requests were rejected early with HTTP 429, indicating that
+  admission control was effective in preventing queue overload.
+- Three requests waited in the queue but exceeded the configured queue-level
+  timeout and were explicitly abandoned with HTTP 408.
+- Tail latency is tightly bounded by the queue timeout value, with P95 latency
+  closely matching the configured timeout.
+- Requests that did not enter the queue completed extremely quickly, as shown
+  by the low median latency (P50 ≈ 3.6ms).
+
+### Conclusion
+
+This experiment demonstrates that queue-level timeout effectively converts
+unbounded waiting into explicit failure.
+
+Rather than allowing requests to accumulate and wait indefinitely, the system
+either serves requests promptly or abandons them once the waiting time exceeds
+the defined SLA. This keeps tail latency predictable and prevents slow or stalled
+requests from degrading overall system behavior.
+
+Queue-level timeout complements admission control by bounding waiting time,
+making latency an explicit and controllable system property rather than an
+emergent side effect under load.
