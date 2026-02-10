@@ -437,3 +437,123 @@ it is automatically removed and failed.
 The queue maintains forward progress and bounded waiting time, ensuring that
 active requests are either served promptly or explicitly abandoned rather than
 waiting indefinitely.
+
+---
+
+## Decision 14: Finalize Transactional Confirm Flow
+
+### Context
+
+The system initially implemented ticket purchasing as a single-step flow where
+queue admission, inventory deduction, and order creation were tightly coupled.
+
+As the system evolved to include queue-based admission control and reservation
+leases, the confirm stage became the critical point where inventory correctness
+must be strictly guaranteed under high concurrency.
+
+The confirm flow is the only place where tickets are actually consumed and
+therefore must be robust against race conditions, retries, and partial failures.
+
+### Problem
+
+The original purchase flow mixed multiple responsibilities into a single
+request:
+
+- Admission control (queue)
+- Inventory mutation
+- Order creation
+
+This coupling made it difficult to:
+
+- Reason about inventory correctness under concurrent access
+- Guarantee idempotency when clients retried requests
+- Ensure that failed confirmations left no partial or inconsistent state
+- Clearly separate “intent to purchase” from “purchase confirmed”
+
+Without a well-defined confirm boundary, correctness relied on implicit behavior
+and was hard to validate independently.
+
+### Original Flow
+
+Client
+→ POST /orders
+→ Queue admission
+→ Deduct inventory
+→ Create order
+
+Characteristics of the original flow:
+
+- Inventory was deducted during the initial request.
+- Admission, mutation, and persistence occurred in a single step.
+- Failures during the request could partially affect inventory.
+- Correctness under concurrency was difficult to validate explicitly.
+
+### Decision
+
+Split the purchase process into two explicit phases:
+
+1. A **reservation phase** that grants a temporary lease without mutating
+   inventory.
+2. A **confirm phase** that atomically consumes inventory and creates an order.
+
+All inventory deduction and order creation are moved into the confirm phase and
+executed within a single database transaction.
+
+The confirm flow becomes the only point where inventory is mutated.
+
+### New Flow
+
+Client
+→ POST /orders
+→ Queue admission
+→ Create reservation (lease, no inventory change)
+
+Client
+→ POST /reservations/{id}/confirm
+→ Begin transaction
+→ Validate reservation (active, not expired)
+→ Deduct inventory (remaining_tickets > 0)
+→ Create order (idempotent)
+→ Commit
+
+Characteristics of the new flow:
+
+- Inventory is mutated exactly once and only during confirmation.
+- Reservation confirmation is transactional and idempotent.
+- Concurrent confirmations are serialized at the inventory row level.
+- Failed confirmations leave no residual state.
+
+### Rationale
+
+Separating reservation and confirmation clarifies system semantics and isolates
+inventory mutation into a single, well-defined boundary.
+
+This design allows:
+
+- Explicit validation of correctness under concurrent confirmation.
+- Safe retries without risk of double deduction.
+- Clear reasoning about system behavior during failures or timeouts.
+- Independent evolution of admission control and inventory logic.
+
+The confirm flow now mirrors established reservation-based ticketing systems.
+
+### Trade-offs
+
+- Requires an additional client interaction to confirm a reservation.
+- Reservations may expire unused, temporarily reducing apparent availability.
+- Slightly increased implementation complexity due to a multi-phase flow.
+
+### Outcome
+
+The confirm flow is now the single authoritative point where tickets are
+consumed.
+
+Correctness under concurrency has been explicitly validated:
+
+- Inventory never drops below zero.
+- Orders are created at most once per reservation.
+- Expired or invalid reservations are rejected consistently.
+- Failed confirmations do not leave partial or inconsistent data.
+
+This establishes a stable foundation for future extensions such as reservation
+cleanup, lease renewal, or heartbeat-based reservation management.

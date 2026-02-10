@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	_ "github.com/lib/pq"
 
 	httpHandler "ticket-system/internal/http"
@@ -42,26 +43,37 @@ func main() {
 	db := mustConnectDB()
 
 	// --- Repositories ---
-	orderRepo := repository.NewOrderRepo(db)
-
+	// orderRepo := repository.NewOrderRepo(db)
+	reservationRepo := repository.NewReservationRepo(db)
 	// --- Queue ---
-	queue := queue.NewFIFOQueue(1000, 10*time.Second)
+	queueSize := 1000
+	queueTimeout := 500 * time.Millisecond
+	queue := queue.NewFIFOQueue(queueSize, queueTimeout)
 
 	// --- Services ---
 	orderService := service.NewOrderService(
-		orderRepo,
+		// orderRepo,
 		queue,
+		reservationRepo,
+		5*time.Second,
+	)
+
+	reservationService := service.NewReservationService(
+		reservationRepo,
 	)
 
 	// --- HTTP Handlers ---
 	orderHandler := httpHandler.NewOrderHandler(orderService)
+	reservationHandler := httpHandler.NewReservationHandler(reservationService)
 
 	// --- Router ---
-	mux := http.NewServeMux()
-	mux.HandleFunc("/orders", orderHandler.CreateOrder)
+	r := chi.NewRouter()
+
+	r.Post("/orders", orderHandler.CreateOrder)
+	r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 
 	// --- Server ---
 	addr := ":8080"
 	log.Printf("listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
+	log.Fatal(http.ListenAndServe(addr, r))
 }
