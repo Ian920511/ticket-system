@@ -227,3 +227,184 @@ requests from degrading overall system behavior.
 Queue-level timeout complements admission control by bounding waiting time,
 making latency an explicit and controllable system property rather than an
 emergent side effect under load.
+
+---
+
+## Experiment: Confirm Flow Correctness Under Concurrency
+
+### Purpose
+
+The confirm flow is the only point in the system where inventory is actually
+consumed.
+
+Any correctness issue at this stage can result in overselling, duplicate
+orders, or inconsistent system state. These failures are often subtle and only
+surface under concurrent access, retries, or partial failures.
+
+This experiment validates that the confirm flow behaves correctly under
+realistic failure and concurrency scenarios, and that it provides strong
+guarantees even when assumptions about client behavior are violated.
+
+### Setup
+
+- Reservation-based purchase flow
+- Inventory deduction and order creation performed only during confirmation
+- All confirmation logic executed within a single database transaction
+- Database-level constraints:
+  - Inventory guarded by conditional update (`remaining_tickets > 0`)
+  - Orders protected by unique constraint on `reservation_id`
+- Same database and hardware configuration
+- Load testing performed using `hey`
+
+
+### Test Cases
+
+#### Case 1: Concurrent Confirmation of the Same Reservation
+
+**Why this test exists**
+
+Although the system is not expected to receive concurrent confirmations for the
+same reservation under normal operation, this scenario can occur due to:
+
+- Client retries after timeouts
+- Network duplication or proxy retries
+- User double-submission or refresh
+- Load balancer replay
+
+The confirm endpoint must therefore be idempotent and safe under duplicate
+requests.
+
+**Method**
+
+- Create a single active reservation with sufficient TTL
+- Send 100 concurrent confirm requests for the same reservation ID
+
+**Expected Outcome**
+
+- At most one request succeeds
+- Inventory is deducted exactly once
+- No duplicate orders are created
+
+**Observed Result**
+
+| Status | Count |
+|------:|------:|
+| 200   | 1     |
+| 410   | 99    |
+| 500   | 0     |
+
+Inventory and order counts remain correct.
+
+#### Case 2: Concurrent Confirmation of Multiple Reservations
+
+**Why this test exists**
+
+This represents the primary real-world failure mode in ticketing systems:
+multiple users attempting to confirm purchases concurrently for limited
+inventory.
+
+The system must prevent overselling regardless of confirmation order or
+concurrency level.
+
+**Method**
+
+- Initialize inventory with a single remaining ticket
+- Create multiple active reservations for the same activity
+- Confirm all reservations concurrently
+
+**Expected Outcome**
+
+- Only one confirmation succeeds
+- Inventory never drops below zero
+- All other confirmations fail cleanly
+
+**Observed Result**
+
+- Exactly one order is created
+- Inventory reaches zero and never becomes negative
+- All other confirmations fail with a sold-out response
+
+#### Case 3: Confirmation of an Expired Reservation
+
+**Why this test exists**
+
+Reservations represent temporary intent. Allowing expired reservations to be
+confirmed would result in:
+
+- Inventory being consumed after the lease window
+- Violation of user expectations
+- Incorrect extension of reservation lifetime
+
+**Method**
+
+- Create a reservation with an expiration time in the past
+- Attempt to confirm the reservation
+
+**Expected Outcome**
+
+- Confirmation is rejected
+- Inventory remains unchanged
+- No order is created
+
+**Observed Result**
+
+| Status | Meaning                  |
+|------:|--------------------------|
+| 410   | Reservation expired      |
+
+No inventory mutation or order creation occurs.
+
+#### Case 4: Failed Confirmation Leaves No Dirty State
+
+**Why this test exists**
+
+Partial failures during confirmation (e.g., inventory exhaustion, expired
+reservation) must not leave the system in an inconsistent state.
+
+This test ensures transactional integrity and validates that failed
+confirmations are fully rolled back.
+
+**Method**
+
+- Trigger confirmation failures (expired reservation or sold-out inventory)
+- Inspect database state after failure
+
+**Expected Outcome**
+
+- No order rows created
+- Inventory remains consistent
+- Reservation state unchanged if confirmation fails
+
+**Observed Result**
+
+- No partial writes observed
+- Orders are only created on successful confirmation
+- Inventory remains correct
+
+
+### Observation
+
+- Confirmation is fully transactional and atomic.
+- Inventory is deducted exactly once and only during successful confirmation.
+- Duplicate or concurrent confirmations are safely rejected without side
+  effects.
+- Expired reservations cannot be consumed.
+- Failed confirmations leave no residual or inconsistent state.
+
+The confirm flow demonstrates strong correctness guarantees even under
+adversarial or unexpected request patterns.
+
+### Conclusion
+
+This experiment validates that the confirm flow is the single, authoritative
+point where inventory is consumed and that it behaves correctly under
+concurrency, retries, and failure scenarios.
+
+By isolating inventory mutation into a transactional confirmation step and
+backing it with database constraints, the system prevents overselling, duplicate
+orders, and partial failures.
+
+These guarantees form a critical foundation for building reliable,
+reservation-based ticketing systems and enable future extensions such as
+cleanup, lease renewal, and distributed confirmation without compromising
+correctness.
