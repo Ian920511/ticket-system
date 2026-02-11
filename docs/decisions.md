@@ -557,3 +557,71 @@ Correctness under concurrency has been explicitly validated:
 
 This establishes a stable foundation for future extensions such as reservation
 cleanup, lease renewal, or heartbeat-based reservation management.
+
+---
+
+## Decision 15: Introduce Reservation Lifecycle Cleanup (No Inventory Mutation)
+
+### Context
+
+Reservations represent temporary purchase intent and expire after a defined
+lease period.
+
+In the current architecture, inventory is consumed only during confirmation.
+Expired reservations do not affect inventory and therefore require no
+compensation logic.
+
+However, expired reservations remain in an "active" state unless explicitly
+updated, leading to semantic inconsistency and potential long-term table growth.
+
+### Problem
+
+Without cleanup:
+
+- Expired reservations remain marked as "active"
+- Lifecycle state becomes misleading
+- The reservations table grows indefinitely
+- Future lifecycle extensions (seat-hold, hybrid models) become unsafe
+
+Although inventory correctness is not impacted, lifecycle correctness is.
+
+### Decision
+
+Introduce a background cleanup process that:
+
+- Periodically scans for reservations where:
+  - status = 'active'
+  - expires_at < now()
+- Updates their status to 'expired'
+- Does not modify inventory
+
+Cleanup is lifecycle-only and does not interact with activities.
+
+### Rationale
+
+Inventory is deducted only during confirmation.
+Expired reservations never consumed inventory and therefore require no
+inventory compensation.
+
+Separating lifecycle cleanup from inventory mutation preserves a clean
+invariant:
+
+remaining_tickets = total - confirmed_orders
+
+This keeps cleanup simple, idempotent, and safe.
+
+### Trade-offs
+
+- Requires background worker management
+- Expired reservations remain stored (soft delete model)
+- Cleanup interval tuning may affect table churn rate
+
+### Outcome
+
+Reservation lifecycle is now explicit and complete.
+
+Expired reservations transition from "active" to "expired" without impacting
+inventory.
+
+This prepares the system for future hybrid models while preserving current
+correctness guarantees.

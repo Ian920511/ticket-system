@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net/http"
@@ -61,6 +62,16 @@ func main() {
 	reservationService := service.NewReservationService(
 		reservationRepo,
 	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cleanupService := service.NewCleanupService(
+		reservationRepo,
+		5*time.Second,
+		100,
+	)
+	go cleanupService.Run(ctx)
 
 	// --- HTTP Handlers ---
 	orderHandler := httpHandler.NewOrderHandler(orderService)

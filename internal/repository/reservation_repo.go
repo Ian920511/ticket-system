@@ -92,3 +92,48 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 
 	return tx.Commit()
 }
+
+func (r *ReservationRepo) FindExpiredReservations(
+	ctx context.Context,
+	limit int,
+) ([]uuid.UUID, error) {
+
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id
+		FROM reservations
+		WHERE status = 'active'
+		  AND expires_at < now()
+		LIMIT $1
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+
+	return ids, nil
+}
+
+func (r *ReservationRepo) ExpireReservation(
+	ctx context.Context,
+	reservationID uuid.UUID,
+) error {
+
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE reservations
+		SET status = 'expired'
+		WHERE id = $1
+		  AND status = 'active'
+		  AND expires_at < now()
+	`, reservationID)
+
+	return err
+}
