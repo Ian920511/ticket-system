@@ -61,6 +61,8 @@ func main() {
 
 	reservationService := service.NewReservationService(
 		reservationRepo,
+		queue,
+		30*time.Second,
 	)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -84,6 +86,7 @@ func main() {
 	// Replaced by reservation-based admission (Hybrid model).
 	// Kept for architectural evolution reference.
 	// r.Post("/orders", orderHandler.CreateOrder)
+	r.Post("/reservations", reservationHandler.CreateReservation)
 	r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 
 	// --- Server ---
