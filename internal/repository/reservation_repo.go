@@ -54,8 +54,8 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int,
 	//建立 reservation
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO reservations (id, activity_id, status, expires_at)
-		VALUES ($1, $2, 'active', now() + $3)
-	`, id, activityID, ttl)
+		VALUES ($1, $2, 'active', now() + $3::interval)
+	`, id, activityID, ttl.String())
 
 	if err != nil {
 		return uuid.Nil, err
