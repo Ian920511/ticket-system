@@ -408,3 +408,85 @@ These guarantees form a critical foundation for building reliable,
 reservation-based ticketing systems and enable future extensions such as
 cleanup, lease renewal, and distributed confirmation without compromising
 correctness.
+
+---
+
+## Experiment: Concurrent Confirm Race Safety
+
+### Load Parameters
+
+#### Phase 1 — Reservation Creation
+- 100 requests / concurrency 100
+- Endpoint: POST /reservations
+- Payload: {"activity_id":3}
+
+#### Phase 2 — Confirm Race
+- For each active reservation:
+- 50 requests / concurrency 50
+- Endpoint: POST /reservations/{id}/confirm
+- Executed in parallel for all active reservation IDs
+
+---
+
+### Results
+
+#### Reservation Creation
+
+| Metric         | Value  |
+|----------------|--------|
+| Total Requests |    100 |
+| RPS            |    837 |
+| Avg Latency    | 74.8ms |
+| Success (201)  |      9 |
+| Sold Out (409) |     91 |
+
+---
+
+#### Confirm Race (Per Reservation ID)
+
+| Metric.        |     Value |
+|----------------|-----------|
+| Requests       | 50        |
+| Concurrency    | 50        |
+| Success (200)  | 1         |
+| Rejected (410) | 49        |
+| Avg Latency    | ~60–75ms  |
+| P95 Latency    | ~95–105ms |
+
+Each reservation ID exhibited identical behavior.
+
+---
+
+### Observation
+
+- During reservation creation, only 9 reservations were issued,
+  indicating inventory constraints were correctly enforced.
+
+- Under concurrent confirm attempts (50 concurrent requests per reservation),
+  exactly one confirm succeeded (HTTP 200) and all remaining attempts
+  returned HTTP 410.
+
+- No case was observed where more than one confirm succeeded
+  for the same reservation.
+
+- No overselling occurred. The value of `confirmed_tickets`
+  matched exactly the number of successful confirms.
+
+- Latency remained stable under contention, with no deadlock,
+  timeout storm, or runaway tail latency.
+
+- The confirm flow serialized safely at the database level
+  via transactional guards and conditional updates.
+
+---
+
+### Conclusion
+
+- The confirm flow guarantees correctness under concurrent race conditions.
+- Double-confirm is prevented.
+- Overselling is prevented.
+- Expired reservations cannot be confirmed.
+- Inventory integrity is preserved under high contention.
+
+This validates that the hybrid reservation-confirm model
+maintains transactional correctness even during confirm storms.
