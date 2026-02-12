@@ -52,12 +52,12 @@ func main() {
 	queue := queue.NewFIFOQueue(queueSize, queueTimeout)
 
 	// --- Services ---
-	orderService := service.NewOrderService(
-		// orderRepo,
-		queue,
-		reservationRepo,
-		5*time.Second,
-	)
+	// orderService := service.NewOrderService(
+	// orderRepo,
+	// 	queue,
+	// 	reservationRepo,
+	// 	5*time.Second,
+	// )
 
 	reservationService := service.NewReservationService(
 		reservationRepo,
@@ -74,13 +74,16 @@ func main() {
 	go cleanupService.Run(ctx)
 
 	// --- HTTP Handlers ---
-	orderHandler := httpHandler.NewOrderHandler(orderService)
+	// orderHandler := httpHandler.NewOrderHandler(orderService)
 	reservationHandler := httpHandler.NewReservationHandler(reservationService)
 
 	// --- Router ---
 	r := chi.NewRouter()
 
-	r.Post("/orders", orderHandler.CreateOrder)
+	// DEPRECATED: legacy order-based admission flow.
+	// Replaced by reservation-based admission (Hybrid model).
+	// Kept for architectural evolution reference.
+	// r.Post("/orders", orderHandler.CreateOrder)
 	r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 
 	// --- Server ---
