@@ -21,15 +21,47 @@ func NewReservationRepo(db *sql.DB) *ReservationRepo {
 func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int, ttl time.Duration) (uuid.UUID, error) {
 	id := uuid.New()
 
-	_, err := r.db.ExecContext(ctx, `
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	defer tx.Rollback()
+
+	//檢查 availability
+	var available int
+	err = tx.QueryRowContext(ctx, `
+		SELECT 
+			a.total_tickets - a.confirmed_tickets -
+			COALESCE((
+				SELECT COUNT(*)
+				FROM reservations r
+				WHERE r.activity_id = a.id
+				AND r.status = 'active'
+			), 0)
+		FROM activities a
+		WHERE a.id = $1
+		FOR UPDATE
+	`, activityID).Scan(&available)
+
+	if err != nil {
+		return uuid.Nil, err
+	}
+
+	if available <= 0 {
+		return uuid.Nil, appErr.ErrSoldOut
+	}
+
+	//建立 reservation
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO reservations (id, activity_id, status, expires_at)
-		SELECT $1, $2, 'active', now() + $3
-		WHERE EXISTS (
-			SELECT 1 FROM activities WHERE id = $2 AND remaining_tickets > 0
-		)
+		VALUES ($1, $2, 'active', now() + $3)
 	`, id, activityID, ttl)
 
 	if err != nil {
+		return uuid.Nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
 		return uuid.Nil, err
 	}
 
@@ -43,49 +75,56 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 	}
 	defer tx.Rollback()
 
-	// update reservation status from active to confirmed
-	res, err := tx.Exec(`
-		UPDATE reservations
-		SET status = 'confirmed'
+	//lock activity row
+	var activityID int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT activity_id
+		FROM reservations
 		WHERE id = $1
 		  AND status = 'active'
 		  AND expires_at > now()
-	`, reservationID)
+		FOR UPDATE
+	`, reservationID).Scan(&activityID)
+
+	if err != nil {
+		return appErr.ErrReservationExpired
+	}
+
+	// increment confirmed_tickets
+	res, err := tx.ExecContext(ctx, `
+		UPDATE activities
+		SET confirmed_tickets = confirmed_tickets + 1
+		WHERE id = $1
+		  AND confirmed_tickets < total_tickets
+	`, activityID)
+
 	if err != nil {
 		return err
 	}
 
 	rows, _ := res.RowsAffected()
 	if rows == 0 {
-		return appErr.ErrReservationExpired
+		return appErr.ErrSoldOut
 	}
 
-	// deduct inventory (guaranteed to be > 0)
-	res, err = tx.Exec(`
-		UPDATE activities
-		SET remaining_tickets = remaining_tickets - 1
-		WHERE id = (
-			SELECT activity_id FROM reservations WHERE id = $1
-		)
-		  AND remaining_tickets > 0
+	//update reservation
+	_, err = tx.ExecContext(ctx, `
+		UPDATE reservations
+		SET status = 'confirmed'
+		WHERE id = $1
 	`, reservationID)
+
 	if err != nil {
 		return err
 	}
 
-	rows, _ = res.RowsAffected()
-	if rows == 0 {
-		return appErr.ErrSoldOut
-	}
-
 	// create order
-	_, err = tx.Exec(`
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO orders (reservation_id, activity_id, status)
-		SELECT id, activity_id, 'created'
-		FROM reservations
-		WHERE id = $1
-		ON CONFLICT (reservation_id) DO NOTHING;
-	`, reservationID)
+		VALUES ($1, $2, 'created')
+		ON CONFLICT (reservation_id) DO NOTHING
+	`, reservationID, activityID)
+
 	if err != nil {
 		return err
 	}
