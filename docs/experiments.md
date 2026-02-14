@@ -490,3 +490,168 @@ Each reservation ID exhibited identical behavior.
 
 This validates that the hybrid reservation-confirm model
 maintains transactional correctness even during confirm storms.
+
+---
+
+# Experiment: Composite Index Impact on Reservation Availability Query
+
+## Objective
+
+Evaluate the impact of adding a composite index (activity_id, status)
+on the reservation availability COUNT subquery used in CreateReservation.
+
+Target Query:
+
+SELECT 
+    a.total_tickets - a.confirmed_tickets -
+    COALESCE((
+        SELECT COUNT(*)
+        FROM reservations r
+        WHERE r.activity_id = a.id
+          AND r.status = 'active'
+    ), 0)
+FROM activities a
+WHERE a.id = $1
+FOR UPDATE;
+
+Environment:
+- PostgreSQL 16 (Docker)
+- Concurrency: 100
+- Requests: 1000
+- Tool: hey
+- TTL: 30 seconds
+
+---
+
+## Scenario 1 — No Index (Small Dataset)
+
+Dataset:
+- reservations ≈ 12,000 rows
+- active ≈ 10,700 rows
+
+Execution Plan:
+
+Seq Scan on reservations
+Execution Time ≈ 3.5 ms
+
+Load Test Result:
+
+Avg Latency ≈ 178 ms  
+P95 ≈ 187 ms  
+RPS ≈ 534  
+
+Observation:
+- Planner selected Seq Scan
+- Full table scan required
+- COUNT subquery cost dominates
+
+---
+
+## Scenario 2 — Index Added (Small Dataset)
+
+Index:
+
+CREATE INDEX idx_reservations_activity_status
+ON reservations (activity_id, status);
+
+Dataset unchanged (~12k rows)
+
+Execution Plan:
+
+Seq Scan on reservations
+
+Reason:
+- Table still small
+- Planner cost model prefers full scan
+- Index lookup + heap access estimated more expensive
+
+Observation:
+Index exists but not used. Expected PostgreSQL behavior.
+
+---
+
+## Scenario 3 — Index + Larger Dataset
+
+Dataset:
+- reservations ≈ 20,000+
+- active ≈ 1,000
+- confirmed ≈ 9,000
+- expired ≈ 2,000
+
+Execution Plan:
+
+Bitmap Index Scan on idx_reservations_activity_status
+→ Bitmap Heap Scan on reservations
+Execution Time ≈ 0.63 ms
+
+Load Test Result:
+
+Avg Latency ≈ 182 ms  
+P95 ≈ 193 ms  
+RPS ≈ 522  
+
+Subquery Execution Time:
+Before index ≈ 3 ms  
+After index ≈ 0.6 ms  
+
+Observation:
+- Planner switched to Bitmap Scan
+- Index now used
+- COUNT cost reduced by ~5x
+- Application latency dominated by queue + transaction overhead
+
+---
+
+## Planner Strategy Evolution
+
+Small table → Seq Scan  
+Medium table → Bitmap Scan  
+High selectivity → Index Scan  
+Low selectivity → Seq Scan  
+
+PostgreSQL dynamically chooses strategy based on:
+- Table size
+- Selectivity
+- Statistics
+- Estimated I/O cost
+
+---
+
+## Why Bitmap Scan Appeared
+
+Matching rows ≈ 1,000  
+Selectivity ≈ 8%  
+
+Too many rows for plain Index Scan  
+Too few for Seq Scan  
+
+Bitmap Scan workflow:
+1. Collect row pointers from index
+2. Batch heap reads
+3. Reduce random I/O
+
+Optimal for medium selectivity.
+
+---
+
+## Performance Interpretation
+
+Without index:
+COUNT(active reservations) = O(N)
+
+With composite index:
+O(log N + matching rows)
+
+Index does not significantly change single-request latency
+but dramatically reduces database scan cost
+and improves scalability under higher load.
+
+---
+
+## Conclusion
+
+1. Composite index (activity_id, status) is necessary for scale.
+2. Small datasets will still use Seq Scan.
+3. As data grows, planner automatically switches to Bitmap Scan.
+4. Subquery cost reduced by ~5x.
+5. Index future-proofs the system for high-demand scenarios.
