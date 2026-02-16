@@ -655,3 +655,169 @@ and improves scalability under higher load.
 3. As data grows, planner automatically switches to Bitmap Scan.
 4. Subquery cost reduced by ~5x.
 5. Index future-proofs the system for high-demand scenarios.
+
+---
+
+# Experiment: Replace COUNT-Based Availability with Counter Column
+
+## Objective
+
+Evaluate whether replacing the availability `COUNT(active reservations)` subquery with a counter column
+(`activities.active_reservations`) is a better choice for high-concurrency reservation creation.
+
+### Target Query (Before)
+
+Availability computed by counting active reservations per request:
+
+SELECT
+  a.total_tickets - a.confirmed_tickets -
+  COALESCE((
+    SELECT COUNT(*)
+    FROM reservations r
+    WHERE r.activity_id = a.id
+      AND r.status = 'active'
+  ), 0)
+FROM activities a
+WHERE a.id = $1
+FOR UPDATE;
+
+### Target Query (After)
+
+Availability computed from a single activity row:
+
+SELECT
+  total_tickets - confirmed_tickets - active_reservations
+FROM activities
+WHERE id = $1
+FOR UPDATE;
+
+---
+
+## Environment
+
+- PostgreSQL (local)
+- Tool: hey
+- Requests: 1000
+- Concurrency: 100
+- Endpoint: POST /reservations
+- Payload: {"activity_id":4}
+
+---
+
+## Scenario A — COUNT + Composite Index (Large Active Set)
+
+Dataset (for activity_id = 4):
+- active reservations ≈ 200,000 rows (for this single activity)
+
+Execution Plan Summary:
+- LockRows on activities
+- SubPlan executes COUNT(*)
+- Aggregate over reservations
+- Index Only Scan on idx_reservations_activity_status
+- Heap Fetches occurred heavily (index-only scan degraded)
+
+Key Metrics (from EXPLAIN ANALYZE):
+- Reservations scanned: ≈ 200,000 rows
+- Heap Fetches: ≈ 200,000
+- Buffers: shared hit ≈ 2031
+- Execution Time: ≈ 51.210 ms
+
+Observation:
+- Availability check cost scales with active rows for that activity.
+- Even with a composite index, COUNT still must visit every matching index entry.
+- Under write-heavy / newly inserted data, index-only scans may require heap visibility checks,
+  leading to large heap fetch counts and amplified cost.
+
+---
+
+## Scenario B — Counter Column (Same Activity)
+
+Dataset (for activity_id = 4):
+- active_reservations stored on activities row (no reservations scan required)
+
+Execution Plan Summary:
+- LockRows on activities only
+- No SubPlan
+- No Aggregate
+- No reservations table access
+
+Key Metrics (from EXPLAIN ANALYZE):
+- Reservations scanned: 0
+- Buffers: shared hit ≈ 2
+- Execution Time: ≈ 0.089 ms
+
+Observation:
+- Availability check becomes constant-time (single-row read + lock).
+- Cost no longer grows with active reservation count.
+- Removes reservations index/heap scanning from the hot path.
+
+---
+
+## Load Test Result — Counter Version (hey)
+
+Load Parameters:
+- Requests: 1000
+- Concurrency: 100
+- Endpoint: POST /reservations
+- Payload: {"activity_id":4}
+
+Result:
+- RPS ≈ 953.57
+- Avg Latency ≈ 100.1 ms
+- P95 ≈ 125.2 ms
+- P99 ≈ 148.8 ms
+- Success (201) = 1000 / 1000
+
+Observation:
+- Under concurrency=100, the system sustained ~953 RPS with stable tail latency.
+- Server-side processing dominated response time (resp wait ~99.6 ms),
+  indicating availability check overhead is not the dominant component anymore.
+
+---
+
+## Key Comparison
+
+Availability Query Cost (DB):
+
+COUNT version:
+- Execution Time ≈ 51.210 ms
+- Buffers hit ≈ 2031
+- Scans active rows ≈ 200,000
+- Heap Fetches ≈ 200,000
+- Complexity: O(N_active)
+
+Counter version:
+- Execution Time ≈ 0.089 ms
+- Buffers hit ≈ 2
+- Scans reservations = 0
+- Heap Fetches = 0
+- Complexity: O(1)
+
+Estimated speedup on availability check:
+- 51.210 ms → 0.089 ms ≈ 575× faster
+
+---
+
+## Why This Matters (Production Interpretation)
+
+COUNT-based availability is inherently coupled to the volume of active reservations.
+As N_active grows, each request forces more index scanning and potentially more heap I/O.
+This produces:
+- higher CPU usage
+- higher buffer pressure
+- worse tail latency under contention
+
+The counter-based approach decouples availability cost from reservation volume:
+- predictable, bounded work per request
+- no reservations-table scan on the hot path
+- improved scalability headroom as traffic and active volume increase
+
+---
+
+## Conclusion
+
+1. COUNT + composite index reduces scan cost versus no index, but still scales linearly with active volume.
+2. With large active sets, COUNT becomes a major DB bottleneck (51 ms for availability alone).
+3. Counter column reduces availability check to a single-row operation (~0.089 ms, ~575× faster).
+4. Under concurrency=100, the counter version sustained ~953 RPS with stable p95/p99 latency.
+5. Therefore, replacing COUNT with an activity-level counter is the superior design for high-concurrency ticket reservation systems.

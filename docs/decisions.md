@@ -625,3 +625,101 @@ inventory.
 
 This prepares the system for future hybrid models while preserving current
 correctness guarantees.
+
+---
+
+## Decision 16: Replace COUNT-Based Availability with Activity Counter (active_reservations)
+
+### Context
+
+CreateReservation needs to validate remaining inventory under concurrency.
+
+The current design computes remaining tickets by counting active reservations
+per activity inside the request transaction.
+
+This requires running an aggregate COUNT over `reservations` for every request.
+
+### Problem
+
+The COUNT-based availability check has undesirable properties in a ticketing system:
+
+- It scales with the number of active reservations for a hot activity:
+  - Availability computation is O(N_active) per request.
+- It repeatedly touches the `reservations` index/heap during peak traffic,
+  turning `reservations` into a hotspot.
+- Under write-heavy workloads, index-only scans may degrade and require heap
+  visibility checks, increasing tail latency unpredictably.
+- While composite indexes reduce cost, they do not change the core scaling
+  behavior (COUNT must still process all matching rows).
+
+### Options Considered
+
+1) Keep COUNT + composite index (activity_id, status)
+- Pros:
+  - No derived state
+  - Simple correctness story (compute from source of truth)
+- Cons:
+  - O(N_active) per request remains
+  - Reservations table/index hotspot under peak traffic
+  - Tail latency can become unstable as active volume grows
+
+2) Maintain an activity-level counter: activities.active_reservations
+- Pros:
+  - Availability becomes O(1) (single-row read/update)
+  - Removes reservations scan from hot path
+  - Predictable performance under high concurrency
+- Cons:
+  - Introduces derived state that must remain consistent
+  - Requires strict transactional updates to prevent counter drift
+
+### Decision
+
+Adopt option (2): introduce `activities.active_reservations` as a counter and
+replace COUNT-based availability with counter-based availability.
+
+Implementation requirements:
+
+- Schema:
+  - Add `activities.active_reservations INT NOT NULL DEFAULT 0`
+  - Add CHECK constraints to protect invariants:
+    - active_reservations >= 0
+    - confirmed_tickets <= total_tickets
+    - active_reservations + confirmed_tickets <= total_tickets
+
+- Transactional invariants:
+  - CreateReservation:
+    - atomically increment active_reservations only if remaining > 0
+    - insert reservation as `active` within the same transaction
+  - ConfirmReservation:
+    - transition reservation `active -> confirmed` only if not expired
+    - decrement active_reservations and increment confirmed_tickets in the same transaction
+  - ExpireReservation (cleanup worker):
+    - transition reservation `active -> expired` when expired
+    - decrement active_reservations in the same transaction
+  - All transitions must be idempotent:
+    - only mutate counters when status transitions succeed
+
+### Rationale
+
+Ticketing traffic is bursty and often concentrates on a small number of hot activities.
+An O(N_active) aggregate in the request hot path is a poor fit for this workload.
+
+Counter-based availability provides bounded, predictable per-request work and
+removes `reservations` table scanning from peak traffic paths.
+
+### Trade-offs
+
+- Counter drift risk if any lifecycle transition bypasses the transactional rules.
+  Mitigations:
+  - enforce state transitions via conditional UPDATEs
+  - enforce invariants via CHECK constraints
+  - optionally add periodic reconciliation/audit tooling for observability
+
+### Outcome
+
+Availability computation is shifted from runtime aggregation to a maintained counter.
+
+The hot path no longer depends on scanning `reservations` for every request,
+improving scalability headroom and reducing tail-latency risk during peak demand.
+
+(Performance impact will be validated via experiments in the experiments folder.)
