@@ -821,3 +821,233 @@ The counter-based approach decouples availability cost from reservation volume:
 3. Counter column reduces availability check to a single-row operation (~0.089 ms, ~575× faster).
 4. Under concurrency=100, the counter version sustained ~953 RPS with stable p95/p99 latency.
 5. Therefore, replacing COUNT with an activity-level counter is the superior design for high-concurrency ticket reservation systems.
+
+---
+
+## Experiment: Batch Expire Cleanup with SKIP LOCKED vs Per-Row Expire (Counter-Based)
+
+### Objective
+
+Validate that switching reservation expiration cleanup from a per-row loop
+(SELECT IDs → expire each reservation in its own transaction) to a batch-based
+cleanup (single transaction per batch using `FOR UPDATE SKIP LOCKED`) provides
+significantly higher throughput while remaining safe under concurrency.
+
+This experiment focuses on the **new batch cleanup** query plan and on **wall-clock
+drain time** measurements with the same dataset size.
+
+---
+
+### Background
+
+After introducing `activities.active_reservations`, expiration cleanup is no longer
+“lifecycle-only”: it must also decrement the counter when `active -> expired`
+happens.
+
+Two cleanup implementations were compared:
+
+1) **Legacy (Per-row) Cleanup**
+- Repeatedly:
+  - SELECT expired active reservation IDs (LIMIT batchSize)
+  - For each ID:
+    - UPDATE reservation to expired (and decrement counter) in its own transaction
+
+2) **Batch Cleanup (Bulk)**
+- Repeatedly:
+  - In one transaction:
+    - Pick expired active rows with `FOR UPDATE SKIP LOCKED` (LIMIT batchSize)
+    - Bulk UPDATE those rows to expired
+    - Group by activity_id and decrement `active_reservations` accordingly
+  - Commit once per batch
+
+Key difference: **transactions / commits**
+- Legacy: ~1 transaction per row (dominant overhead)
+- Batch: ~1 transaction per batch (amortized overhead)
+
+---
+
+### Environment
+
+- PostgreSQL (local)
+- Cleanup mode: “drain until empty” (run cleanup repeatedly until no more expired rows)
+- Dataset size: **200,000 expired active reservations**
+- Goal metric: drain time and throughput (rows/sec)
+
+---
+
+### Dataset
+
+A backlog of expired reservations was prepared:
+
+- `reservations` rows: 200,000
+- status: `active`
+- expires_at: already expired (`<= now()` at runtime)
+- activity: concentrated on one activity in this run (activity_id = 4)
+
+Note: Because counters are enforced, the activity counter must match the number
+of active reservations prior to expiration (otherwise drift is detected and the
+batch transaction is rolled back).
+
+---
+
+### Execution Plan (Batch Cleanup)
+
+The batch cleanup uses:
+- index-backed selection by `expires_at` for active rows
+- row locking to safely partition work across workers
+- a bulk update for 1000 rows per batch
+- aggregation by activity_id to update counters efficiently
+
+Plan excerpt summary (EXPLAIN ANALYZE):
+
+- `CTE picked`:
+  - `Index Scan using idx_reservations_active_expires_at`
+  - `LIMIT 1000`
+  - `LockRows` (due to `FOR UPDATE SKIP LOCKED`)
+  - Actual: picked 1000 rows in ~1.2 ms
+
+- `CTE updated`:
+  - `Update on reservations`
+  - Actual: updated 1000 rows in ~17 ms total (dominant per-batch cost)
+
+- Final:
+  - `HashAggregate` groups updated rows by `activity_id`
+  - Actual: single group in this run
+
+Key observations from the plan:
+
+- The picker uses `idx_reservations_active_expires_at` with condition `expires_at <= now()`,
+  so it does not scan the full table to find expired rows.
+- `FOR UPDATE` causes `LockRows`, enabling multi-worker safety and preventing duplicate work.
+- Per-batch cost is dominated by the UPDATE work, not selection.
+
+(Plan shown was for a single batch of 1000 rows; total drain repeats the batch
+operation until the backlog is cleared.)
+
+---
+
+### Load Parameters
+
+Drain mode (both implementations):
+
+- Run cleanup repeatedly until the number of expired rows processed in the next call is 0.
+- Batch size during drain: 1000 (implied by the plan output showing LIMIT 1000).
+
+Measurements captured:
+
+- `expired`: total number of reservations transitioned `active -> expired`
+- `elapsed`: wall-clock time from the start of drain to completion
+- `throughput`: `expired / elapsed_seconds`
+
+---
+
+### Results
+
+#### Batch Cleanup (Bulk)
+
+Log output:
+
+- `[cleanup] drain done: expired=200000 elapsed=3.683229042s throughput=54300.18 rows/sec`
+
+Derived metrics:
+
+- expired = 200,000 rows
+- elapsed = 3.683229042 seconds
+- throughput = 200,000 / 3.683229042 = 54,300.18 rows/sec
+
+#### Legacy Cleanup (Per-row)
+
+Log output:
+
+- `[cleanup] legacy drain done: expired=200000 elapsed=3m3.350626666s throughput=1090.81 rows/sec`
+
+Derived metrics:
+
+- expired = 200,000 rows
+- elapsed = 3 minutes 3.350626666 seconds
+  - = (3 * 60) + 3.350626666
+  - = 183.350626666 seconds
+- throughput = 200,000 / 183.350626666 = 1,090.81 rows/sec
+
+---
+
+### Comparison
+
+| Implementation | Expired Rows | Elapsed Time | Throughput (rows/sec) |
+|---------------|-------------:|-------------:|-----------------------:|
+| Batch (bulk)  | 200,000      | 3.68 s       | 54,300.18              |
+| Legacy        | 200,000      | 183.35 s     | 1,090.81               |
+
+Speedup:
+
+- Throughput improvement = 54,300.18 / 1,090.81 ≈ **49.8×**
+- Time-to-drain improvement = 183.35 / 3.68 ≈ **49.8×**
+
+---
+
+### Why the Improvement Occurs
+
+1) Transaction amortization (largest factor)
+
+- Legacy cleanup performs a very large number of transactions (effectively one per row).
+  Commit/round-trip overhead dominates runtime.
+
+- Batch cleanup performs far fewer transactions (one per batch).
+  With batch size = 1000 and 200,000 rows:
+  - number of batch transactions ≈ 200,000 / 1000 = 200 transactions
+  - instead of ~200,000 transactions
+
+This converts O(N) commit overhead into O(N/batchSize).
+
+2) Efficient selection path
+
+- The batch picker uses `idx_reservations_active_expires_at` and `ORDER BY expires_at`,
+  quickly locating expired rows.
+- `FOR UPDATE SKIP LOCKED` prevents multiple workers from picking the same rows,
+  enabling safe concurrency without duplicate work.
+
+3) Bulk update locality
+
+- Updating rows in a batch reduces repeated planning, repeated lock acquisition,
+  and round-trip latency.
+- Postgres can process the update set more efficiently than 200k isolated updates.
+
+---
+
+### Definitions (Metrics Explanation)
+
+- **expired**:
+  - total number of reservations whose status was successfully transitioned
+    from `active` to `expired` during the drain run.
+
+- **elapsed**:
+  - wall-clock time measured from the start of the drain function to the end,
+    including all database calls, transaction commits, and loops.
+
+- **throughput**:
+  - rows processed per second.
+  - computed as: `expired / elapsed_seconds`.
+
+These metrics were logged directly from the drain wrapper in the cleanup service.
+
+---
+
+### Conclusion
+
+Using the same dataset size (200,000 expired reservations), batch cleanup achieved:
+
+- **3.68 seconds** to expire 200,000 rows (~54,300 rows/sec)
+
+Whereas the legacy per-row cleanup required:
+
+- **183.35 seconds** (~3m03s) (~1,091 rows/sec)
+
+The batch-based cleanup is therefore the better choice for production:
+
+- ~**50× higher throughput**
+- fewer transactions and commits
+- safer multi-worker scaling via `FOR UPDATE SKIP LOCKED`
+- predictable backlog drain capability during spikes
+
+This validates the decision to adopt batch expiration cleanup in a counter-based
+reservation lifecycle system.
