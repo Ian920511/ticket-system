@@ -110,17 +110,6 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 		return appErr.ErrSoldOut
 	}
 
-	//update reservation
-	_, err = tx.ExecContext(ctx, `
-		UPDATE reservations
-		SET status = 'confirmed'
-		WHERE id = $1
-	`, reservationID)
-
-	if err != nil {
-		return err
-	}
-
 	// create order
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO orders (reservation_id, activity_id, status)
@@ -128,77 +117,6 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 		ON CONFLICT (reservation_id) DO NOTHING
 	`, reservationID, activityID)
 
-	if err != nil {
-		return err
-	}
-
-	return tx.Commit()
-}
-
-func (r *ReservationRepo) FindExpiredReservations(
-	ctx context.Context,
-	limit int,
-) ([]uuid.UUID, error) {
-
-	rows, err := r.db.QueryContext(ctx, `
-		SELECT id
-		FROM reservations
-		WHERE status = 'active'
-		  AND expires_at < now()
-		LIMIT $1
-	`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var ids []uuid.UUID
-	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-
-	return ids, nil
-}
-
-func (r *ReservationRepo) ExpireReservation(
-	ctx context.Context,
-	reservationID uuid.UUID,
-) error {
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	//active -> expired
-	var activityID int64
-	err = tx.QueryRowContext(ctx, `
-		UPDATE reservations
-		SET status = 'expired'
-		WHERE id = $1
-		  AND status = 'active'
-		  AND expires_at <= now()
-		RETURNING activity_id
-	`, reservationID).Scan(&activityID)
-
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		return err
-	}
-
-	//activities：active -1
-	_, err = tx.ExecContext(ctx, `
-		UPDATE activities
-		SET active_reservations = active_reservations - 1
-		WHERE id = $1
-		  AND active_reservations > 0
-	`, activityID)
 	if err != nil {
 		return err
 	}
