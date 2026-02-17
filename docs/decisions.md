@@ -723,3 +723,115 @@ The hot path no longer depends on scanning `reservations` for every request,
 improving scalability headroom and reducing tail-latency risk during peak demand.
 
 (Performance impact will be validated via experiments in the experiments folder.)
+
+---
+
+## Decision 17: Batch Expiration Cleanup with SKIP LOCKED and Counter Maintenance
+
+### Context
+
+The reservation lifecycle includes an expiration path:
+active reservations become expired once `expires_at <= now()`.
+
+With `activities.active_reservations` introduced as a counter, expiration is no longer
+lifecycle-only; it must also decrement the counter when an `active -> expired`
+transition occurs.
+
+The cleanup process runs periodically and may eventually run with multiple workers
+or multiple service instances.
+
+### Problem
+
+The original cleanup approach is typically:
+
+1) SELECT a batch of expired reservation IDs
+2) For each ID:
+   - start a transaction
+   - update reservation to expired
+   - decrement `activities.active_reservations`
+   - commit
+
+This causes:
+
+- High transaction overhead: O(N) transactions for N expired rows
+- High round-trip overhead: many small queries instead of few larger ones
+- Poor scalability under backlog: cleanup falls behind when expired volume spikes
+- Multi-worker duplication risk:
+  - multiple instances can select the same IDs and perform redundant work
+- Increased DB contention (locks, WAL/commit cost, buffer churn)
+
+### Options Considered
+
+1) Per-row expiration (single-row transactions)
+- Pros:
+  - Simple code
+  - Easy to reason about per reservation
+- Cons:
+  - Too many transactions and round trips
+  - Low throughput during backlog
+  - Multi-worker duplication without additional coordination
+
+2) Batch expiration in a single transaction using row locking
+- Use one batch transaction per tick (or per loop)
+- Select expired rows with `FOR UPDATE SKIP LOCKED`
+- Update their status in bulk
+- Decrement `active_reservations` per activity in the same transaction
+- Pros:
+  - Orders of magnitude fewer commits/round trips
+  - Multi-worker safe without extra coordination
+  - Counter updates remain atomic with state transitions
+- Cons:
+  - Requires careful SQL/transaction design
+  - Larger transactions can increase lock hold time if batch is oversized
+  - Introduces “batch tuning” requirement (batch size / loop cap)
+
+### Decision
+
+Adopt batch cleanup:
+
+- Replace per-row expiration with a batch method:
+  - pick expired active rows ordered by `expires_at`
+  - `FOR UPDATE SKIP LOCKED` to partition work across workers/instances
+  - bulk update `status='expired'`
+  - decrement `activities.active_reservations` grouped by activity_id
+- Enforce idempotency by updating only rows where:
+  - `status='active' AND expires_at <= now()`
+- Treat counter mismatches (drift) as an error to surface bugs early.
+
+Batch tuning:
+
+- Start with `batchSize = 1000` and cap batches per tick to avoid long-running ticks.
+- Adjust using throughput vs tail-latency experiments.
+
+### Rationale
+
+Bulk processing amortizes fixed DB costs:
+
+- Begin/Commit overhead
+- network round trips
+- statement execution overhead
+
+`SKIP LOCKED` provides a proven multi-worker pattern for background queues:
+workers do not block each other and do not duplicate work.
+
+Bundling reservation status updates and counter decrements in the same transaction
+preserves invariants and prevents counter drift from partial completion.
+
+### Trade-offs
+
+- Larger transactions can increase WAL bursts and lock holding time.
+  Mitigation:
+  - keep batch size moderate
+  - limit batches per tick
+  - add partial index on `(expires_at) WHERE status='active'` to reduce scan cost
+
+- Drift can be triggered by manual inserts/updates bypassing counter logic.
+  Mitigation:
+  - provide a reconciliation tool/job for development/ops usage
+  - avoid manual inserts in tests unless followed by counter backfill
+
+### Outcome
+
+Cleanup throughput increases dramatically under backlog,
+multi-worker execution becomes safe by default,
+and counter correctness remains coupled to lifecycle transitions atomically.

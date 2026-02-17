@@ -9,9 +9,10 @@ import (
 )
 
 type CleanupService struct {
-	repo      *repository.ReservationRepo
-	interval  time.Duration
-	batchSize int
+	repo              *repository.ReservationRepo
+	interval          time.Duration
+	batchSize         int
+	maxBatchesPerTick int
 }
 
 func NewCleanupService(
@@ -20,9 +21,10 @@ func NewCleanupService(
 	batchSize int,
 ) *CleanupService {
 	return &CleanupService{
-		repo:      repo,
-		interval:  interval,
-		batchSize: batchSize,
+		repo:              repo,
+		interval:          interval,
+		batchSize:         batchSize,
+		maxBatchesPerTick: 10,
 	}
 }
 
@@ -45,20 +47,27 @@ func (s *CleanupService) Run(ctx context.Context) {
 }
 
 func (s *CleanupService) runOnce(ctx context.Context) {
+	var totalExpired int64
 
-	ids, err := s.repo.FindExpiredReservations(ctx, s.batchSize)
-	if err != nil {
-		log.Println("[cleanup] find expired error:", err)
-		return
-	}
+	for i := 0; i < s.maxBatchesPerTick; i++ {
+		expired, err := s.repo.ExpireReservationsBatch(ctx, s.batchSize)
+		if err != nil {
+			log.Println("[cleanup] find expired error:", err)
+			break
+		}
 
-	for _, id := range ids {
-		if err := s.repo.ExpireReservation(ctx, id); err != nil {
-			log.Println("[cleanup] expire error:", err)
+		if expired == 0 {
+			break
+		}
+
+		totalExpired += expired
+
+		if int(expired) < s.batchSize {
+			break
 		}
 	}
 
-	if len(ids) > 0 {
-		log.Printf("[cleanup] expired %d reservations\n", len(ids))
+	if totalExpired > 0 {
+		log.Printf("[cleanup] expired %d reservations\n", totalExpired)
 	}
 }
