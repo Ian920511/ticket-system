@@ -1,0 +1,449 @@
+// Integration tests for ReservationRepo.
+//
+// Prerequisites:
+//   - A PostgreSQL database with migrations applied.
+//   - Set TEST_DATABASE_URL before running, e.g.:
+//     TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb_test?sslmode=disable
+//
+// Run:
+//
+//	TEST_DATABASE_URL=... go test -race -v ./internal/repository/...
+package repository_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	_ "github.com/lib/pq"
+
+	appErr "ticket-system/internal/errors"
+	"ticket-system/internal/repository"
+)
+
+var testDB *sql.DB
+
+// schema creates the tables needed for tests.
+// IF NOT EXISTS makes this safe to run against a DB that already has migrations.
+const schema = `
+CREATE TABLE IF NOT EXISTS activities (
+    id                   BIGSERIAL PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    total_tickets        INT  NOT NULL,
+    remaining_tickets    INT  NOT NULL DEFAULT 0,
+    confirmed_tickets    INT  NOT NULL DEFAULT 0,
+    active_reservations  INT  NOT NULL DEFAULT 0,
+    CONSTRAINT chk_remaining_nonneg_t               CHECK (remaining_tickets   >= 0),
+    CONSTRAINT chk_active_reservations_nonneg_t     CHECK (active_reservations >= 0),
+    CONSTRAINT chk_confirmed_le_total_t             CHECK (confirmed_tickets   <= total_tickets),
+    CONSTRAINT chk_active_plus_confirmed_le_total_t CHECK (active_reservations + confirmed_tickets <= total_tickets)
+);
+
+CREATE TABLE IF NOT EXISTS reservations (
+    id          UUID        PRIMARY KEY,
+    activity_id INT         NOT NULL REFERENCES activities(id),
+    status      TEXT        NOT NULL CHECK (status IN ('active', 'confirmed', 'expired')),
+    expires_at  TIMESTAMPTZ NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id             BIGSERIAL PRIMARY KEY,
+    activity_id    BIGINT    NOT NULL REFERENCES activities(id),
+    status         TEXT      NOT NULL,
+    created_at     TIMESTAMP NOT NULL DEFAULT NOW(),
+    reservation_id UUID      UNIQUE REFERENCES reservations(id)
+);
+`
+
+func TestMain(m *testing.M) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		fmt.Fprintln(os.Stderr, "Skipping repository integration tests: TEST_DATABASE_URL not set")
+		os.Exit(0)
+	}
+
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		log.Fatalf("sql.Open: %v", err)
+	}
+	if err := db.Ping(); err != nil {
+		log.Fatalf("db.Ping: %v", err)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		log.Fatalf("schema setup: %v", err)
+	}
+
+	testDB = db
+	code := m.Run()
+	db.Close()
+	os.Exit(code)
+}
+
+// truncateAll removes all rows between test cases.
+func truncateAll(t *testing.T) {
+	t.Helper()
+	if _, err := testDB.Exec("TRUNCATE orders, reservations, activities RESTART IDENTITY CASCADE"); err != nil {
+		t.Fatalf("truncateAll: %v", err)
+	}
+}
+
+// insertActivity inserts a test activity and returns its ID.
+func insertActivity(t *testing.T, totalTickets int) int64 {
+	t.Helper()
+	var id int64
+	err := testDB.QueryRow(
+		`INSERT INTO activities (name, total_tickets, remaining_tickets)
+		 VALUES ($1, $2, $2) RETURNING id`,
+		fmt.Sprintf("test-%d", time.Now().UnixNano()), totalTickets,
+	).Scan(&id)
+	if err != nil {
+		t.Fatalf("insertActivity: %v", err)
+	}
+	return id
+}
+
+func newRepo() *repository.ReservationRepo {
+	return repository.NewReservationRepo(testDB)
+}
+
+// ── CreateReservation ─────────────────────────────────────────────────────────
+
+func TestCreateReservation_Basic(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	repo := newRepo()
+	ctx := context.Background()
+
+	id, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if id == uuid.Nil {
+		t.Fatal("expected non-nil UUID")
+	}
+
+	var active int
+	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&active)
+	if active != 1 {
+		t.Errorf("expected active_reservations=1, got %d", active)
+	}
+
+	var status string
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = $1", id).Scan(&status)
+	if status != "active" {
+		t.Errorf("expected status='active', got %q", status)
+	}
+}
+
+func TestCreateReservation_SoldOut(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 1)
+	repo := newRepo()
+	ctx := context.Background()
+
+	_, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	if err != nil {
+		t.Fatalf("first reservation failed: %v", err)
+	}
+
+	_, err = repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	if !errors.Is(err, appErr.ErrSoldOut) {
+		t.Fatalf("expected ErrSoldOut, got %v", err)
+	}
+}
+
+// ── ConfirmReservation ────────────────────────────────────────────────────────
+
+func TestConfirmReservation_Basic(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	if err := repo.ConfirmReservation(ctx, reservationID); err != nil {
+		t.Fatalf("ConfirmReservation: %v", err)
+	}
+
+	var confirmed, active int
+	testDB.QueryRow(
+		"SELECT confirmed_tickets, active_reservations FROM activities WHERE id = $1", activityID,
+	).Scan(&confirmed, &active)
+	if confirmed != 1 {
+		t.Errorf("expected confirmed_tickets=1, got %d", confirmed)
+	}
+	if active != 0 {
+		t.Errorf("expected active_reservations=0, got %d", active)
+	}
+
+	var orderCount int
+	testDB.QueryRow("SELECT COUNT(*) FROM orders WHERE reservation_id = $1", reservationID).Scan(&orderCount)
+	if orderCount != 1 {
+		t.Errorf("expected 1 order, got %d", orderCount)
+	}
+}
+
+// TestConfirmReservation_Expired uses a negative TTL to produce an already-
+// expired reservation (expires_at = now() - 1 second).
+func TestConfirmReservation_Expired(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, int(activityID), -1*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	err = repo.ConfirmReservation(ctx, reservationID)
+	if !errors.Is(err, appErr.ErrReservationExpired) {
+		t.Fatalf("expected ErrReservationExpired, got %v", err)
+	}
+}
+
+// TestConfirmReservation_AlreadyConfirmed: second confirm should fail because
+// the reservation status is no longer 'active'.
+func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, _ := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+
+	if err := repo.ConfirmReservation(ctx, reservationID); err != nil {
+		t.Fatalf("first confirm: %v", err)
+	}
+	if err := repo.ConfirmReservation(ctx, reservationID); err == nil {
+		t.Fatal("expected error on second confirm, got nil")
+	}
+}
+
+// TestConfirmReservation_OrderIdempotent verifies ON CONFLICT DO NOTHING.
+func TestConfirmReservation_OrderIdempotent(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, _ := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	repo.ConfirmReservation(ctx, reservationID)
+
+	// A second INSERT with the same reservation_id must be silently ignored.
+	_, err := testDB.Exec(`
+		INSERT INTO orders (reservation_id, activity_id, status)
+		VALUES ($1, $2, 'created')
+		ON CONFLICT (reservation_id) DO NOTHING
+	`, reservationID, activityID)
+	if err != nil {
+		t.Fatalf("idempotent insert: %v", err)
+	}
+
+	var count int
+	testDB.QueryRow("SELECT COUNT(*) FROM orders WHERE reservation_id = $1", reservationID).Scan(&count)
+	if count != 1 {
+		t.Errorf("expected exactly 1 order, got %d", count)
+	}
+}
+
+// ── ExpireReservationsBatch ───────────────────────────────────────────────────
+
+func TestExpireReservationsBatch_Basic(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	repo := newRepo()
+	ctx := context.Background()
+
+	for i := 0; i < 3; i++ {
+		if _, err := repo.CreateReservation(ctx, int(activityID), -1*time.Second); err != nil {
+			t.Fatalf("CreateReservation[%d]: %v", i, err)
+		}
+	}
+
+	n, err := repo.ExpireReservationsBatch(ctx, 100)
+	if err != nil {
+		t.Fatalf("ExpireReservationsBatch: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("expected 3 expired, got %d", n)
+	}
+
+	var active int
+	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&active)
+	if active != 0 {
+		t.Errorf("expected active_reservations=0, got %d", active)
+	}
+
+	var expiredCount int
+	testDB.QueryRow("SELECT COUNT(*) FROM reservations WHERE status = 'expired'").Scan(&expiredCount)
+	if expiredCount != 3 {
+		t.Errorf("expected 3 rows with status='expired', got %d", expiredCount)
+	}
+}
+
+func TestExpireReservationsBatch_DoesNotTouchConfirmed(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Confirm 1 ticket (normal TTL).
+	validID, _ := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	repo.ConfirmReservation(ctx, validID)
+
+	// Add 2 expired active reservations.
+	repo.CreateReservation(ctx, int(activityID), -1*time.Second)
+	repo.CreateReservation(ctx, int(activityID), -1*time.Second)
+
+	n, err := repo.ExpireReservationsBatch(ctx, 100)
+	if err != nil {
+		t.Fatalf("ExpireReservationsBatch: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("expected 2 expired, got %d", n)
+	}
+
+	var status string
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = $1", validID).Scan(&status)
+	if status != "confirmed" {
+		t.Errorf("confirmed reservation must remain confirmed, got %q", status)
+	}
+}
+
+func TestExpireReservationsBatch_ZeroLimit(t *testing.T) {
+	truncateAll(t)
+	repo := newRepo()
+	n, err := repo.ExpireReservationsBatch(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("expected 0, got %d", n)
+	}
+}
+
+func TestExpireReservationsBatch_NothingToExpire(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Active reservation with a valid TTL – must NOT be expired.
+	repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+
+	n, err := repo.ExpireReservationsBatch(ctx, 100)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("expected 0, got %d", n)
+	}
+}
+
+// ── Concurrency / Oversell Protection ────────────────────────────────────────
+
+// TestConcurrentCreateReservation_NoOverselling is the primary correctness test.
+// 100 goroutines compete for 10 tickets; active + confirmed must never exceed total.
+func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
+	truncateAll(t)
+
+	const totalTickets = 10
+	const goroutines = 100
+
+	activityID := insertActivity(t, totalTickets)
+	repo := newRepo()
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var successCount int
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+			if err == nil {
+				mu.Lock()
+				successCount++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	var active, confirmed, total int
+	testDB.QueryRow(
+		"SELECT total_tickets, confirmed_tickets, active_reservations FROM activities WHERE id = $1",
+		activityID,
+	).Scan(&total, &confirmed, &active)
+
+	if active+confirmed > total {
+		t.Errorf("OVERSELL: active=%d + confirmed=%d > total=%d", active, confirmed, total)
+	}
+	if successCount > totalTickets {
+		t.Errorf("more calls succeeded (%d) than total tickets (%d)", successCount, totalTickets)
+	}
+	t.Logf("tickets=%d  succeeded=%d  active=%d  confirmed=%d", total, successCount, active, confirmed)
+}
+
+// TestConcurrentConfirmReservation_NoOverselling creates N reservations then
+// confirms all concurrently; confirmed_tickets must not exceed total_tickets.
+func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
+	truncateAll(t)
+
+	const totalTickets = 5
+
+	activityID := insertActivity(t, totalTickets)
+	repo := newRepo()
+	ctx := context.Background()
+
+	ids := make([]uuid.UUID, totalTickets)
+	for i := 0; i < totalTickets; i++ {
+		id, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+		if err != nil {
+			t.Fatalf("CreateReservation[%d]: %v", i, err)
+		}
+		ids[i] = id
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var confirmOK int
+
+	for _, id := range ids {
+		wg.Add(1)
+		go func(rid uuid.UUID) {
+			defer wg.Done()
+			if err := repo.ConfirmReservation(ctx, rid); err == nil {
+				mu.Lock()
+				confirmOK++
+				mu.Unlock()
+			}
+		}(id)
+	}
+	wg.Wait()
+
+	var confirmed, total int
+	testDB.QueryRow(
+		"SELECT total_tickets, confirmed_tickets FROM activities WHERE id = $1", activityID,
+	).Scan(&total, &confirmed)
+
+	if confirmed > total {
+		t.Errorf("OVERSELL: confirmed=%d > total=%d", confirmed, total)
+	}
+	t.Logf("tickets=%d  confirmOK=%d  confirmed_in_db=%d", total, confirmOK, confirmed)
+}

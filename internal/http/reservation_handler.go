@@ -1,11 +1,10 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
-
-	"ticket-system/internal/service"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -13,11 +12,16 @@ import (
 	appErr "ticket-system/internal/errors"
 )
 
-type ReservationHandler struct {
-	svc *service.ReservationService
+type reservationService interface {
+	CreateReservation(ctx context.Context, activityID int64) (uuid.UUID, error)
+	ConfirmReservation(ctx context.Context, reservationID uuid.UUID) error
 }
 
-func NewReservationHandler(svc *service.ReservationService) *ReservationHandler {
+type ReservationHandler struct {
+	svc reservationService
+}
+
+func NewReservationHandler(svc reservationService) *ReservationHandler {
 	return &ReservationHandler{svc: svc}
 }
 
