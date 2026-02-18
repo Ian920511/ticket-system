@@ -1,6 +1,16 @@
-version: "3.9"
-
 services:
+  api:
+    build: .
+    container_name: ticket-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://ticket:ticket@postgres:5432/ticketdb?sslmode=disable
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
   postgres:
     image: postgres:16
     container_name: ticket-postgres
@@ -13,7 +23,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ticket"]
+      test: ["CMD-SHELL", "pg_isready -U ticket -d ticketdb"]
       interval: 5s
       timeout: 5s
       retries: 5
