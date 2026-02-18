@@ -5,32 +5,26 @@ import (
 	"database/sql"
 	"log"
 	"net/http"
-	"os"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	_ "github.com/lib/pq"
 
+	"ticket-system/internal/config"
 	httpHandler "ticket-system/internal/http"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
 	"ticket-system/internal/service"
 )
 
-func mustConnectDB() *sql.DB {
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		log.Fatal("DATABASE_URL is not set")
-	}
-
-	db, err := sql.Open("postgres", dsn)
+func mustConnectDB(cfg config.Config) *sql.DB {
+	db, err := sql.Open("postgres", cfg.DatabaseURL)
 	if err != nil {
 		log.Fatalf("failed to open db: %v", err)
 	}
 
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(10)
-	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetMaxOpenConns(cfg.DBMaxOpenConns)
+	db.SetMaxIdleConns(cfg.DBMaxIdleConns)
+	db.SetConnMaxLifetime(cfg.DBConnMaxLifetime)
 
 	if err := db.Ping(); err != nil {
 		log.Fatalf("failed to ping db: %v", err)
@@ -40,29 +34,23 @@ func mustConnectDB() *sql.DB {
 }
 
 func main() {
+	// --- Configuration ---
+	cfg := config.Load()
+
 	// --- Infrastructure ---
-	db := mustConnectDB()
+	db := mustConnectDB(cfg)
 
 	// --- Repositories ---
-	// orderRepo := repository.NewOrderRepo(db)
 	reservationRepo := repository.NewReservationRepo(db)
+
 	// --- Queue ---
-	queueSize := 1000
-	queueTimeout := 500 * time.Millisecond
-	queue := queue.NewFIFOQueue(queueSize, queueTimeout)
+	queue := queue.NewFIFOQueue(cfg.QueueSize, cfg.QueueTimeout)
 
 	// --- Services ---
-	// orderService := service.NewOrderService(
-	// orderRepo,
-	// 	queue,
-	// 	reservationRepo,
-	// 	5*time.Second,
-	// )
-
 	reservationService := service.NewReservationService(
 		reservationRepo,
 		queue,
-		30*time.Second,
+		cfg.ReservationTTL,
 	)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -70,27 +58,21 @@ func main() {
 
 	cleanupService := service.NewCleanupService(
 		reservationRepo,
-		5*time.Second,
-		100,
+		cfg.CleanupInterval,
+		cfg.CleanupBatchSize,
 	)
 	go cleanupService.Run(ctx)
 
 	// --- HTTP Handlers ---
-	// orderHandler := httpHandler.NewOrderHandler(orderService)
 	reservationHandler := httpHandler.NewReservationHandler(reservationService)
 
 	// --- Router ---
 	r := chi.NewRouter()
 
-	// DEPRECATED: legacy order-based admission flow.
-	// Replaced by reservation-based admission (Hybrid model).
-	// Kept for architectural evolution reference.
-	// r.Post("/orders", orderHandler.CreateOrder)
 	r.Post("/reservations", reservationHandler.CreateReservation)
 	r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 
 	// --- Server ---
-	addr := ":8080"
-	log.Printf("listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, r))
+	log.Printf("listening on %s", cfg.ServerAddr)
+	log.Fatal(http.ListenAndServe(cfg.ServerAddr, r))
 }
