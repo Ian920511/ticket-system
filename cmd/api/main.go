@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log"
 	"net/http"
+	"os/signal"
+	"syscall"
 
 	"github.com/go-chi/chi/v5"
 	_ "github.com/lib/pq"
@@ -73,6 +76,44 @@ func main() {
 	r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 
 	// --- Server ---
-	log.Printf("listening on %s", cfg.ServerAddr)
-	log.Fatal(http.ListenAndServe(cfg.ServerAddr, r))
+	srv := &http.Server{
+		Addr:    cfg.ServerAddr,
+		Handler: r,
+	}
+
+	// Start server in a goroutine
+	go func() {
+		log.Printf("listening on %s", cfg.ServerAddr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	// --- Graceful Shutdown ---
+	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	<-signalCtx.Done()
+	log.Println("shutting down...")
+
+	// 1. Stop accepting new connections, wait for in-flight requests
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer shutdownCancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("server shutdown error: %v", err)
+	}
+
+	// 2. Stop cleanup goroutine
+	cancel()
+
+	// 3. Close queue (reject new enqueues, wake up waiters)
+	queue.Close()
+
+	// 4. Close DB connection pool
+	if err := db.Close(); err != nil {
+		log.Printf("db close error: %v", err)
+	}
+
+	log.Println("shutdown complete")
 }

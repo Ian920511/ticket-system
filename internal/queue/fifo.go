@@ -102,6 +102,13 @@ func (q *queue) WaitTurn(ctx context.Context, token Token) error {
 	}
 }
 
+func (q *queue) Close() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	q.cond.Broadcast()
+}
+
 func (q *queue) Leave(token Token) {
 	q.mu.Lock()
 	defer q.mu.Unlock()

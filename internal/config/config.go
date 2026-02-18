@@ -18,6 +18,7 @@ type Config struct {
 	ReservationTTL    time.Duration
 	CleanupInterval   time.Duration
 	CleanupBatchSize  int
+	ShutdownTimeout   time.Duration
 }
 
 func Load() Config {
@@ -37,6 +38,7 @@ func Load() Config {
 		ReservationTTL:    getEnvDuration("RESERVATION_TTL", 30*time.Second),
 		CleanupInterval:   getEnvDuration("CLEANUP_INTERVAL", 5*time.Second),
 		CleanupBatchSize:  getEnvInt("CLEANUP_BATCH_SIZE", 100),
+		ShutdownTimeout:   getEnvDuration("SHUTDOWN_TIMEOUT", 10*time.Second),
 	}
 }
 
