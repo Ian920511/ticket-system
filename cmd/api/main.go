@@ -68,9 +68,13 @@ func main() {
 
 	// --- HTTP Handlers ---
 	reservationHandler := httpHandler.NewReservationHandler(reservationService)
+	healthHandler := httpHandler.NewHealthHandler(db)
 
 	// --- Router ---
 	r := chi.NewRouter()
+
+	r.Get("/healthz", healthHandler.Healthz)
+	r.Get("/readyz", healthHandler.Readyz)
 
 	r.Post("/reservations", reservationHandler.CreateReservation)
 	r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
