@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,6 +16,10 @@ import (
 	appErr "ticket-system/internal/errors"
 	apphttp "ticket-system/internal/http"
 )
+
+func noopLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 // ── Mock service ──────────────────────────────────────────────────────────────
 
@@ -35,7 +41,7 @@ func (m *mockReservationService) ConfirmReservation(_ context.Context, _ uuid.UU
 
 func postCreateReservation(t *testing.T, body string, svc *mockReservationService) *httptest.ResponseRecorder {
 	t.Helper()
-	handler := apphttp.NewReservationHandler(svc)
+	handler := apphttp.NewReservationHandler(svc, noopLogger())
 	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
@@ -45,7 +51,7 @@ func postCreateReservation(t *testing.T, body string, svc *mockReservationServic
 
 func postConfirmReservation(t *testing.T, id string, svc *mockReservationService) *httptest.ResponseRecorder {
 	t.Helper()
-	handler := apphttp.NewReservationHandler(svc)
+	handler := apphttp.NewReservationHandler(svc, noopLogger())
 
 	r := chi.NewRouter()
 	r.Post("/reservations/{id}/confirm", handler.ConfirmReservation)

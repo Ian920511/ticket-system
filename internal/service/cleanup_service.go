@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"time"
 
 	"ticket-system/internal/repository"
@@ -13,18 +13,21 @@ type CleanupService struct {
 	interval          time.Duration
 	batchSize         int
 	maxBatchesPerTick int
+	logger            *slog.Logger
 }
 
 func NewCleanupService(
 	repo *repository.ReservationRepo,
 	interval time.Duration,
 	batchSize int,
+	logger *slog.Logger,
 ) *CleanupService {
 	return &CleanupService{
 		repo:              repo,
 		interval:          interval,
 		batchSize:         batchSize,
 		maxBatchesPerTick: 10,
+		logger:            logger.With("component", "cleanup"),
 	}
 }
 
@@ -32,12 +35,12 @@ func (s *CleanupService) Run(ctx context.Context) {
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 
-	log.Println("[cleanup] started")
+	s.logger.Info("started")
 
 	for {
 		select {
 		case <-ctx.Done():
-			log.Println("[cleanup] stopped")
+			s.logger.Info("stopped")
 			return
 
 		case <-ticker.C:
@@ -52,7 +55,7 @@ func (s *CleanupService) runOnce(ctx context.Context) {
 	for i := 0; i < s.maxBatchesPerTick; i++ {
 		expired, err := s.repo.ExpireReservationsBatch(ctx, s.batchSize)
 		if err != nil {
-			log.Println("[cleanup] find expired error:", err)
+			s.logger.Error("expire batch failed", "error", err)
 			break
 		}
 
@@ -68,6 +71,6 @@ func (s *CleanupService) runOnce(ctx context.Context) {
 	}
 
 	if totalExpired > 0 {
-		log.Printf("[cleanup] expired %d reservations\n", totalExpired)
+		s.logger.Info("expired reservations", "count", totalExpired)
 	}
 }
