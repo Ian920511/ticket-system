@@ -87,6 +87,7 @@ func main() {
 
 	// --- Repositories ---
 	reservationRepo := repository.NewReservationRepo(db)
+	activityRepo := repository.NewActivityRepo(db)
 
 	// --- Queue (wrapped with metrics decorator) ---
 	rawQueue := queue.NewFIFOQueue(cfg.QueueSize, cfg.QueueTimeout)
@@ -115,6 +116,7 @@ func main() {
 
 	// --- HTTP Handlers ---
 	reservationHandler := httpHandler.NewReservationHandler(reservationService, logger)
+	activityHandler := httpHandler.NewActivityHandler(activityRepo, logger)
 	healthHandler := httpHandler.NewHealthHandler(db)
 
 	// --- Router ---
@@ -127,6 +129,9 @@ func main() {
 
 	r.Get("/healthz", healthHandler.Healthz)
 	r.Get("/readyz", healthHandler.Readyz)
+
+	r.Post("/activities", activityHandler.CreateActivity)
+	r.Get("/activities/{id}", activityHandler.GetActivity)
 
 	r.Post("/reservations", reservationHandler.CreateReservation)
 	r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)

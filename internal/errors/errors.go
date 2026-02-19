@@ -10,4 +10,5 @@ var (
 	ErrQueueTimeout            = errors.New("queue wait timeout")
 	ErrReservationExpired      = errors.New("reservation expired")
 	ErrActiveReservationsDrift = errors.New("active reservations drift detected during batch expire")
+	ErrActivityNotFound        = errors.New("activity not found")
 )
