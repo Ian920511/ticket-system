@@ -1,0 +1,193 @@
+package http_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+
+	appErr "ticket-system/internal/errors"
+	apphttp "ticket-system/internal/http"
+	"ticket-system/internal/repository"
+)
+
+// ── Mock repo ─────────────────────────────────────────────────────────────────
+
+type mockActivityRepository struct {
+	createErr      error
+	createActivity *repository.Activity
+	getErr         error
+	getActivity    *repository.Activity
+}
+
+func (m *mockActivityRepository) CreateActivity(_ context.Context, _ string, _ int) (*repository.Activity, error) {
+	return m.createActivity, m.createErr
+}
+
+func (m *mockActivityRepository) GetActivity(_ context.Context, _ int64) (*repository.Activity, error) {
+	return m.getActivity, m.getErr
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+func postCreateActivity(t *testing.T, body string, repo *mockActivityRepository) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewActivityHandler(repo, noopLogger())
+	req := httptest.NewRequest(http.MethodPost, "/activities", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	handler.CreateActivity(rr, req)
+	return rr
+}
+
+func getActivityByID(t *testing.T, id string, repo *mockActivityRepository) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewActivityHandler(repo, noopLogger())
+	r := chi.NewRouter()
+	r.Get("/activities/{id}", handler.GetActivity)
+	req := httptest.NewRequest(http.MethodGet, "/activities/"+id, nil)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
+}
+
+// ── CreateActivity ────────────────────────────────────────────────────────────
+
+func TestCreateActivity_Success(t *testing.T) {
+	activity := &repository.Activity{
+		ID:               1,
+		Name:             "Concert",
+		TotalTickets:     100,
+		AvailableTickets: 100,
+	}
+	repo := &mockActivityRepository{createActivity: activity}
+
+	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":100}`, repo)
+
+	if rr.Code != http.StatusCreated {
+		t.Errorf("expected 201, got %d", rr.Code)
+	}
+
+	var resp repository.Activity
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.ID != activity.ID {
+		t.Errorf("expected id %d, got %d", activity.ID, resp.ID)
+	}
+	if resp.Name != activity.Name {
+		t.Errorf("expected name %q, got %q", activity.Name, resp.Name)
+	}
+	if resp.TotalTickets != activity.TotalTickets {
+		t.Errorf("expected total_tickets %d, got %d", activity.TotalTickets, resp.TotalTickets)
+	}
+}
+
+func TestCreateActivity_InvalidJSON(t *testing.T) {
+	rr := postCreateActivity(t, `not-json`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateActivity_EmptyName(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"","total_tickets":10}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateActivity_ZeroTotalTickets(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":0}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateActivity_NegativeTotalTickets(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":-1}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateActivity_InternalError(t *testing.T) {
+	repo := &mockActivityRepository{createErr: errors.New("db error")}
+	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":10}`, repo)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// ── GetActivity ───────────────────────────────────────────────────────────────
+
+func TestGetActivity_Success(t *testing.T) {
+	activity := &repository.Activity{
+		ID:                 42,
+		Name:               "Festival",
+		TotalTickets:       50,
+		ConfirmedTickets:   5,
+		ActiveReservations: 3,
+		AvailableTickets:   42,
+	}
+	repo := &mockActivityRepository{getActivity: activity}
+
+	rr := getActivityByID(t, "42", repo)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rr.Code)
+	}
+
+	var resp repository.Activity
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.ID != activity.ID {
+		t.Errorf("expected id %d, got %d", activity.ID, resp.ID)
+	}
+	if resp.AvailableTickets != activity.AvailableTickets {
+		t.Errorf("expected available_tickets %d, got %d", activity.AvailableTickets, resp.AvailableTickets)
+	}
+}
+
+func TestGetActivity_InvalidID(t *testing.T) {
+	rr := getActivityByID(t, "abc", &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestGetActivity_ZeroID(t *testing.T) {
+	rr := getActivityByID(t, "0", &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestGetActivity_NegativeID(t *testing.T) {
+	rr := getActivityByID(t, "-1", &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestGetActivity_NotFound(t *testing.T) {
+	repo := &mockActivityRepository{getErr: appErr.ErrActivityNotFound}
+	rr := getActivityByID(t, "99", repo)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rr.Code)
+	}
+}
+
+func TestGetActivity_InternalError(t *testing.T) {
+	repo := &mockActivityRepository{getErr: errors.New("db error")}
+	rr := getActivityByID(t, "1", repo)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
