@@ -21,7 +21,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - run: go test -race ./internal/queue/... ./internal/http/...
+      - run: go test -race ./internal/queue/... ./internal/http/... ./internal/metrics/...
 
   test-integration:
     name: Integration Tests

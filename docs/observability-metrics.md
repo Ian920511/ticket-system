@@ -1,0 +1,191 @@
+# Prometheus Metrics 驗證指南
+
+Metrics server 預設跑在 `:9090`，可透過 `METRICS_ADDR` 環境變數覆蓋。
+API server 在 `:8080`。確認兩個服務都啟動後再執行以下指令。
+
+---
+
+## 前置：啟動服務
+
+```bash
+cd /Users/linpo-an/Documents/sideproject/ticket-system
+
+docker compose up -d
+
+# 確認 api 已就緒
+curl -s http://localhost:8080/readyz
+```
+
+---
+
+## 8-1 查看所有 metrics
+
+```bash
+curl -s http://localhost:9090/metrics | head -80
+```
+
+---
+
+## 8-2 HTTP 請求 metrics
+
+```bash
+curl -s http://localhost:9090/metrics | grep 'http_requests_total'
+```
+
+發送幾個請求後的預期輸出：
+
+```
+http_requests_total{method="POST",path="/reservations",status_code="201"} 3
+http_requests_total{method="POST",path="/reservations/{id}/confirm",status_code="200"} 2
+http_requests_total{method="POST",path="/reservations",status_code="409"} 1
+```
+
+```bash
+# 請求延遲 histogram
+curl -s http://localhost:9090/metrics | grep 'http_request_duration_seconds'
+
+# 回應大小 histogram
+curl -s http://localhost:9090/metrics | grep 'http_response_size_bytes'
+
+# 當下正在處理的請求數量（簡單 gauge，無 label）
+curl -s http://localhost:9090/metrics | grep 'http_requests_in_flight'
+```
+
+> **注意**：`path` label 使用 chi 路由 pattern（例如 `/reservations/{id}/confirm`），
+> 不是實際 URL 中的 UUID，避免 label 數量爆炸（high cardinality）。
+
+---
+
+## 8-3 Queue metrics
+
+```bash
+curl -s http://localhost:9090/metrics | grep -E '^queue_'
+```
+
+預期輸出：
+
+```
+queue_depth 0
+queue_enqueue_total{result="queue_closed"} 0
+queue_enqueue_total{result="queue_full"} 0
+queue_enqueue_total{result="success"} 5
+queue_wait_duration_seconds_bucket{le="0.001"} 4
+queue_wait_duration_seconds_sum 0.045
+queue_wait_duration_seconds_count 5
+```
+
+| Metric | 說明 |
+|---|---|
+| `queue_depth` | 目前排隊等待中的 token 數量 |
+| `queue_enqueue_total{result="success"}` | 成功進入隊列的次數 |
+| `queue_enqueue_total{result="queue_full"}` | 隊列滿、被拒絕的次數 |
+| `queue_enqueue_total{result="queue_closed"}` | Server 關閉時被拒絕的次數 |
+| `queue_wait_duration_seconds` | 從 Enqueue 到輪到自己（WaitTurn 回傳）的時間分布 |
+
+---
+
+## 8-4 Reservation 生命週期 metrics
+
+```bash
+curl -s http://localhost:9090/metrics | grep -E '^reservation_'
+```
+
+預期輸出：
+
+```
+reservation_create_total{result="error"} 0
+reservation_create_total{result="queue_closed"} 0
+reservation_create_total{result="queue_full"} 2
+reservation_create_total{result="queue_timeout"} 0
+reservation_create_total{result="sold_out"} 1
+reservation_create_total{result="success"} 4
+reservation_confirm_total{result="error"} 0
+reservation_confirm_total{result="expired"} 1
+reservation_confirm_total{result="sold_out"} 0
+reservation_confirm_total{result="success"} 3
+reservation_expired_total 2
+```
+
+```bash
+# Cleanup service 每 tick 過期的數量分布
+curl -s http://localhost:9090/metrics | grep 'cleanup_expired_per_run'
+```
+
+| Metric | 說明 |
+|---|---|
+| `reservation_create_total{result="success"}` | 成功建立預約 |
+| `reservation_create_total{result="sold_out"}` | 票已售完（建立時） |
+| `reservation_create_total{result="queue_full"}` | 隊列滿（429） |
+| `reservation_create_total{result="queue_timeout"}` | 等待逾時（408） |
+| `reservation_confirm_total{result="success"}` | 成功確認預約 |
+| `reservation_confirm_total{result="expired"}` | 預約已過期（410） |
+| `reservation_expired_total` | Cleanup service 累計過期總數 |
+| `cleanup_expired_per_run` | 每次 cleanup tick 的過期數量分布 |
+
+---
+
+## 8-5 DB 連線池 metrics
+
+```bash
+curl -s http://localhost:9090/metrics | grep -E '^db_connections'
+```
+
+預期輸出：
+
+```
+db_connections_idle 1
+db_connections_in_use 0
+db_connections_open 1
+db_connections_waited_total 0
+db_connection_wait_duration_seconds_total 0
+```
+
+> 這些數值由背景 goroutine 每 15 秒從 `db.Stats()` 更新一次。
+
+---
+
+## 8-6 Go runtime metrics（自動收集）
+
+```bash
+# goroutine 數量
+curl -s http://localhost:9090/metrics | grep 'go_goroutines'
+
+# 記憶體使用
+curl -s http://localhost:9090/metrics | grep 'go_memstats_alloc_bytes '
+
+# GC 次數
+curl -s http://localhost:9090/metrics | grep 'go_gc_duration_seconds_count'
+```
+
+---
+
+## 8-7 一次查看所有關鍵指標
+
+```bash
+curl -s http://localhost:9090/metrics | grep -E \
+  'http_requests_total|http_requests_in_flight|queue_depth|queue_enqueue_total|reservation_create_total|reservation_confirm_total|reservation_expired_total|cleanup_expired_per_run|db_connections_open|db_connections_in_use'
+```
+
+---
+
+## 快速驗證清單
+
+| 要確認的事項 | 指令 | 預期結果 |
+|---|---|---|
+| Metrics server 可達 | `curl -s http://localhost:9090/metrics \| head -5` | 含 `# HELP` 開頭行 |
+| HTTP counter 有計數 | `grep http_requests_total` | 含 method/path/status_code label |
+| Path label 使用 pattern | 同上 | `/reservations/{id}/confirm`，不是 UUID |
+| Queue 有被使用 | `grep queue_enqueue_total` | `result="success"` > 0 |
+| Reservation 建立成功 | `grep reservation_create_total` | `result="success"` > 0 |
+| DB 連線存在 | `grep db_connections_open` | 值 >= 1 |
+| Go runtime 有收集 | `grep go_goroutines` | 值 > 0 |
+
+---
+
+## 相關文件
+
+- Prometheus metrics 定義：`internal/metrics/metrics.go`
+- HTTP metrics middleware：`internal/http/middleware/metrics.go`
+- Queue metrics 裝飾器：`internal/queue/metrics_queue.go`
+- DB 連線池收集器：`internal/metrics/collector.go`
+- Metrics server 啟動設定：`cmd/api/main.go`

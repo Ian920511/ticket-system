@@ -21,6 +21,7 @@ type Config struct {
 	ShutdownTimeout   time.Duration
 	LogLevel          string
 	LogFormat         string
+	MetricsAddr       string
 }
 
 func Load() Config {
@@ -44,6 +45,7 @@ func Load() Config {
 		ShutdownTimeout:   getEnvDuration("SHUTDOWN_TIMEOUT", 10*time.Second),
 		LogLevel:          getEnv("LOG_LEVEL", "info"),
 		LogFormat:         getEnv("LOG_FORMAT", "json"),
+		MetricsAddr:       getEnv("METRICS_ADDR", ":9090"),
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"ticket-system/internal/metrics"
 	"ticket-system/internal/repository"
 )
 
@@ -55,7 +56,7 @@ func (s *CleanupService) runOnce(ctx context.Context) {
 	for i := 0; i < s.maxBatchesPerTick; i++ {
 		expired, err := s.repo.ExpireReservationsBatch(ctx, s.batchSize)
 		if err != nil {
-			s.logger.Error("expire batch failed", "error", err)
+			s.logger.ErrorContext(ctx, "expire batch failed", "error", err)
 			break
 		}
 
@@ -70,7 +71,13 @@ func (s *CleanupService) runOnce(ctx context.Context) {
 		}
 	}
 
+	// Always observe — even 0 confirms the cleanup loop is running.
+	metrics.CleanupExpiredPerRun.Observe(float64(totalExpired))
+
 	if totalExpired > 0 {
-		s.logger.Info("expired reservations", "count", totalExpired)
+		metrics.ReservationExpiredTotal.Add(float64(totalExpired))
+		s.logger.InfoContext(ctx, "expired reservations", "count", totalExpired)
 	}
+
+	s.logger.DebugContext(ctx, "cleanup tick", "expired_count", totalExpired)
 }

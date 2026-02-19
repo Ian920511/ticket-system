@@ -9,14 +9,17 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	_ "github.com/lib/pq"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"ticket-system/internal/config"
 	httpHandler "ticket-system/internal/http"
 	appmiddleware "ticket-system/internal/http/middleware"
+	"ticket-system/internal/metrics"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
 	"ticket-system/internal/service"
@@ -85,13 +88,14 @@ func main() {
 	// --- Repositories ---
 	reservationRepo := repository.NewReservationRepo(db)
 
-	// --- Queue ---
-	queue := queue.NewFIFOQueue(cfg.QueueSize, cfg.QueueTimeout)
+	// --- Queue (wrapped with metrics decorator) ---
+	rawQueue := queue.NewFIFOQueue(cfg.QueueSize, cfg.QueueTimeout)
+	instrumentedQueue := queue.NewMetricsQueue(rawQueue)
 
 	// --- Services ---
 	reservationService := service.NewReservationService(
 		reservationRepo,
-		queue,
+		instrumentedQueue,
 		cfg.ReservationTTL,
 	)
 
@@ -106,6 +110,9 @@ func main() {
 	)
 	go cleanupService.Run(ctx)
 
+	// --- DB stats collector (polls db.Stats() every 15s) ---
+	go metrics.NewDBStatsCollector(db, 15*time.Second).Run(ctx)
+
 	// --- HTTP Handlers ---
 	reservationHandler := httpHandler.NewReservationHandler(reservationService, logger)
 	healthHandler := httpHandler.NewHealthHandler(db)
@@ -113,6 +120,9 @@ func main() {
 	// --- Router ---
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
+	// RequestMetrics must come before RequestLogger so the WrapResponseWriter
+	// is already in place when RequestLogger captures the response status.
+	r.Use(appmiddleware.RequestMetrics())
 	r.Use(appmiddleware.RequestLogger(logger))
 
 	r.Get("/healthz", healthHandler.Healthz)
@@ -121,18 +131,35 @@ func main() {
 	r.Post("/reservations", reservationHandler.CreateReservation)
 	r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 
-	// --- Server ---
+	// --- API Server ---
 	srv := &http.Server{
 		Addr:    cfg.ServerAddr,
 		Handler: r,
 	}
 
-	// Start server in a goroutine
 	go func() {
 		logger.Info("server listening", "addr", cfg.ServerAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server error", "error", err)
 			os.Exit(1)
+		}
+	}()
+
+	// --- Metrics Server (separate port, not exposed on public API) ---
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", promhttp.HandlerFor(
+		metrics.Registry,
+		promhttp.HandlerOpts{Registry: metrics.Registry},
+	))
+	metricsSrv := &http.Server{
+		Addr:    cfg.MetricsAddr,
+		Handler: metricsMux,
+	}
+
+	go func() {
+		logger.Info("metrics server listening", "addr", cfg.MetricsAddr)
+		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("metrics server error", "error", err)
 		}
 	}()
 
@@ -143,21 +170,26 @@ func main() {
 	<-signalCtx.Done()
 	logger.Info("shutting down")
 
-	// 1. Stop accepting new connections, wait for in-flight requests
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer shutdownCancel()
 
+	// 1. Stop API server (drain in-flight requests first)
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("server shutdown error", "error", err)
 	}
 
-	// 2. Stop cleanup goroutine
+	// 2. Stop metrics server (Prometheus may still be scraping during API drain)
+	if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("metrics server shutdown error", "error", err)
+	}
+
+	// 3. Stop cleanup goroutine and DB collector
 	cancel()
 
-	// 3. Close queue (reject new enqueues, wake up waiters)
-	queue.Close()
+	// 4. Close queue (reject new enqueues, wake up waiters)
+	instrumentedQueue.Close()
 
-	// 4. Close DB connection pool
+	// 5. Close DB connection pool
 	if err := db.Close(); err != nil {
 		logger.Error("db close error", "error", err)
 	}

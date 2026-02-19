@@ -29,14 +29,23 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 
 			next.ServeHTTP(ww, r)
 
-			logger.InfoContext(r.Context(), "request",
+			status := ww.Status()
+			args := []any{
 				"method",      r.Method,
 				"path",        r.URL.Path,
-				"status",      ww.Status(),
+				"status",      status,
 				"duration_ms", time.Since(start).Milliseconds(),
 				"bytes",       ww.BytesWritten(),
 				"request_id",  chimiddleware.GetReqID(r.Context()),
-			)
+			}
+			switch {
+			case status >= 500:
+				logger.ErrorContext(r.Context(), "request", args...)
+			case status >= 400:
+				logger.WarnContext(r.Context(), "request", args...)
+			default:
+				logger.InfoContext(r.Context(), "request", args...)
+			}
 		})
 	}
 }

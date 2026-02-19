@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
 
+	appErr "ticket-system/internal/errors"
+	"ticket-system/internal/metrics"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
 )
@@ -35,20 +38,44 @@ func (s *ReservationService) CreateReservation(
 
 	token, err := s.queue.Enqueue(ctx)
 	if err != nil {
+		switch {
+		case errors.Is(err, appErr.ErrQueueFull):
+			metrics.ReservationCreateTotal.WithLabelValues("queue_full").Inc()
+		case errors.Is(err, appErr.ErrQueueClosed):
+			metrics.ReservationCreateTotal.WithLabelValues("queue_closed").Inc()
+		default:
+			metrics.ReservationCreateTotal.WithLabelValues("error").Inc()
+		}
 		return uuid.Nil, err
 	}
 
 	if err := s.queue.WaitTurn(ctx, token); err != nil {
+		switch {
+		case errors.Is(err, appErr.ErrQueueTimeout):
+			metrics.ReservationCreateTotal.WithLabelValues("queue_timeout").Inc()
+		case errors.Is(err, appErr.ErrQueueClosed):
+			metrics.ReservationCreateTotal.WithLabelValues("queue_closed").Inc()
+		default:
+			metrics.ReservationCreateTotal.WithLabelValues("error").Inc()
+		}
 		return uuid.Nil, err
 	}
 
 	defer s.queue.Leave(token)
 
-	return s.reservationRepo.CreateReservation(
-		ctx,
-		int(activityID),
-		s.reservationTTL,
-	)
+	id, err := s.reservationRepo.CreateReservation(ctx, int(activityID), s.reservationTTL)
+	if err != nil {
+		switch {
+		case errors.Is(err, appErr.ErrSoldOut):
+			metrics.ReservationCreateTotal.WithLabelValues("sold_out").Inc()
+		default:
+			metrics.ReservationCreateTotal.WithLabelValues("error").Inc()
+		}
+		return uuid.Nil, err
+	}
+
+	metrics.ReservationCreateTotal.WithLabelValues("success").Inc()
+	return id, nil
 }
 
 // ConfirmReservation consumes a reservation lease and creates an order atomically.
@@ -56,5 +83,16 @@ func (s *ReservationService) ConfirmReservation(
 	ctx context.Context,
 	reservationID uuid.UUID,
 ) error {
-	return s.reservationRepo.ConfirmReservation(ctx, reservationID)
+	err := s.reservationRepo.ConfirmReservation(ctx, reservationID)
+	switch {
+	case err == nil:
+		metrics.ReservationConfirmTotal.WithLabelValues("success").Inc()
+	case errors.Is(err, appErr.ErrReservationExpired):
+		metrics.ReservationConfirmTotal.WithLabelValues("expired").Inc()
+	case errors.Is(err, appErr.ErrSoldOut):
+		metrics.ReservationConfirmTotal.WithLabelValues("sold_out").Inc()
+	default:
+		metrics.ReservationConfirmTotal.WithLabelValues("error").Inc()
+	}
+	return err
 }
