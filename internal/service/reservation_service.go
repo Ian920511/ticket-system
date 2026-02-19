@@ -10,17 +10,22 @@ import (
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/metrics"
 	"ticket-system/internal/queue"
-	"ticket-system/internal/repository"
 )
 
+// reservationRepository is the subset of repository.ReservationRepo used by ReservationService.
+type reservationRepository interface {
+	CreateReservation(ctx context.Context, activityID int, ttl time.Duration) (uuid.UUID, error)
+	ConfirmReservation(ctx context.Context, reservationID uuid.UUID) error
+}
+
 type ReservationService struct {
-	reservationRepo *repository.ReservationRepo
+	reservationRepo reservationRepository
 	queue           queue.Queue
 	reservationTTL  time.Duration
 }
 
 func NewReservationService(
-	reservationRepo *repository.ReservationRepo,
+	reservationRepo reservationRepository,
 	queue queue.Queue,
 	reservationTTL time.Duration,
 ) *ReservationService {

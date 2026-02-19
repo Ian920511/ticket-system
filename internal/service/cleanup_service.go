@@ -6,11 +6,15 @@ import (
 	"time"
 
 	"ticket-system/internal/metrics"
-	"ticket-system/internal/repository"
 )
 
+// cleanupRepository is the subset of repository.ReservationRepo used by CleanupService.
+type cleanupRepository interface {
+	ExpireReservationsBatch(ctx context.Context, limit int) (int64, error)
+}
+
 type CleanupService struct {
-	repo              *repository.ReservationRepo
+	repo              cleanupRepository
 	interval          time.Duration
 	batchSize         int
 	maxBatchesPerTick int
@@ -18,7 +22,7 @@ type CleanupService struct {
 }
 
 func NewCleanupService(
-	repo *repository.ReservationRepo,
+	repo cleanupRepository,
 	interval time.Duration,
 	batchSize int,
 	logger *slog.Logger,
