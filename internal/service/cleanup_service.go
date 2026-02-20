@@ -2,15 +2,18 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
+	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/metrics"
 )
 
 // cleanupRepository is the subset of repository.ReservationRepo used by CleanupService.
 type cleanupRepository interface {
 	ExpireReservationsBatch(ctx context.Context, limit int) (int64, error)
+	ReconcileCounters(ctx context.Context) (int64, error)
 }
 
 type CleanupService struct {
@@ -56,10 +59,22 @@ func (s *CleanupService) Run(ctx context.Context) {
 
 func (s *CleanupService) runOnce(ctx context.Context) {
 	var totalExpired int64
+	driftReconciled := false // reconcile at most once per tick
 
 	for i := 0; i < s.maxBatchesPerTick; i++ {
 		expired, err := s.repo.ExpireReservationsBatch(ctx, s.batchSize)
 		if err != nil {
+			if !driftReconciled && errors.Is(err, appErr.ErrActiveReservationsDrift) {
+				fixed, rErr := s.repo.ReconcileCounters(ctx)
+				if rErr != nil {
+					s.logger.ErrorContext(ctx, "counter reconciliation failed", "error", rErr)
+					break
+				}
+				metrics.CounterDriftReconcileTotal.Add(float64(fixed))
+				s.logger.WarnContext(ctx, "counter drift reconciled", "activities_fixed", fixed)
+				driftReconciled = true
+				continue
+			}
 			s.logger.ErrorContext(ctx, "expire batch failed", "error", err)
 			break
 		}

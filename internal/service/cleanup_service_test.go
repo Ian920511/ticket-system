@@ -7,26 +7,39 @@ import (
 	"log/slog"
 	"testing"
 	"time"
+
+	appErr "ticket-system/internal/errors"
 )
 
 // ── Mock type ─────────────────────────────────────────────────────────────────
 
 type mockCleanupRepo struct {
-	results   []int64 // per-call return values for ExpireReservationsBatch
-	err       error   // returned on first call if set
+	// results[i] is the success value for the i-th call to ExpireReservationsBatch.
+	// errs[i], if non-nil, is returned instead (error takes priority over results).
+	results   []int64
+	errs      []error
 	callCount int
+
+	reconcileResult int64
+	reconcileErr    error
+	reconcileCalled int
 }
 
 func (m *mockCleanupRepo) ExpireReservationsBatch(_ context.Context, _ int) (int64, error) {
 	i := m.callCount
 	m.callCount++
-	if m.err != nil && i == 0 {
-		return 0, m.err
+	if i < len(m.errs) && m.errs[i] != nil {
+		return 0, m.errs[i]
 	}
 	if i < len(m.results) {
 		return m.results[i], nil
 	}
 	return 0, nil
+}
+
+func (m *mockCleanupRepo) ReconcileCounters(_ context.Context) (int64, error) {
+	m.reconcileCalled++
+	return m.reconcileResult, m.reconcileErr
 }
 
 // ── Helper ────────────────────────────────────────────────────────────────────
@@ -78,11 +91,65 @@ func TestCleanupRunOnce_MaxBatchesCapped(t *testing.T) {
 }
 
 func TestCleanupRunOnce_RepoError(t *testing.T) {
-	repo := &mockCleanupRepo{err: errors.New("db error")}
+	repo := &mockCleanupRepo{errs: []error{errors.New("db error")}}
 	svc := newCleanupSvc(repo, 10)
 	// Should not panic; should stop after the first failed call.
 	svc.runOnce(context.Background())
 	if repo.callCount != 1 {
 		t.Errorf("expected 1 call before break, got %d", repo.callCount)
+	}
+}
+
+func TestCleanupRunOnce_DriftReconcileAndRetry(t *testing.T) {
+	// First call: drift error → reconcile → retry returns partial batch → done.
+	repo := &mockCleanupRepo{
+		errs:            []error{appErr.ErrActiveReservationsDrift},
+		results:         []int64{0, 3}, // call 0 uses errs[0]; call 1 uses results[1]
+		reconcileResult: 1,
+	}
+	svc := newCleanupSvc(repo, 10)
+	svc.runOnce(context.Background())
+	if repo.reconcileCalled != 1 {
+		t.Errorf("expected reconcile called once, got %d", repo.reconcileCalled)
+	}
+	// callCount: 1 (drift) + 1 (retry) = 2
+	if repo.callCount != 2 {
+		t.Errorf("expected 2 ExpireReservationsBatch calls, got %d", repo.callCount)
+	}
+}
+
+func TestCleanupRunOnce_DriftReconcileFailure(t *testing.T) {
+	// Drift detected but reconciliation itself fails → break.
+	repo := &mockCleanupRepo{
+		errs:         []error{appErr.ErrActiveReservationsDrift},
+		reconcileErr: errors.New("reconcile db error"),
+	}
+	svc := newCleanupSvc(repo, 10)
+	svc.runOnce(context.Background())
+	if repo.reconcileCalled != 1 {
+		t.Errorf("expected reconcile called once, got %d", repo.reconcileCalled)
+	}
+	if repo.callCount != 1 {
+		t.Errorf("expected 1 ExpireReservationsBatch call, got %d", repo.callCount)
+	}
+}
+
+func TestCleanupRunOnce_DriftReconcileOnlyOnce(t *testing.T) {
+	// Drift occurs twice in the same tick; reconcile only fires on the first occurrence.
+	// The second drift error is treated as a regular fatal error → break.
+	repo := &mockCleanupRepo{
+		errs: []error{
+			appErr.ErrActiveReservationsDrift, // call 0: triggers reconcile + retry
+			appErr.ErrActiveReservationsDrift, // call 1: driftReconciled=true → fatal break
+		},
+		reconcileResult: 1,
+	}
+	svc := newCleanupSvc(repo, 10)
+	svc.runOnce(context.Background())
+	if repo.reconcileCalled != 1 {
+		t.Errorf("expected reconcile called exactly once, got %d", repo.reconcileCalled)
+	}
+	if repo.callCount != 2 {
+		t.Errorf("expected 2 ExpireReservationsBatch calls, got %d", repo.callCount)
 	}
 }

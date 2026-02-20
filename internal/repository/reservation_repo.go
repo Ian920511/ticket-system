@@ -209,3 +209,24 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 	}
 	return expiredTotal, nil
 }
+
+// ReconcileCounters corrects active_reservations for any activity where the
+// counter has drifted from the actual count of active reservations.
+// Returns the number of activities corrected.
+func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, error) {
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE activities a
+		SET active_reservations = (
+			SELECT COUNT(*) FROM reservations r
+			WHERE r.activity_id = a.id AND r.status = 'active'
+		)
+		WHERE a.active_reservations != (
+			SELECT COUNT(*) FROM reservations r
+			WHERE r.activity_id = a.id AND r.status = 'active'
+		)
+	`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

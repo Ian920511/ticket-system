@@ -835,3 +835,104 @@ preserves invariants and prevents counter drift from partial completion.
 Cleanup throughput increases dramatically under backlog,
 multi-worker execution becomes safe by default,
 and counter correctness remains coupled to lifecycle transitions atomically.
+
+## Decision 18: Counter Drift Recovery in CleanupService
+
+### Context
+
+`activities.active_reservations` is a derived counter maintained through strict transactional
+discipline across three lifecycle paths: CreateReservation, ConfirmReservation, and
+ExpireReservationsBatch.
+
+`ExpireReservationsBatch` detects drift by using a conditional decrement:
+
+```sql
+UPDATE activities
+SET active_reservations = active_reservations - $2
+WHERE id = $1
+  AND active_reservations >= $2
+```
+
+When the counter is lower than the number of reservations being expired (0 rows affected),
+it returns `ErrActiveReservationsDrift` to surface bugs early.
+
+### Problem
+
+With the original fail-fast strategy, a single drift event permanently halts the cleanup service
+for that tick — and every subsequent tick — until the process is restarted and/or the counter is
+manually corrected.
+
+Drift from a one-time operational cause (manual DB update, a migration side-effect, or a future
+code path that bypasses counter logic) leaves all expired reservations in `active` status
+indefinitely, blocking real bookings and causing inventory to appear artificially scarce.
+
+The fail-fast strategy is appropriate for *surfacing* bugs during development but is too disruptive
+as the only response in production.
+
+### Options Considered
+
+1) Keep fail-fast: log the error, break the cleanup loop
+- Pros: forces investigation; drift cannot be silently ignored
+- Cons: cleanup stops permanently until manual intervention; expired reservations remain active;
+  inventory shrinks incorrectly over time
+
+2) Auto-reconcile within the same `ExpireReservationsBatch` transaction
+- Pros: atomic (expiration + counter fix in one commit)
+- Cons: hides drift from the service layer; no clean separation between healing and normal work
+
+3) Reconcile in a separate transaction via a dedicated `ReconcileCounters` method, called by
+   `CleanupService` when drift is detected; retry the expired batch once; second drift in the same
+   tick is still treated as a fatal error
+- Pros: observability (metric + warn log); service remains running after one-time drift;
+  second failure signals a real loop or bug
+- Cons: two transactions (non-atomic) — acceptable since we are healing an already-inconsistent
+  state, not preventing new inconsistency
+
+### Decision
+
+Adopt option 3:
+
+- Add `ReconcileCounters(ctx) (int64, error)` to `ReservationRepo`.
+  Uses a single UPDATE to set `active_reservations` to `COUNT(*) WHERE status='active'`
+  for all activities where the counter is wrong:
+  ```sql
+  UPDATE activities a
+  SET active_reservations = (
+      SELECT COUNT(*) FROM reservations r
+      WHERE r.activity_id = a.id AND r.status = 'active'
+  )
+  WHERE a.active_reservations != (
+      SELECT COUNT(*) FROM reservations r
+      WHERE r.activity_id = a.id AND r.status = 'active'
+  )
+  ```
+- Extend `cleanupRepository` interface to include `ReconcileCounters`.
+- In `CleanupService.runOnce()`, catch `ErrActiveReservationsDrift`:
+  - Call `ReconcileCounters`, record `counter_drift_reconcile_total` metric, emit a warn log.
+  - Retry the expiration batch once (`driftReconciled` flag prevents a second reconcile).
+  - A second drift in the same tick falls through to the regular fatal-error path.
+- Add `CounterDriftReconcileTotal` Prometheus counter in the Cleanup metrics group.
+
+`ErrActiveReservationsDrift` is preserved as the detection signal from the repo layer.
+
+### Rationale
+
+Drift caused by a one-time operational event should not halt the cleanup service indefinitely.
+The metric and warn log ensure drift is still observable and alertable; it does not become silent.
+Limiting reconciliation to once per tick prevents infinite retry loops in the presence of a
+persistent bug.
+
+### Trade-offs
+
+- Auto-healing could mask a real application bug if no alert is configured on
+  `counter_drift_reconcile_total`.
+  Mitigation: treat any non-zero value of this metric as a signal requiring investigation.
+
+- The reconciliation query does a full-table scan of `reservations` per drifted activity.
+  This is acceptable because drift is rare; it is not on the normal hot path.
+
+### Outcome
+
+The cleanup service remains operational after counter drift caused by one-time operational events.
+Drift is surfaced via metric and structured log rather than causing a silent service stall.
+Persistent or recurring drift is still caught by the second-drift fatal-error path.

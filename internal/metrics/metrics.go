@@ -110,6 +110,13 @@ var (
 			Buckets: []float64{0, 1, 5, 10, 25, 50, 100, 250, 500, 1000},
 		},
 	)
+
+	CounterDriftReconcileTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "counter_drift_reconcile_total",
+			Help: "Total activity counter corrections made by the cleanup service.",
+		},
+	)
 )
 
 // DB connection pool metrics
@@ -164,6 +171,7 @@ func init() {
 		// Cleanup
 		ReservationExpiredTotal,
 		CleanupExpiredPerRun,
+		CounterDriftReconcileTotal,
 
 		// DB pool
 		DBConnectionsOpen,
