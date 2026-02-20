@@ -6,6 +6,7 @@ import (
 	"time"
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // RequestLogger returns a chi-compatible middleware that logs every request
@@ -37,6 +38,12 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 				"duration_ms", time.Since(start).Milliseconds(),
 				"bytes",       ww.BytesWritten(),
 				"request_id",  chimiddleware.GetReqID(r.Context()),
+			}
+			if spanCtx := trace.SpanFromContext(r.Context()).SpanContext(); spanCtx.IsValid() {
+				args = append(args,
+					"trace_id", spanCtx.TraceID().String(),
+					"span_id", spanCtx.SpanID().String(),
+				)
 			}
 			switch {
 			case status >= 500:

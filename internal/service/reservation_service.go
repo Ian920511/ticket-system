@@ -6,12 +6,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/metrics"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/retry"
+	"ticket-system/internal/tracing"
 )
+
+var serviceTracer = tracing.Tracer("ticket-system/service")
 
 // reservationRepository is the subset of repository.ReservationRepo used by ReservationService.
 type reservationRepository interface {
@@ -44,6 +50,12 @@ func (s *ReservationService) CreateReservation(
 	ctx context.Context,
 	activityID int64,
 ) (uuid.UUID, error) {
+	ctx, span := serviceTracer.Start(ctx, "ReservationService.CreateReservation",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(attribute.Int64("activity.id", activityID)),
+	)
+	defer span.End()
+
 	isRetryable := func(err error) bool {
 		return errors.Is(err, appErr.ErrQueueFull) || errors.Is(err, appErr.ErrQueueTimeout)
 	}
@@ -54,6 +66,12 @@ func (s *ReservationService) CreateReservation(
 		id, e = s.attemptCreateReservation(ctx, activityID)
 		return e
 	})
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	} else {
+		span.SetAttributes(attribute.String("reservation.id", id.String()))
+	}
 	return id, err
 }
 
@@ -88,6 +106,9 @@ func (s *ReservationService) attemptCreateReservation(
 
 	defer s.queue.Leave(token)
 
+	// Mark the boundary between queue wait and DB work in the parent span.
+	trace.SpanFromContext(ctx).AddEvent("queue.wait.done")
+
 	id, err := s.reservationRepo.CreateReservation(ctx, int(activityID), s.reservationTTL)
 	if err != nil {
 		switch {
@@ -108,16 +129,28 @@ func (s *ReservationService) ConfirmReservation(
 	ctx context.Context,
 	reservationID uuid.UUID,
 ) error {
+	ctx, span := serviceTracer.Start(ctx, "ReservationService.ConfirmReservation",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(attribute.String("reservation.id", reservationID.String())),
+	)
+	defer span.End()
+
 	err := s.reservationRepo.ConfirmReservation(ctx, reservationID)
 	switch {
 	case err == nil:
 		metrics.ReservationConfirmTotal.WithLabelValues("success").Inc()
 	case errors.Is(err, appErr.ErrReservationExpired):
 		metrics.ReservationConfirmTotal.WithLabelValues("expired").Inc()
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 	case errors.Is(err, appErr.ErrSoldOut):
 		metrics.ReservationConfirmTotal.WithLabelValues("sold_out").Inc()
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 	default:
 		metrics.ReservationConfirmTotal.WithLabelValues("error").Inc()
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 	}
 	return err
 }

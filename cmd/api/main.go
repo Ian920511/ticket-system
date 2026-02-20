@@ -15,6 +15,7 @@ import (
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	_ "github.com/lib/pq"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/riandyrn/otelchi"
 
 	"ticket-system/internal/config"
 	httpHandler "ticket-system/internal/http"
@@ -24,6 +25,7 @@ import (
 	"ticket-system/internal/repository"
 	"ticket-system/internal/retry"
 	"ticket-system/internal/service"
+	"ticket-system/internal/tracing"
 )
 
 func initLogger(level, format string) *slog.Logger {
@@ -83,6 +85,18 @@ func main() {
 	logger := initLogger(cfg.LogLevel, cfg.LogFormat)
 	slog.SetDefault(logger)
 
+	// --- Tracing ---
+	tracingShutdown, err := tracing.Setup(context.Background(), tracing.Config{
+		Enabled:       cfg.TracingEnabled,
+		Endpoint:      cfg.OTELEndpoint,
+		ServiceName:   cfg.OTELServiceName,
+		SamplingRatio: cfg.OTELSamplingRatio,
+	})
+	if err != nil {
+		logger.Error("failed to setup tracing", "error", err)
+		os.Exit(1)
+	}
+
 	// --- Infrastructure ---
 	db := mustConnectDB(cfg, logger)
 
@@ -90,9 +104,9 @@ func main() {
 	reservationRepo := repository.NewReservationRepo(db)
 	activityRepo := repository.NewActivityRepo(db)
 
-	// --- Queue (wrapped with metrics decorator) ---
+	// --- Queue (metrics → traced decorator stack) ---
 	rawQueue := queue.NewFIFOQueue(cfg.QueueSize, cfg.QueueTimeout)
-	instrumentedQueue := queue.NewMetricsQueue(rawQueue)
+	instrumentedQueue := queue.NewTracedQueue(queue.NewMetricsQueue(rawQueue))
 
 	// --- Services ---
 	reservationService := service.NewReservationService(
@@ -123,6 +137,8 @@ func main() {
 
 	// --- Router ---
 	r := chi.NewRouter()
+	// otelchi must be first: starts the root span and propagates W3C trace context.
+	r.Use(otelchi.Middleware(cfg.OTELServiceName, otelchi.WithChiRoutes(r)))
 	r.Use(chimiddleware.RequestID)
 	// RequestMetrics must come before RequestLogger so the WrapResponseWriter
 	// is already in place when RequestLogger captures the response status.
@@ -190,13 +206,18 @@ func main() {
 		logger.Error("metrics server shutdown error", "error", err)
 	}
 
-	// 3. Stop cleanup goroutine and DB collector
+	// 3. Flush buffered spans to the tracing backend before closing.
+	if err := tracingShutdown(shutdownCtx); err != nil {
+		logger.Error("tracing shutdown error", "error", err)
+	}
+
+	// 4. Stop cleanup goroutine and DB collector
 	cancel()
 
-	// 4. Close queue (reject new enqueues, wake up waiters)
+	// 5. Close queue (reject new enqueues, wake up waiters)
 	instrumentedQueue.Close()
 
-	// 5. Close DB connection pool
+	// 6. Close DB connection pool
 	if err := db.Close(); err != nil {
 		logger.Error("db close error", "error", err)
 	}

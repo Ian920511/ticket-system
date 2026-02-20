@@ -6,9 +6,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	"go.opentelemetry.io/otel/trace"
 
 	appErr "ticket-system/internal/errors"
+	"ticket-system/internal/tracing"
 )
+
+var repoTracer = tracing.Tracer("ticket-system/repository")
 
 type ReservationRepo struct {
 	db *sql.DB
@@ -24,6 +31,15 @@ type activityExpireCount struct {
 }
 
 func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int, ttl time.Duration) (uuid.UUID, error) {
+	ctx, span := repoTracer.Start(ctx, "ReservationRepo.CreateReservation",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.Int("activity.id", activityID),
+		),
+	)
+	defer span.End()
+
 	id := uuid.New()
 
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -44,8 +60,12 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int,
 
 	if err != nil {
 		if err == sql.ErrNoRows {
+			span.RecordError(appErr.ErrSoldOut)
+			span.SetStatus(codes.Error, appErr.ErrSoldOut.Error())
 			return uuid.Nil, appErr.ErrSoldOut
 		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return uuid.Nil, err
 	}
 
@@ -56,17 +76,31 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int,
 	`, id, activityID, int64(ttl.Seconds()))
 
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return uuid.Nil, err
 	}
 
 	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return uuid.Nil, err
 	}
 
+	span.SetAttributes(attribute.String("reservation.id", id.String()))
 	return id, nil
 }
 
 func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID uuid.UUID) error {
+	ctx, span := repoTracer.Start(ctx, "ReservationRepo.ConfirmReservation",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.String("reservation.id", reservationID.String()),
+		),
+	)
+	defer span.End()
+
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -86,8 +120,12 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 
 	if err != nil {
 		if err == sql.ErrNoRows {
+			span.RecordError(appErr.ErrReservationExpired)
+			span.SetStatus(codes.Error, appErr.ErrReservationExpired.Error())
 			return appErr.ErrReservationExpired
 		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return err
 	}
 
@@ -102,11 +140,15 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 	`, activityID)
 
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return err
 	}
 
 	rows, _ := res.RowsAffected()
 	if rows == 0 {
+		span.RecordError(appErr.ErrSoldOut)
+		span.SetStatus(codes.Error, appErr.ErrSoldOut.Error())
 		return appErr.ErrSoldOut
 	}
 
@@ -118,13 +160,29 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 	`, reservationID, activityID)
 
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return err
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	return nil
 }
 
 func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int) (int64, error) {
+	ctx, span := repoTracer.Start(ctx, "ReservationRepo.ExpireReservationsBatch",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.Int("batch.limit", limit),
+		),
+	)
+	defer span.End()
+
 	if limit <= 0 {
 		return 0, nil
 	}
@@ -214,6 +272,12 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 // counter has drifted from the actual count of active reservations.
 // Returns the number of activities corrected.
 func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, error) {
+	ctx, span := repoTracer.Start(ctx, "ReservationRepo.ReconcileCounters",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(semconv.DBSystemPostgreSQL),
+	)
+	defer span.End()
+
 	res, err := r.db.ExecContext(ctx, `
 		UPDATE activities a
 		SET active_reservations = (
@@ -226,6 +290,8 @@ func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, error) 
 		)
 	`)
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return 0, err
 	}
 	return res.RowsAffected()

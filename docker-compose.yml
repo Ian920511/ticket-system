@@ -5,8 +5,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      jaeger:
+        condition: service_started
     environment:
       DATABASE_URL: postgres://ticket:ticket@postgres:5432/ticketdb?sslmode=disable
+      TRACING_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger:4317"
+      OTEL_SERVICE_NAME: "ticket-system"
+      OTEL_SAMPLING_RATIO: "1.0"
     ports:
       - "8080:8080"
     restart: unless-stopped
@@ -27,6 +33,16 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.57
+    container_name: ticket-jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "4317:4317"    # OTLP gRPC (api → jaeger)
+    restart: unless-stopped
 
 volumes:
   pgdata:

@@ -22,6 +22,10 @@ type Config struct {
 	LogLevel          string
 	LogFormat         string
 	MetricsAddr       string
+	TracingEnabled    bool
+	OTELEndpoint      string
+	OTELServiceName   string
+	OTELSamplingRatio float64
 }
 
 func Load() Config {
@@ -46,6 +50,10 @@ func Load() Config {
 		LogLevel:          getEnv("LOG_LEVEL", "info"),
 		LogFormat:         getEnv("LOG_FORMAT", "json"),
 		MetricsAddr:       getEnv("METRICS_ADDR", ":9090"),
+		TracingEnabled:    getEnvBool("TRACING_ENABLED", false),
+		OTELEndpoint:      getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4317"),
+		OTELServiceName:   getEnv("OTEL_SERVICE_NAME", "ticket-system"),
+		OTELSamplingRatio: getEnvFloat64("OTEL_SAMPLING_RATIO", 1.0),
 	}
 }
 
@@ -80,4 +88,30 @@ func getEnvDuration(key string, fallback time.Duration) time.Duration {
 		os.Exit(1)
 	}
 	return d
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		slog.Error("invalid env var", "key", key, "value", v, "error", err)
+		os.Exit(1)
+	}
+	return b
+}
+
+func getEnvFloat64(key string, fallback float64) float64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		slog.Error("invalid env var", "key", key, "value", v, "error", err)
+		os.Exit(1)
+	}
+	return f
 }
