@@ -56,6 +56,10 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 		reqID := chimiddleware.GetReqID(r.Context())
 
 		switch {
+		case errors.Is(err, appErr.ErrRetryExceed):
+			h.logger.WarnContext(r.Context(), "retry exhausted", "activity_id", req.ActivityID, "request_id", reqID)
+			http.Error(w, "service busy, please try again later", http.StatusTooManyRequests)
+
 		case errors.Is(err, appErr.ErrQueueFull):
 			h.logger.WarnContext(r.Context(), "queue full", "activity_id", req.ActivityID, "request_id", reqID)
 			http.Error(w, "queue full", http.StatusTooManyRequests)

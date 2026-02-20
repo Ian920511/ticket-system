@@ -102,6 +102,14 @@ func TestCreateReservation_NegativeActivityID(t *testing.T) {
 	}
 }
 
+func TestCreateReservation_RetryExceed(t *testing.T) {
+	svc := &mockReservationService{createErr: appErr.ErrRetryExceed}
+	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Errorf("expected 429, got %d", rr.Code)
+	}
+}
+
 func TestCreateReservation_QueueFull(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrQueueFull}
 	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)

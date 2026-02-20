@@ -22,6 +22,7 @@ import (
 	"ticket-system/internal/metrics"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
+	"ticket-system/internal/retry"
 	"ticket-system/internal/service"
 )
 
@@ -98,6 +99,7 @@ func main() {
 		reservationRepo,
 		instrumentedQueue,
 		cfg.ReservationTTL,
+		retry.Default(),
 	)
 
 	ctx, cancel := context.WithCancel(context.Background())

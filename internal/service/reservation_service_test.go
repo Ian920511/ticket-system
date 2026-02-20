@@ -11,6 +11,7 @@ import (
 
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/queue"
+	"ticket-system/internal/retry"
 )
 
 // ── Mock types ────────────────────────────────────────────────────────────────
@@ -52,10 +53,42 @@ func (m *mockQueue) Leave(_ queue.Token) {
 
 func (m *mockQueue) Close() {}
 
+// mockQueueSequence returns different enqueue errors per call.
+type mockQueueSequence struct {
+	enqueueErrs []error // errors returned per call; nil means success
+	call        int
+	leaveCount  int
+}
+
+func (m *mockQueueSequence) Enqueue(_ context.Context) (queue.Token, error) {
+	idx := m.call
+	m.call++
+	if idx < len(m.enqueueErrs) && m.enqueueErrs[idx] != nil {
+		return "", m.enqueueErrs[idx]
+	}
+	return "token", nil
+}
+
+func (m *mockQueueSequence) WaitTurn(_ context.Context, _ queue.Token) error { return nil }
+func (m *mockQueueSequence) Leave(_ queue.Token)                              { m.leaveCount++ }
+func (m *mockQueueSequence) Close()                                           {}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-func newSvc(q *mockQueue, repo *mockReservationRepo) *ReservationService {
-	return NewReservationService(repo, q, 5*time.Minute)
+// noRetryPolicy runs only one attempt, so tests verify single-attempt behavior.
+var noRetryPolicy = retry.Policy{MaxAttempts: 1, Delay: 0}
+
+// fastRetryPolicy allows multiple attempts with zero delay for retry tests.
+func fastRetryPolicy(attempts int) retry.Policy {
+	return retry.Policy{MaxAttempts: attempts, Delay: time.Millisecond}
+}
+
+func newSvc(q queue.Queue, repo *mockReservationRepo) *ReservationService {
+	return NewReservationService(repo, q, 5*time.Minute, noRetryPolicy)
+}
+
+func newSvcWithPolicy(q queue.Queue, repo *mockReservationRepo, p retry.Policy) *ReservationService {
+	return NewReservationService(repo, q, 5*time.Minute, p)
 }
 
 // ── CreateReservation tests ───────────────────────────────────────────────────
@@ -74,11 +107,12 @@ func TestCreateReservation_Success(t *testing.T) {
 	}
 }
 
+// ErrQueueFull is retryable; with noRetryPolicy (1 attempt) it exhausts → ErrRetryExceed.
 func TestCreateReservation_QueueFull(t *testing.T) {
 	q := &mockQueue{enqueueErr: appErr.ErrQueueFull}
 	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1)
-	if !errors.Is(err, appErr.ErrQueueFull) {
-		t.Errorf("expected ErrQueueFull, got %v", err)
+	if !errors.Is(err, appErr.ErrRetryExceed) {
+		t.Errorf("expected ErrRetryExceed, got %v", err)
 	}
 }
 
@@ -90,11 +124,12 @@ func TestCreateReservation_QueueClosed(t *testing.T) {
 	}
 }
 
+// ErrQueueTimeout is retryable; with noRetryPolicy (1 attempt) → ErrRetryExceed.
 func TestCreateReservation_WaitTurnTimeout(t *testing.T) {
 	q := &mockQueue{waitTurnErr: appErr.ErrQueueTimeout}
 	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1)
-	if !errors.Is(err, appErr.ErrQueueTimeout) {
-		t.Errorf("expected ErrQueueTimeout, got %v", err)
+	if !errors.Is(err, appErr.ErrRetryExceed) {
+		t.Errorf("expected ErrRetryExceed, got %v", err)
 	}
 }
 
@@ -130,6 +165,25 @@ func TestCreateReservation_LeavesQueueOnRepoError(t *testing.T) {
 	newSvc(q, repo).CreateReservation(context.Background(), 1) //nolint:errcheck
 	if q.leaveCount != 1 {
 		t.Errorf("expected Leave to be called once, got %d", q.leaveCount)
+	}
+}
+
+// TestCreateReservation_RetrySucceedsAfterQueueFull verifies that when the queue
+// is full on the first attempt but free on the second, the service retries and succeeds.
+func TestCreateReservation_RetrySucceedsAfterQueueFull(t *testing.T) {
+	want := uuid.New()
+	q := &mockQueueSequence{enqueueErrs: []error{appErr.ErrQueueFull, nil}}
+	repo := &mockReservationRepo{createID: want}
+
+	got, err := newSvcWithPolicy(q, repo, fastRetryPolicy(3)).CreateReservation(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if q.call != 2 {
+		t.Errorf("expected 2 enqueue calls, got %d", q.call)
 	}
 }
 

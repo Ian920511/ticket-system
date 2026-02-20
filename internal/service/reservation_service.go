@@ -10,6 +10,7 @@ import (
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/metrics"
 	"ticket-system/internal/queue"
+	"ticket-system/internal/retry"
 )
 
 // reservationRepository is the subset of repository.ReservationRepo used by ReservationService.
@@ -22,17 +23,20 @@ type ReservationService struct {
 	reservationRepo reservationRepository
 	queue           queue.Queue
 	reservationTTL  time.Duration
+	retryPolicy     retry.Policy
 }
 
 func NewReservationService(
 	reservationRepo reservationRepository,
 	queue queue.Queue,
 	reservationTTL time.Duration,
+	retryPolicy retry.Policy,
 ) *ReservationService {
 	return &ReservationService{
 		reservationRepo: reservationRepo,
 		queue:           queue,
 		reservationTTL:  reservationTTL,
+		retryPolicy:     retryPolicy,
 	}
 }
 
@@ -40,7 +44,23 @@ func (s *ReservationService) CreateReservation(
 	ctx context.Context,
 	activityID int64,
 ) (uuid.UUID, error) {
+	isRetryable := func(err error) bool {
+		return errors.Is(err, appErr.ErrQueueFull) || errors.Is(err, appErr.ErrQueueTimeout)
+	}
 
+	var id uuid.UUID
+	err := retry.Do(ctx, s.retryPolicy, isRetryable, func() error {
+		var e error
+		id, e = s.attemptCreateReservation(ctx, activityID)
+		return e
+	})
+	return id, err
+}
+
+func (s *ReservationService) attemptCreateReservation(
+	ctx context.Context,
+	activityID int64,
+) (uuid.UUID, error) {
 	token, err := s.queue.Enqueue(ctx)
 	if err != nil {
 		switch {
