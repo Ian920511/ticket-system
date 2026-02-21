@@ -14,9 +14,15 @@ import (
 	"ticket-system/internal/repository"
 )
 
+type listActivitiesResponse struct {
+	Total      int                  `json:"total"`
+	Activities []*repository.Activity `json:"activities"`
+}
+
 type activityRepository interface {
 	CreateActivity(ctx context.Context, name string, totalTickets int) (*repository.Activity, error)
 	GetActivity(ctx context.Context, id int64) (*repository.Activity, error)
+	ListActivities(ctx context.Context, limit, offset int) ([]*repository.Activity, int, error)
 }
 
 type ActivityHandler struct {
@@ -62,6 +68,34 @@ func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(activity)
+}
+
+func (h *ActivityHandler) ListActivities(w http.ResponseWriter, r *http.Request) {
+	limit := 20
+	offset := 0
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
+			limit = n
+		}
+	}
+	if v := r.URL.Query().Get("offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+
+	activities, total, err := h.repo.ListActivities(r.Context(), limit, offset)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "list activities failed", "error", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if activities == nil {
+		activities = []*repository.Activity{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(listActivitiesResponse{Total: total, Activities: activities})
 }
 
 func (h *ActivityHandler) GetActivity(w http.ResponseWriter, r *http.Request) {

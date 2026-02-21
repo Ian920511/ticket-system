@@ -33,6 +33,15 @@ var testDB *sql.DB
 // schema creates the tables needed for tests.
 // IF NOT EXISTS makes this safe to run against a DB that already has migrations.
 const schema = `
+CREATE TABLE IF NOT EXISTS users (
+    id           UUID        PRIMARY KEY,
+    email        TEXT        UNIQUE NOT NULL,
+    password     TEXT        NOT NULL,
+    role         TEXT        NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+    status       TEXT        NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned')),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS activities (
     id                   BIGSERIAL PRIMARY KEY,
     name                 TEXT NOT NULL,
@@ -49,6 +58,7 @@ CREATE TABLE IF NOT EXISTS activities (
 CREATE TABLE IF NOT EXISTS reservations (
     id          UUID        PRIMARY KEY,
     activity_id INT         NOT NULL REFERENCES activities(id),
+    user_id     UUID        NOT NULL REFERENCES users(id),
     status      TEXT        NOT NULL CHECK (status IN ('active', 'confirmed', 'expired')),
     expires_at  TIMESTAMPTZ NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -57,6 +67,7 @@ CREATE TABLE IF NOT EXISTS reservations (
 CREATE TABLE IF NOT EXISTS orders (
     id             BIGSERIAL PRIMARY KEY,
     activity_id    BIGINT    NOT NULL REFERENCES activities(id),
+    user_id        UUID      NOT NULL REFERENCES users(id),
     status         TEXT      NOT NULL,
     created_at     TIMESTAMP NOT NULL DEFAULT NOW(),
     reservation_id UUID      UNIQUE REFERENCES reservations(id)
@@ -90,7 +101,7 @@ func TestMain(m *testing.M) {
 // truncateAll removes all rows between test cases.
 func truncateAll(t *testing.T) {
 	t.Helper()
-	if _, err := testDB.Exec("TRUNCATE orders, reservations, activities RESTART IDENTITY CASCADE"); err != nil {
+	if _, err := testDB.Exec("TRUNCATE orders, reservations, activities, users RESTART IDENTITY CASCADE"); err != nil {
 		t.Fatalf("truncateAll: %v", err)
 	}
 }
@@ -110,6 +121,20 @@ func insertActivity(t *testing.T, totalTickets int) int64 {
 	return id
 }
 
+// insertUser creates a test user and returns its UUID.
+func insertUser(t *testing.T) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	_, err := testDB.Exec(
+		`INSERT INTO users (id, email, password) VALUES ($1, $2, 'hashed')`,
+		id, fmt.Sprintf("user-%s@test.com", id.String()),
+	)
+	if err != nil {
+		t.Fatalf("insertUser: %v", err)
+	}
+	return id
+}
+
 func newRepo() *repository.ReservationRepo {
 	return repository.NewReservationRepo(testDB)
 }
@@ -119,10 +144,11 @@ func newRepo() *repository.ReservationRepo {
 func TestCreateReservation_Basic(t *testing.T) {
 	truncateAll(t)
 	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	id, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	id, err := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -146,17 +172,42 @@ func TestCreateReservation_Basic(t *testing.T) {
 func TestCreateReservation_SoldOut(t *testing.T) {
 	truncateAll(t)
 	activityID := insertActivity(t, 1)
+	user1 := insertUser(t)
+	user2 := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	_, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	_, err := repo.CreateReservation(ctx, int(activityID), user1, 30*time.Second)
 	if err != nil {
 		t.Fatalf("first reservation failed: %v", err)
 	}
 
-	_, err = repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	_, err = repo.CreateReservation(ctx, int(activityID), user2, 30*time.Second)
 	if !errors.Is(err, appErr.ErrSoldOut) {
 		t.Fatalf("expected ErrSoldOut, got %v", err)
+	}
+}
+
+func TestCreateReservation_AlreadyPurchased(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Create and confirm a reservation for this user
+	resID, err := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("first reservation: %v", err)
+	}
+	if err := repo.ConfirmReservation(ctx, resID, userID); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+
+	// Second reservation for same user+activity must fail
+	_, err = repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	if !errors.Is(err, appErr.ErrAlreadyPurchased) {
+		t.Errorf("expected ErrAlreadyPurchased, got %v", err)
 	}
 }
 
@@ -165,15 +216,16 @@ func TestCreateReservation_SoldOut(t *testing.T) {
 func TestConfirmReservation_Basic(t *testing.T) {
 	truncateAll(t)
 	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	if err := repo.ConfirmReservation(ctx, reservationID); err != nil {
+	if err := repo.ConfirmReservation(ctx, reservationID, userID); err != nil {
 		t.Fatalf("ConfirmReservation: %v", err)
 	}
 
@@ -200,17 +252,38 @@ func TestConfirmReservation_Basic(t *testing.T) {
 func TestConfirmReservation_Expired(t *testing.T) {
 	truncateAll(t)
 	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, int(activityID), -1*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, int(activityID), userID, -1*time.Second)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	err = repo.ConfirmReservation(ctx, reservationID)
+	err = repo.ConfirmReservation(ctx, reservationID, userID)
 	if !errors.Is(err, appErr.ErrReservationExpired) {
 		t.Fatalf("expected ErrReservationExpired, got %v", err)
+	}
+}
+
+// TestConfirmReservation_WrongUser verifies ownership enforcement.
+func TestConfirmReservation_WrongUser(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	owner := insertUser(t)
+	other := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, int(activityID), owner, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	err = repo.ConfirmReservation(ctx, resID, other)
+	if !errors.Is(err, appErr.ErrReservationExpired) {
+		t.Errorf("expected ErrReservationExpired (ownership mismatch), got %v", err)
 	}
 }
 
@@ -219,15 +292,16 @@ func TestConfirmReservation_Expired(t *testing.T) {
 func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
 	truncateAll(t)
 	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, _ := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	reservationID, _ := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
 
-	if err := repo.ConfirmReservation(ctx, reservationID); err != nil {
+	if err := repo.ConfirmReservation(ctx, reservationID, userID); err != nil {
 		t.Fatalf("first confirm: %v", err)
 	}
-	if err := repo.ConfirmReservation(ctx, reservationID); err == nil {
+	if err := repo.ConfirmReservation(ctx, reservationID, userID); err == nil {
 		t.Fatal("expected error on second confirm, got nil")
 	}
 }
@@ -236,18 +310,19 @@ func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
 func TestConfirmReservation_OrderIdempotent(t *testing.T) {
 	truncateAll(t)
 	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, _ := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
-	repo.ConfirmReservation(ctx, reservationID)
+	reservationID, _ := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	repo.ConfirmReservation(ctx, reservationID, userID)
 
 	// A second INSERT with the same reservation_id must be silently ignored.
 	_, err := testDB.Exec(`
-		INSERT INTO orders (reservation_id, activity_id, status)
-		VALUES ($1, $2, 'created')
+		INSERT INTO orders (reservation_id, activity_id, user_id, status)
+		VALUES ($1, $2, $3, 'created')
 		ON CONFLICT (reservation_id) DO NOTHING
-	`, reservationID, activityID)
+	`, reservationID, activityID, userID)
 	if err != nil {
 		t.Fatalf("idempotent insert: %v", err)
 	}
@@ -268,7 +343,8 @@ func TestExpireReservationsBatch_Basic(t *testing.T) {
 	ctx := context.Background()
 
 	for i := 0; i < 3; i++ {
-		if _, err := repo.CreateReservation(ctx, int(activityID), -1*time.Second); err != nil {
+		u := insertUser(t)
+		if _, err := repo.CreateReservation(ctx, int(activityID), u, -1*time.Second); err != nil {
 			t.Fatalf("CreateReservation[%d]: %v", i, err)
 		}
 	}
@@ -297,16 +373,17 @@ func TestExpireReservationsBatch_Basic(t *testing.T) {
 func TestExpireReservationsBatch_DoesNotTouchConfirmed(t *testing.T) {
 	truncateAll(t)
 	activityID := insertActivity(t, 10)
+	u1, u2, u3 := insertUser(t), insertUser(t), insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
 	// Confirm 1 ticket (normal TTL).
-	validID, _ := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
-	repo.ConfirmReservation(ctx, validID)
+	validID, _ := repo.CreateReservation(ctx, int(activityID), u1, 30*time.Second)
+	repo.ConfirmReservation(ctx, validID, u1)
 
 	// Add 2 expired active reservations.
-	repo.CreateReservation(ctx, int(activityID), -1*time.Second)
-	repo.CreateReservation(ctx, int(activityID), -1*time.Second)
+	repo.CreateReservation(ctx, int(activityID), u2, -1*time.Second)
+	repo.CreateReservation(ctx, int(activityID), u3, -1*time.Second)
 
 	n, err := repo.ExpireReservationsBatch(ctx, 100)
 	if err != nil {
@@ -338,11 +415,12 @@ func TestExpireReservationsBatch_ZeroLimit(t *testing.T) {
 func TestExpireReservationsBatch_NothingToExpire(t *testing.T) {
 	truncateAll(t)
 	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
 	// Active reservation with a valid TTL – must NOT be expired.
-	repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
 
 	n, err := repo.ExpireReservationsBatch(ctx, 100)
 	if err != nil {
@@ -356,7 +434,7 @@ func TestExpireReservationsBatch_NothingToExpire(t *testing.T) {
 // ── Concurrency / Oversell Protection ────────────────────────────────────────
 
 // TestConcurrentCreateReservation_NoOverselling is the primary correctness test.
-// 100 goroutines compete for 10 tickets; active + confirmed must never exceed total.
+// 100 goroutines (each with a unique user) compete for 10 tickets.
 func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
 	truncateAll(t)
 
@@ -367,21 +445,27 @@ func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
 	repo := newRepo()
 	ctx := context.Background()
 
+	// Pre-create users so we don't race on insertUser inside goroutines.
+	users := make([]uuid.UUID, goroutines)
+	for i := range users {
+		users[i] = insertUser(t)
+	}
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var successCount int
 
 	for i := 0; i < goroutines; i++ {
 		wg.Add(1)
-		go func() {
+		go func(uid uuid.UUID) {
 			defer wg.Done()
-			_, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+			_, err := repo.CreateReservation(ctx, int(activityID), uid, 30*time.Second)
 			if err == nil {
 				mu.Lock()
 				successCount++
 				mu.Unlock()
 			}
-		}()
+		}(users[i])
 	}
 	wg.Wait()
 
@@ -411,29 +495,34 @@ func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
 	repo := newRepo()
 	ctx := context.Background()
 
-	ids := make([]uuid.UUID, totalTickets)
+	type resEntry struct {
+		id     uuid.UUID
+		userID uuid.UUID
+	}
+	entries := make([]resEntry, totalTickets)
 	for i := 0; i < totalTickets; i++ {
-		id, err := repo.CreateReservation(ctx, int(activityID), 30*time.Second)
+		uid := insertUser(t)
+		id, err := repo.CreateReservation(ctx, int(activityID), uid, 30*time.Second)
 		if err != nil {
 			t.Fatalf("CreateReservation[%d]: %v", i, err)
 		}
-		ids[i] = id
+		entries[i] = resEntry{id: id, userID: uid}
 	}
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var confirmOK int
 
-	for _, id := range ids {
+	for _, e := range entries {
 		wg.Add(1)
-		go func(rid uuid.UUID) {
+		go func(e resEntry) {
 			defer wg.Done()
-			if err := repo.ConfirmReservation(ctx, rid); err == nil {
+			if err := repo.ConfirmReservation(ctx, e.id, e.userID); err == nil {
 				mu.Lock()
 				confirmOK++
 				mu.Unlock()
 			}
-		}(id)
+		}(e)
 	}
 	wg.Wait()
 

@@ -15,6 +15,7 @@ import (
 
 	appErr "ticket-system/internal/errors"
 	apphttp "ticket-system/internal/http"
+	httpmw "ticket-system/internal/http/middleware"
 )
 
 func noopLogger() *slog.Logger {
@@ -29,12 +30,19 @@ type mockReservationService struct {
 	confirmErr error
 }
 
-func (m *mockReservationService) CreateReservation(_ context.Context, _ int64) (uuid.UUID, error) {
+func (m *mockReservationService) CreateReservation(_ context.Context, _ int64, _ uuid.UUID) (uuid.UUID, error) {
 	return m.createID, m.createErr
 }
 
-func (m *mockReservationService) ConfirmReservation(_ context.Context, _ uuid.UUID) error {
+func (m *mockReservationService) ConfirmReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) error {
 	return m.confirmErr
+}
+
+// withAuthUser injects a dummy AuthenticatedUser into the request context.
+func withAuthUser(r *http.Request) *http.Request {
+	user := httpmw.AuthenticatedUser{ID: uuid.New(), Email: "test@example.com", Role: "user"}
+	ctx := context.WithValue(r.Context(), httpmw.UserContextKey, user)
+	return r.WithContext(ctx)
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -44,6 +52,7 @@ func postCreateReservation(t *testing.T, body string, svc *mockReservationServic
 	handler := apphttp.NewReservationHandler(svc, noopLogger())
 	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
+	req = withAuthUser(req)
 	rr := httptest.NewRecorder()
 	handler.CreateReservation(rr, req)
 	return rr
@@ -57,6 +66,7 @@ func postConfirmReservation(t *testing.T, id string, svc *mockReservationService
 	r.Post("/reservations/{id}/confirm", handler.ConfirmReservation)
 
 	req := httptest.NewRequest(http.MethodPost, "/reservations/"+id+"/confirm", nil)
+	req = withAuthUser(req)
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req)
 	return rr

@@ -11,4 +11,12 @@ var (
 	ErrReservationExpired      = errors.New("reservation expired")
 	ErrActiveReservationsDrift = errors.New("active reservations drift detected during batch expire")
 	ErrActivityNotFound        = errors.New("activity not found")
+
+	ErrEmailTaken         = errors.New("email already taken")
+	ErrInvalidCredentials = errors.New("invalid credentials")
+	ErrUserBanned         = errors.New("user is banned")
+	ErrAlreadyPurchased   = errors.New("already purchased a ticket for this activity")
+	ErrAlreadyInQueue     = errors.New("user already in queue")
+	ErrForbidden          = errors.New("forbidden")
+	ErrUserNotFound       = errors.New("user not found")
 )

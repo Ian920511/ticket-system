@@ -31,7 +31,7 @@ func TestTracedQueue_Enqueue_CreatesSpan(t *testing.T) {
 	q := NewTracedQueue(NewFIFOQueue(10, time.Second))
 	defer q.Close()
 
-	token, err := q.Enqueue(context.Background())
+	token, err := q.Enqueue(context.Background(), "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestTracedQueue_WaitTurn_CreatesSpan(t *testing.T) {
 	q := NewTracedQueue(NewFIFOQueue(10, time.Second))
 	defer q.Close()
 
-	token, err := q.Enqueue(context.Background())
+	token, err := q.Enqueue(context.Background(), "")
 	if err != nil {
 		t.Fatalf("enqueue error: %v", err)
 	}

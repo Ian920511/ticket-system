@@ -33,6 +33,10 @@ func (m *mockActivityRepository) GetActivity(_ context.Context, _ int64) (*repos
 	return m.getActivity, m.getErr
 }
 
+func (m *mockActivityRepository) ListActivities(_ context.Context, _, _ int) ([]*repository.Activity, int, error) {
+	return nil, 0, nil
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 func postCreateActivity(t *testing.T, body string, repo *mockActivityRepository) *httptest.ResponseRecorder {

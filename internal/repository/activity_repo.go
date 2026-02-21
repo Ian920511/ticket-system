@@ -54,6 +54,48 @@ func (r *ActivityRepo) CreateActivity(ctx context.Context, name string, totalTic
 	return &a, nil
 }
 
+func (r *ActivityRepo) ListActivities(ctx context.Context, limit, offset int) ([]*Activity, int, error) {
+	ctx, span := activityTracer.Start(ctx, "ActivityRepo.ListActivities",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(semconv.DBSystemPostgreSQL),
+	)
+	defer span.End()
+
+	var total int
+	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activities`).Scan(&total)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, 0, err
+	}
+
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, name, total_tickets, confirmed_tickets, active_reservations
+		FROM activities
+		ORDER BY id DESC
+		LIMIT $1 OFFSET $2
+	`, limit, offset)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var activities []*Activity
+	for rows.Next() {
+		var a Activity
+		if err := rows.Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return nil, 0, err
+		}
+		a.AvailableTickets = a.TotalTickets - a.ConfirmedTickets - a.ActiveReservations
+		activities = append(activities, &a)
+	}
+	return activities, total, rows.Err()
+}
+
 func (r *ActivityRepo) GetActivity(ctx context.Context, id int64) (*Activity, error) {
 	ctx, span := activityTracer.Start(ctx, "ActivityRepo.GetActivity",
 		trace.WithSpanKind(trace.SpanKindClient),

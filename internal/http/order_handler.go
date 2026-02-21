@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/google/uuid"
+
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/service"
 )
@@ -39,6 +41,7 @@ func (h *OrderHandler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 	reservationID, err := h.svc.CreateOrder(
 		r.Context(),
 		req.ActivityID,
+		uuid.Nil,
 	)
 
 	switch err {

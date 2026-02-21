@@ -22,11 +22,11 @@ type mockReservationRepo struct {
 	confirmErr error
 }
 
-func (m *mockReservationRepo) CreateReservation(_ context.Context, _ int, _ time.Duration) (uuid.UUID, error) {
+func (m *mockReservationRepo) CreateReservation(_ context.Context, _ int, _ uuid.UUID, _ time.Duration) (uuid.UUID, error) {
 	return m.createID, m.createErr
 }
 
-func (m *mockReservationRepo) ConfirmReservation(_ context.Context, _ uuid.UUID) error {
+func (m *mockReservationRepo) ConfirmReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) error {
 	return m.confirmErr
 }
 
@@ -36,7 +36,7 @@ type mockQueue struct {
 	leaveCount  int
 }
 
-func (m *mockQueue) Enqueue(_ context.Context) (queue.Token, error) {
+func (m *mockQueue) Enqueue(_ context.Context, _ string) (queue.Token, error) {
 	if m.enqueueErr != nil {
 		return "", m.enqueueErr
 	}
@@ -60,7 +60,7 @@ type mockQueueSequence struct {
 	leaveCount  int
 }
 
-func (m *mockQueueSequence) Enqueue(_ context.Context) (queue.Token, error) {
+func (m *mockQueueSequence) Enqueue(_ context.Context, _ string) (queue.Token, error) {
 	idx := m.call
 	m.call++
 	if idx < len(m.enqueueErrs) && m.enqueueErrs[idx] != nil {
@@ -98,7 +98,7 @@ func TestCreateReservation_Success(t *testing.T) {
 	q := &mockQueue{}
 	repo := &mockReservationRepo{createID: want}
 
-	got, err := newSvc(q, repo).CreateReservation(context.Background(), 1)
+	got, err := newSvc(q, repo).CreateReservation(context.Background(), 1, uuid.Nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestCreateReservation_Success(t *testing.T) {
 // ErrQueueFull is retryable; with noRetryPolicy (1 attempt) it exhausts → ErrRetryExceed.
 func TestCreateReservation_QueueFull(t *testing.T) {
 	q := &mockQueue{enqueueErr: appErr.ErrQueueFull}
-	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1)
+	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1, uuid.Nil)
 	if !errors.Is(err, appErr.ErrRetryExceed) {
 		t.Errorf("expected ErrRetryExceed, got %v", err)
 	}
@@ -118,7 +118,7 @@ func TestCreateReservation_QueueFull(t *testing.T) {
 
 func TestCreateReservation_QueueClosed(t *testing.T) {
 	q := &mockQueue{enqueueErr: appErr.ErrQueueClosed}
-	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1)
+	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1, uuid.Nil)
 	if !errors.Is(err, appErr.ErrQueueClosed) {
 		t.Errorf("expected ErrQueueClosed, got %v", err)
 	}
@@ -127,7 +127,7 @@ func TestCreateReservation_QueueClosed(t *testing.T) {
 // ErrQueueTimeout is retryable; with noRetryPolicy (1 attempt) → ErrRetryExceed.
 func TestCreateReservation_WaitTurnTimeout(t *testing.T) {
 	q := &mockQueue{waitTurnErr: appErr.ErrQueueTimeout}
-	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1)
+	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1, uuid.Nil)
 	if !errors.Is(err, appErr.ErrRetryExceed) {
 		t.Errorf("expected ErrRetryExceed, got %v", err)
 	}
@@ -135,7 +135,7 @@ func TestCreateReservation_WaitTurnTimeout(t *testing.T) {
 
 func TestCreateReservation_WaitTurnQueueClosed(t *testing.T) {
 	q := &mockQueue{waitTurnErr: appErr.ErrQueueClosed}
-	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1)
+	_, err := newSvc(q, &mockReservationRepo{}).CreateReservation(context.Background(), 1, uuid.Nil)
 	if !errors.Is(err, appErr.ErrQueueClosed) {
 		t.Errorf("expected ErrQueueClosed, got %v", err)
 	}
@@ -144,7 +144,7 @@ func TestCreateReservation_WaitTurnQueueClosed(t *testing.T) {
 func TestCreateReservation_SoldOut(t *testing.T) {
 	q := &mockQueue{}
 	repo := &mockReservationRepo{createErr: appErr.ErrSoldOut}
-	_, err := newSvc(q, repo).CreateReservation(context.Background(), 1)
+	_, err := newSvc(q, repo).CreateReservation(context.Background(), 1, uuid.Nil)
 	if !errors.Is(err, appErr.ErrSoldOut) {
 		t.Errorf("expected ErrSoldOut, got %v", err)
 	}
@@ -153,7 +153,7 @@ func TestCreateReservation_SoldOut(t *testing.T) {
 func TestCreateReservation_RepoError(t *testing.T) {
 	q := &mockQueue{}
 	repo := &mockReservationRepo{createErr: io.ErrUnexpectedEOF}
-	_, err := newSvc(q, repo).CreateReservation(context.Background(), 1)
+	_, err := newSvc(q, repo).CreateReservation(context.Background(), 1, uuid.Nil)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("expected ErrUnexpectedEOF, got %v", err)
 	}
@@ -162,7 +162,7 @@ func TestCreateReservation_RepoError(t *testing.T) {
 func TestCreateReservation_LeavesQueueOnRepoError(t *testing.T) {
 	q := &mockQueue{}
 	repo := &mockReservationRepo{createErr: appErr.ErrSoldOut}
-	newSvc(q, repo).CreateReservation(context.Background(), 1) //nolint:errcheck
+	newSvc(q, repo).CreateReservation(context.Background(), 1, uuid.Nil) //nolint:errcheck
 	if q.leaveCount != 1 {
 		t.Errorf("expected Leave to be called once, got %d", q.leaveCount)
 	}
@@ -175,7 +175,7 @@ func TestCreateReservation_RetrySucceedsAfterQueueFull(t *testing.T) {
 	q := &mockQueueSequence{enqueueErrs: []error{appErr.ErrQueueFull, nil}}
 	repo := &mockReservationRepo{createID: want}
 
-	got, err := newSvcWithPolicy(q, repo, fastRetryPolicy(3)).CreateReservation(context.Background(), 1)
+	got, err := newSvcWithPolicy(q, repo, fastRetryPolicy(3)).CreateReservation(context.Background(), 1, uuid.Nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -191,7 +191,7 @@ func TestCreateReservation_RetrySucceedsAfterQueueFull(t *testing.T) {
 
 func TestConfirmReservation_Success(t *testing.T) {
 	repo := &mockReservationRepo{}
-	err := newSvc(&mockQueue{}, repo).ConfirmReservation(context.Background(), uuid.New())
+	err := newSvc(&mockQueue{}, repo).ConfirmReservation(context.Background(), uuid.New(), uuid.Nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestConfirmReservation_Success(t *testing.T) {
 
 func TestConfirmReservation_Expired(t *testing.T) {
 	repo := &mockReservationRepo{confirmErr: appErr.ErrReservationExpired}
-	err := newSvc(&mockQueue{}, repo).ConfirmReservation(context.Background(), uuid.New())
+	err := newSvc(&mockQueue{}, repo).ConfirmReservation(context.Background(), uuid.New(), uuid.Nil)
 	if !errors.Is(err, appErr.ErrReservationExpired) {
 		t.Errorf("expected ErrReservationExpired, got %v", err)
 	}
@@ -207,7 +207,7 @@ func TestConfirmReservation_Expired(t *testing.T) {
 
 func TestConfirmReservation_SoldOut(t *testing.T) {
 	repo := &mockReservationRepo{confirmErr: appErr.ErrSoldOut}
-	err := newSvc(&mockQueue{}, repo).ConfirmReservation(context.Background(), uuid.New())
+	err := newSvc(&mockQueue{}, repo).ConfirmReservation(context.Background(), uuid.New(), uuid.Nil)
 	if !errors.Is(err, appErr.ErrSoldOut) {
 		t.Errorf("expected ErrSoldOut, got %v", err)
 	}

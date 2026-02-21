@@ -24,13 +24,13 @@ func NewTracedQueue(inner Queue) *TracedQueue {
 	}
 }
 
-func (t *TracedQueue) Enqueue(ctx context.Context) (Token, error) {
+func (t *TracedQueue) Enqueue(ctx context.Context, userID string) (Token, error) {
 	ctx, span := t.tracer.Start(ctx, "queue.Enqueue",
 		trace.WithSpanKind(trace.SpanKindInternal),
 	)
 	defer span.End()
 
-	token, err := t.inner.Enqueue(ctx)
+	token, err := t.inner.Enqueue(ctx, userID)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())

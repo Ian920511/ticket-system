@@ -21,14 +21,16 @@ func NewMetricsQueue(inner Queue) *MetricsQueue {
 	return &MetricsQueue{inner: inner}
 }
 
-func (m *MetricsQueue) Enqueue(ctx context.Context) (Token, error) {
-	token, err := m.inner.Enqueue(ctx)
+func (m *MetricsQueue) Enqueue(ctx context.Context, userID string) (Token, error) {
+	token, err := m.inner.Enqueue(ctx, userID)
 	if err != nil {
 		switch {
 		case errors.Is(err, appErr.ErrQueueFull):
 			metrics.QueueEnqueueTotal.WithLabelValues("queue_full").Inc()
 		case errors.Is(err, appErr.ErrQueueClosed):
 			metrics.QueueEnqueueTotal.WithLabelValues("queue_closed").Inc()
+		case errors.Is(err, appErr.ErrAlreadyInQueue):
+			metrics.QueueEnqueueTotal.WithLabelValues("already_in_queue").Inc()
 		default:
 			metrics.QueueEnqueueTotal.WithLabelValues("error").Inc()
 		}

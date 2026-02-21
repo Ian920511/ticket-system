@@ -30,12 +30,13 @@ type activityExpireCount struct {
 	Cnt        int64
 }
 
-func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int, ttl time.Duration) (uuid.UUID, error) {
+func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int, userID uuid.UUID, ttl time.Duration) (uuid.UUID, error) {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.CreateReservation",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			semconv.DBSystemPostgreSQL,
 			attribute.Int("activity.id", activityID),
+			attribute.String("user.id", userID.String()),
 		),
 	)
 	defer span.End()
@@ -47,6 +48,25 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int,
 		return uuid.Nil, err
 	}
 	defer tx.Rollback()
+
+	// 檢查 user 是否已對此 activity 有 confirmed 預約
+	var alreadyPurchased bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM reservations
+			WHERE user_id = $1 AND activity_id = $2 AND status = 'confirmed'
+		)
+	`, userID, activityID).Scan(&alreadyPurchased)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return uuid.Nil, err
+	}
+	if alreadyPurchased {
+		span.RecordError(appErr.ErrAlreadyPurchased)
+		span.SetStatus(codes.Error, appErr.ErrAlreadyPurchased.Error())
+		return uuid.Nil, appErr.ErrAlreadyPurchased
+	}
 
 	//檢查 availability
 	var newActive int
@@ -71,9 +91,9 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int,
 
 	//建立 reservation
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO reservations (id, activity_id, status, expires_at)
-		VALUES ($1, $2, 'active', now() + ($3 * interval '1 second'))
-	`, id, activityID, int64(ttl.Seconds()))
+		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, 'active', now() + ($4 * interval '1 second'))
+	`, id, activityID, userID, int64(ttl.Seconds()))
 
 	if err != nil {
 		span.RecordError(err)
@@ -91,12 +111,13 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int,
 	return id, nil
 }
 
-func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID uuid.UUID) error {
+func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.ConfirmReservation",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			semconv.DBSystemPostgreSQL,
 			attribute.String("reservation.id", reservationID.String()),
+			attribute.String("user.id", userID.String()),
 		),
 	)
 	defer span.End()
@@ -107,16 +128,17 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 	}
 	defer tx.Rollback()
 
-	//reservation：active -> confirmed
+	//reservation：active -> confirmed (must belong to user)
 	var activityID int64
 	err = tx.QueryRowContext(ctx, `
 		UPDATE reservations
 		SET status = 'confirmed'
 		WHERE id = $1
+		  AND user_id = $2
 		  AND status = 'active'
 		  AND expires_at > now()
 		RETURNING activity_id
-	`, reservationID).Scan(&activityID)
+	`, reservationID, userID).Scan(&activityID)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -154,10 +176,10 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 
 	// create order
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO orders (reservation_id, activity_id, status)
-		VALUES ($1, $2, 'created')
+		INSERT INTO orders (reservation_id, activity_id, user_id, status)
+		VALUES ($1, $2, $3, 'created')
 		ON CONFLICT (reservation_id) DO NOTHING
-	`, reservationID, activityID)
+	`, reservationID, activityID, userID)
 
 	if err != nil {
 		span.RecordError(err)

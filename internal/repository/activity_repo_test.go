@@ -116,9 +116,10 @@ func TestGetActivity_ReflectsReservationCounts(t *testing.T) {
 	ctx := context.Background()
 
 	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
 
 	reservationRepo := repository.NewReservationRepo(testDB)
-	_, err := reservationRepo.CreateReservation(ctx, int(activityID), 30*time.Second)
+	_, err := reservationRepo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}

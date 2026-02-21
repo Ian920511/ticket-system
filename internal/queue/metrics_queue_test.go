@@ -69,7 +69,7 @@ func TestMetricsQueue_Enqueue_Success(t *testing.T) {
 	q := NewMetricsQueue(NewFIFOQueue(10, 5*time.Second))
 	defer q.Close()
 
-	_, err := q.Enqueue(context.Background())
+	_, err := q.Enqueue(context.Background(), "")
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -91,9 +91,9 @@ func TestMetricsQueue_Enqueue_QueueFull(t *testing.T) {
 	defer q.Close()
 
 	ctx := context.Background()
-	q.Enqueue(ctx) // fills the only slot
+	q.Enqueue(ctx, "") // fills the only slot
 
-	_, err := q.Enqueue(ctx)
+	_, err := q.Enqueue(ctx, "")
 	if err != appErr.ErrQueueFull {
 		t.Fatalf("expected ErrQueueFull, got %v", err)
 	}
@@ -111,7 +111,7 @@ func TestMetricsQueue_Enqueue_QueueClosed(t *testing.T) {
 	q := NewMetricsQueue(NewFIFOQueue(10, 5*time.Second))
 	q.Close()
 
-	_, err := q.Enqueue(context.Background())
+	_, err := q.Enqueue(context.Background(), "")
 	if err != appErr.ErrQueueClosed {
 		t.Fatalf("expected ErrQueueClosed, got %v", err)
 	}
@@ -131,7 +131,7 @@ func TestMetricsQueue_Leave_DecrementsDepth(t *testing.T) {
 	defer q.Close()
 
 	ctx := context.Background()
-	token, err := q.Enqueue(ctx)
+	token, err := q.Enqueue(ctx, "")
 	if err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestMetricsQueue_WaitTurn_ObservesDuration(t *testing.T) {
 	defer q.Close()
 
 	ctx := context.Background()
-	token, err := q.Enqueue(ctx)
+	token, err := q.Enqueue(ctx, "")
 	if err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}

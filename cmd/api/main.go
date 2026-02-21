@@ -103,6 +103,7 @@ func main() {
 	// --- Repositories ---
 	reservationRepo := repository.NewReservationRepo(db)
 	activityRepo := repository.NewActivityRepo(db)
+	userRepo := repository.NewUserRepo(db)
 
 	// --- Queue (metrics → traced decorator stack) ---
 	rawQueue := queue.NewFIFOQueue(cfg.QueueSize, cfg.QueueTimeout)
@@ -134,6 +135,8 @@ func main() {
 	reservationHandler := httpHandler.NewReservationHandler(reservationService, logger)
 	activityHandler := httpHandler.NewActivityHandler(activityRepo, logger)
 	healthHandler := httpHandler.NewHealthHandler(db)
+	authHandler := httpHandler.NewAuthHandler(userRepo, cfg.JWTSecret, cfg.JWTExpiry, logger)
+	userHandler := httpHandler.NewUserHandler(userRepo, db, logger)
 
 	// --- Router ---
 	r := chi.NewRouter()
@@ -145,14 +148,32 @@ func main() {
 	r.Use(appmiddleware.RequestMetrics())
 	r.Use(appmiddleware.RequestLogger(logger))
 
+	// --- Public routes ---
 	r.Get("/healthz", healthHandler.Healthz)
 	r.Get("/readyz", healthHandler.Readyz)
-
-	r.Post("/activities", activityHandler.CreateActivity)
+	r.Post("/register", authHandler.Register)
+	r.Post("/login", authHandler.Login)
+	r.Get("/activities", activityHandler.ListActivities)
 	r.Get("/activities/{id}", activityHandler.GetActivity)
 
-	r.Post("/reservations", reservationHandler.CreateReservation)
-	r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
+	// --- Authenticated routes (active users only) ---
+	r.Group(func(r chi.Router) {
+		r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
+		r.Use(appmiddleware.RequireActive(userRepo))
+		r.Post("/reservations", reservationHandler.CreateReservation)
+		r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
+		r.Get("/users/me", userHandler.GetMe)
+	})
+
+	// --- Admin-only routes ---
+	r.Group(func(r chi.Router) {
+		r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
+		r.Use(appmiddleware.RequireAdmin)
+		r.Post("/activities", activityHandler.CreateActivity)
+		r.Get("/admin/users", userHandler.ListUsers)
+		r.Post("/users/{id}/ban", userHandler.BanUser)
+		r.Delete("/users/{id}/ban", userHandler.UnbanUser)
+	})
 
 	// --- API Server ---
 	srv := &http.Server{

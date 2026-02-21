@@ -12,11 +12,12 @@ import (
 	"github.com/google/uuid"
 
 	appErr "ticket-system/internal/errors"
+	httpmw "ticket-system/internal/http/middleware"
 )
 
 type reservationService interface {
-	CreateReservation(ctx context.Context, activityID int64) (uuid.UUID, error)
-	ConfirmReservation(ctx context.Context, reservationID uuid.UUID) error
+	CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID) (uuid.UUID, error)
+	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 }
 
 type ReservationHandler struct {
@@ -51,7 +52,8 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	id, err := h.svc.CreateReservation(r.Context(), req.ActivityID)
+	user := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	id, err := h.svc.CreateReservation(r.Context(), req.ActivityID, user.ID)
 	if err != nil {
 		reqID := chimiddleware.GetReqID(r.Context())
 
@@ -71,6 +73,14 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 		case errors.Is(err, appErr.ErrSoldOut):
 			h.logger.WarnContext(r.Context(), "sold out", "activity_id", req.ActivityID, "request_id", reqID)
 			http.Error(w, "sold out", http.StatusConflict)
+
+		case errors.Is(err, appErr.ErrAlreadyPurchased):
+			h.logger.WarnContext(r.Context(), "already purchased", "activity_id", req.ActivityID, "request_id", reqID)
+			http.Error(w, "already purchased a ticket for this activity", http.StatusConflict)
+
+		case errors.Is(err, appErr.ErrAlreadyInQueue):
+			h.logger.WarnContext(r.Context(), "already in queue", "activity_id", req.ActivityID, "request_id", reqID)
+			http.Error(w, "already in queue", http.StatusConflict)
 
 		default:
 			h.logger.ErrorContext(r.Context(), "create reservation failed", "activity_id", req.ActivityID, "request_id", reqID, "error", err)
@@ -101,9 +111,11 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	user := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
 	err = h.svc.ConfirmReservation(
 		r.Context(),
 		reservationID,
+		user.ID,
 	)
 
 	reqID := chimiddleware.GetReqID(r.Context())

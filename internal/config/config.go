@@ -26,12 +26,21 @@ type Config struct {
 	OTELEndpoint      string
 	OTELServiceName   string
 	OTELSamplingRatio float64
+
+	JWTSecret string
+	JWTExpiry time.Duration
 }
 
 func Load() Config {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		slog.Error("DATABASE_URL is not set")
+		os.Exit(1)
+	}
+
+	jwtSecret := os.Getenv("JWT_SECRET")
+	if jwtSecret == "" {
+		slog.Error("JWT_SECRET is not set")
 		os.Exit(1)
 	}
 
@@ -54,6 +63,9 @@ func Load() Config {
 		OTELEndpoint:      getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4317"),
 		OTELServiceName:   getEnv("OTEL_SERVICE_NAME", "ticket-system"),
 		OTELSamplingRatio: getEnvFloat64("OTEL_SAMPLING_RATIO", 1.0),
+
+		JWTSecret: jwtSecret,
+		JWTExpiry: getEnvDuration("JWT_EXPIRY", 24*time.Hour),
 	}
 }
 

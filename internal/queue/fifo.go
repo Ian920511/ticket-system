@@ -11,12 +11,14 @@ import (
 )
 
 type queue struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	queue   []queueEntry
-	timeout time.Duration
-	closed  bool
-	maxSize int
+	mu          sync.Mutex
+	cond        *sync.Cond
+	queue       []queueEntry
+	timeout     time.Duration
+	closed      bool
+	maxSize     int
+	userIDs     map[string]bool  // userID → in queue
+	tokenUsers  map[Token]string // token → userID (for reverse lookup on Leave)
 }
 
 type queueEntry struct {
@@ -26,14 +28,16 @@ type queueEntry struct {
 
 func NewFIFOQueue(maxSize int, timeout time.Duration) Queue {
 	q := &queue{
-		maxSize: maxSize,
-		timeout: timeout,
+		maxSize:    maxSize,
+		timeout:    timeout,
+		userIDs:    make(map[string]bool),
+		tokenUsers: make(map[Token]string),
 	}
 	q.cond = sync.NewCond(&q.mu)
 	return q
 }
 
-func (q *queue) Enqueue(ctx context.Context) (Token, error) {
+func (q *queue) Enqueue(ctx context.Context, userID string) (Token, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -45,6 +49,10 @@ func (q *queue) Enqueue(ctx context.Context) (Token, error) {
 		return "", appErr.ErrQueueFull
 	}
 
+	if userID != "" && q.userIDs[userID] {
+		return "", appErr.ErrAlreadyInQueue
+	}
+
 	token := Token(uuid.NewString())
 	entry := queueEntry{
 		token:      token,
@@ -52,6 +60,10 @@ func (q *queue) Enqueue(ctx context.Context) (Token, error) {
 	}
 
 	q.queue = append(q.queue, entry)
+	if userID != "" {
+		q.userIDs[userID] = true
+		q.tokenUsers[token] = userID
+	}
 	q.cond.Broadcast()
 
 	go func() {
@@ -120,6 +132,10 @@ func (q *queue) Leave(token Token) {
 	for i, e := range q.queue {
 		if e.token == token {
 			q.queue = append(q.queue[:i], q.queue[i+1:]...)
+			if uid, ok := q.tokenUsers[token]; ok {
+				delete(q.userIDs, uid)
+				delete(q.tokenUsers, token)
+			}
 			q.cond.Broadcast()
 			return
 		}

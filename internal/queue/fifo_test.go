@@ -20,7 +20,7 @@ func TestEnqueue_ReturnsToken(t *testing.T) {
 	q := newTestQueue(10, time.Second)
 	defer q.Close()
 
-	token, err := q.Enqueue(context.Background())
+	token, err := q.Enqueue(context.Background(), "")
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -35,12 +35,12 @@ func TestEnqueue_QueueFull(t *testing.T) {
 	defer q.Close()
 
 	ctx := context.Background()
-	_, err := q.Enqueue(ctx)
+	_, err := q.Enqueue(ctx, "")
 	if err != nil {
 		t.Fatalf("first enqueue failed: %v", err)
 	}
 
-	_, err = q.Enqueue(ctx)
+	_, err = q.Enqueue(ctx, "")
 	if !errors.Is(err, appErr.ErrQueueFull) {
 		t.Fatalf("expected ErrQueueFull, got %v", err)
 	}
@@ -51,7 +51,7 @@ func TestEnqueue_ClosedQueue(t *testing.T) {
 	q := newTestQueue(10, time.Second)
 	q.Close()
 
-	_, err := q.Enqueue(context.Background())
+	_, err := q.Enqueue(context.Background(), "")
 	if !errors.Is(err, appErr.ErrQueueClosed) {
 		t.Fatalf("expected ErrQueueClosed, got %v", err)
 	}
@@ -62,7 +62,7 @@ func TestWaitTurn_SingleEntry(t *testing.T) {
 	q := newTestQueue(10, 5*time.Second)
 	defer q.Close()
 
-	token, err := q.Enqueue(context.Background())
+	token, err := q.Enqueue(context.Background(), "")
 	if err != nil {
 		t.Fatalf("enqueue failed: %v", err)
 	}
@@ -89,14 +89,14 @@ func TestWaitTurn_QueueClosed(t *testing.T) {
 	q := newTestQueue(10, 5*time.Second)
 
 	// Enqueue a blocker at position 0.
-	blocker, err := q.Enqueue(context.Background())
+	blocker, err := q.Enqueue(context.Background(), "")
 	if err != nil {
 		t.Fatalf("blocker enqueue failed: %v", err)
 	}
 	_ = blocker
 
 	// Enqueue our token at position 1.
-	token, err := q.Enqueue(context.Background())
+	token, err := q.Enqueue(context.Background(), "")
 	if err != nil {
 		t.Fatalf("second enqueue failed: %v", err)
 	}
@@ -126,14 +126,14 @@ func TestWaitTurn_ContextCancelled(t *testing.T) {
 	defer q.Close()
 
 	// Blocker at front.
-	_, err := q.Enqueue(context.Background())
+	_, err := q.Enqueue(context.Background(), "")
 	if err != nil {
 		t.Fatalf("blocker enqueue: %v", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	token, err := q.Enqueue(ctx)
+	token, err := q.Enqueue(ctx, "")
 	if err != nil {
 		t.Fatalf("token enqueue: %v", err)
 	}
@@ -163,11 +163,11 @@ func TestLeave_UnblocksNextWaiter(t *testing.T) {
 
 	ctx := context.Background()
 
-	first, err := q.Enqueue(ctx)
+	first, err := q.Enqueue(ctx, "")
 	if err != nil {
 		t.Fatalf("first enqueue: %v", err)
 	}
-	second, err := q.Enqueue(ctx)
+	second, err := q.Enqueue(ctx, "")
 	if err != nil {
 		t.Fatalf("second enqueue: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestLeave_NonExistentToken(t *testing.T) {
 	q := newTestQueue(10, 5*time.Second)
 	defer q.Close()
 
-	token, _ := q.Enqueue(context.Background())
+	token, _ := q.Enqueue(context.Background(), "")
 
 	// Remove an unrelated token – should not affect real token.
 	q.Leave(Token("unknown"))
@@ -236,13 +236,13 @@ func TestTokenTimeout_AutoRemoved(t *testing.T) {
 	ctx := context.Background()
 
 	// Enqueue a blocker first.
-	_, err := q.Enqueue(ctx)
+	_, err := q.Enqueue(ctx, "")
 	if err != nil {
 		t.Fatalf("blocker enqueue: %v", err)
 	}
 
 	// Enqueue our token at position 1 with short timeout.
-	token, err := q.Enqueue(ctx)
+	token, err := q.Enqueue(ctx, "")
 	if err != nil {
 		t.Fatalf("token enqueue: %v", err)
 	}
@@ -268,7 +268,7 @@ func TestFIFO_OrderingGuarantee(t *testing.T) {
 
 	// Enqueue n tokens sequentially to guarantee order.
 	for i := range tokens {
-		tok, err := q.Enqueue(ctx)
+		tok, err := q.Enqueue(ctx, "")
 		if err != nil {
 			t.Fatalf("enqueue[%d]: %v", i, err)
 		}
@@ -319,7 +319,7 @@ func TestConcurrentEnqueue(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := q.Enqueue(context.Background())
+			_, err := q.Enqueue(context.Background(), "")
 			if err == nil {
 				mu.Lock()
 				success++
@@ -344,7 +344,7 @@ func TestClose_BroadcastsToAllWaiters(t *testing.T) {
 	tokens := make([]Token, n+1)
 
 	for i := range tokens {
-		tok, err := q.Enqueue(ctx)
+		tok, err := q.Enqueue(ctx, "")
 		if err != nil {
 			t.Fatalf("enqueue[%d]: %v", i, err)
 		}
