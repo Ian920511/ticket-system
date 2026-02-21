@@ -49,12 +49,13 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int,
 	}
 	defer tx.Rollback()
 
-	// 檢查 user 是否已對此 activity 有 confirmed 預約
+	// 檢查 user 是否已對此 activity 有 confirmed 或 active(未過期) 的預約
 	var alreadyPurchased bool
 	err = tx.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM reservations
-			WHERE user_id = $1 AND activity_id = $2 AND status = 'confirmed'
+			WHERE user_id = $1 AND activity_id = $2
+			  AND (status = 'confirmed' OR (status = 'active' AND expires_at > now()))
 		)
 	`, userID, activityID).Scan(&alreadyPurchased)
 	if err != nil {

@@ -48,10 +48,9 @@ type reservationEntry struct {
 
 // orderEntry is the view returned in GET /users/me.
 type orderEntry struct {
-	ID            int64     `json:"id"`
-	ActivityID    int64     `json:"activity_id"`
-	ReservationID uuid.UUID `json:"reservation_id"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID         int64     `json:"id"`
+	ActivityID int64     `json:"activity_id"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 type meResponse struct {
@@ -98,7 +97,7 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch confirmed orders
 	ordRows, err := h.db.QueryContext(r.Context(), `
-		SELECT o.id, o.activity_id, o.reservation_id, o.created_at
+		SELECT o.id, o.activity_id, o.created_at
 		FROM orders o
 		WHERE o.user_id = $1
 		ORDER BY o.created_at DESC
@@ -113,7 +112,7 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 	orders := []orderEntry{}
 	for ordRows.Next() {
 		var e orderEntry
-		if err := ordRows.Scan(&e.ID, &e.ActivityID, &e.ReservationID, &e.CreatedAt); err != nil {
+		if err := ordRows.Scan(&e.ID, &e.ActivityID, &e.CreatedAt); err != nil {
 			h.logger.ErrorContext(r.Context(), "scan order failed", "error", err)
 			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
 			return

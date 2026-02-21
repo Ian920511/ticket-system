@@ -211,6 +211,26 @@ func TestCreateReservation_AlreadyPurchased(t *testing.T) {
 	}
 }
 
+func TestCreateReservation_DuplicateActiveReservation(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// First reservation (still active, not confirmed)
+	_, err := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("first reservation: %v", err)
+	}
+
+	// Second reservation for same user+activity must fail even without confirming
+	_, err = repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	if !errors.Is(err, appErr.ErrAlreadyPurchased) {
+		t.Errorf("expected ErrAlreadyPurchased for duplicate active reservation, got %v", err)
+	}
+}
+
 // ── ConfirmReservation ────────────────────────────────────────────────────────
 
 func TestConfirmReservation_Basic(t *testing.T) {
