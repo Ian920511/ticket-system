@@ -30,12 +30,12 @@ type activityExpireCount struct {
 	Cnt        int64
 }
 
-func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int, userID uuid.UUID, ttl time.Duration) (uuid.UUID, error) {
+func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID, ttl time.Duration) (uuid.UUID, error) {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.CreateReservation",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			semconv.DBSystemPostgreSQL,
-			attribute.Int("activity.id", activityID),
+			attribute.Int64("activity.id", activityID),
 			attribute.String("user.id", userID.String()),
 		),
 	)
@@ -143,6 +143,30 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 
 	if err != nil {
 		if err == sql.ErrNoRows {
+			// Diagnose why the update failed: distinguish not-found, wrong owner, and expired.
+			var ownerID uuid.UUID
+			var status string
+			diagErr := tx.QueryRowContext(ctx,
+				`SELECT user_id, status FROM reservations WHERE id = $1`,
+				reservationID,
+			).Scan(&ownerID, &status)
+
+			if diagErr == sql.ErrNoRows {
+				span.RecordError(appErr.ErrReservationNotFound)
+				span.SetStatus(codes.Error, appErr.ErrReservationNotFound.Error())
+				return appErr.ErrReservationNotFound
+			}
+			if diagErr != nil {
+				span.RecordError(diagErr)
+				span.SetStatus(codes.Error, diagErr.Error())
+				return diagErr
+			}
+			if ownerID != userID {
+				span.RecordError(appErr.ErrForbidden)
+				span.SetStatus(codes.Error, appErr.ErrForbidden.Error())
+				return appErr.ErrForbidden
+			}
+			// Reservation exists and belongs to user but is no longer active (expired or already confirmed).
 			span.RecordError(appErr.ErrReservationExpired)
 			span.SetStatus(codes.Error, appErr.ErrReservationExpired.Error())
 			return appErr.ErrReservationExpired

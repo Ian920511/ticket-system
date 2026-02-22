@@ -20,7 +20,7 @@ func NewOrderHandler(svc *service.OrderService) *OrderHandler {
 }
 
 type createOrderRequest struct {
-	ActivityID int `json:"activity_id"`
+	ActivityID int64 `json:"activity_id"`
 }
 
 type createOrderResponse struct {
@@ -34,7 +34,7 @@ func (h *OrderHandler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := validator.PositiveInt(req.ActivityID); err != nil {
+	if err := validator.PositiveInt64(req.ActivityID); err != nil {
 		writeError(w, "invalid activity_id", http.StatusBadRequest)
 		return
 	}

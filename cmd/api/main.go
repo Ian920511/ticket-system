@@ -182,6 +182,7 @@ func main() {
 	// --- Admin-only routes ---
 	r.Group(func(r chi.Router) {
 		r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
+		r.Use(appmiddleware.RequireActive(userRepo))
 		r.Use(appmiddleware.RequireAdmin)
 		r.Post("/activities", activityHandler.CreateActivity)
 		r.Get("/admin/users", userHandler.ListUsers)

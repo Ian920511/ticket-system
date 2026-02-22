@@ -148,7 +148,7 @@ func TestCreateReservation_Basic(t *testing.T) {
 	repo := newRepo()
 	ctx := context.Background()
 
-	id, err := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	id, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -177,12 +177,12 @@ func TestCreateReservation_SoldOut(t *testing.T) {
 	repo := newRepo()
 	ctx := context.Background()
 
-	_, err := repo.CreateReservation(ctx, int(activityID), user1, 30*time.Second)
+	_, err := repo.CreateReservation(ctx, activityID, user1, 30*time.Second)
 	if err != nil {
 		t.Fatalf("first reservation failed: %v", err)
 	}
 
-	_, err = repo.CreateReservation(ctx, int(activityID), user2, 30*time.Second)
+	_, err = repo.CreateReservation(ctx, activityID, user2, 30*time.Second)
 	if !errors.Is(err, appErr.ErrSoldOut) {
 		t.Fatalf("expected ErrSoldOut, got %v", err)
 	}
@@ -196,7 +196,7 @@ func TestCreateReservation_AlreadyPurchased(t *testing.T) {
 	ctx := context.Background()
 
 	// Create and confirm a reservation for this user
-	resID, err := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 	if err != nil {
 		t.Fatalf("first reservation: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestCreateReservation_AlreadyPurchased(t *testing.T) {
 	}
 
 	// Second reservation for same user+activity must fail
-	_, err = repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	_, err = repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 	if !errors.Is(err, appErr.ErrAlreadyPurchased) {
 		t.Errorf("expected ErrAlreadyPurchased, got %v", err)
 	}
@@ -219,13 +219,13 @@ func TestCreateReservation_DuplicateActiveReservation(t *testing.T) {
 	ctx := context.Background()
 
 	// First reservation (still active, not confirmed)
-	_, err := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	_, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 	if err != nil {
 		t.Fatalf("first reservation: %v", err)
 	}
 
 	// Second reservation for same user+activity must fail even without confirming
-	_, err = repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	_, err = repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 	if !errors.Is(err, appErr.ErrAlreadyPurchased) {
 		t.Errorf("expected ErrAlreadyPurchased for duplicate active reservation, got %v", err)
 	}
@@ -240,7 +240,7 @@ func TestConfirmReservation_Basic(t *testing.T) {
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -276,7 +276,7 @@ func TestConfirmReservation_Expired(t *testing.T) {
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, int(activityID), userID, -1*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, userID, -1*time.Second)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -296,14 +296,14 @@ func TestConfirmReservation_WrongUser(t *testing.T) {
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, int(activityID), owner, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, owner, 30*time.Second)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
 	err = repo.ConfirmReservation(ctx, resID, other)
-	if !errors.Is(err, appErr.ErrReservationExpired) {
-		t.Errorf("expected ErrReservationExpired (ownership mismatch), got %v", err)
+	if !errors.Is(err, appErr.ErrForbidden) {
+		t.Errorf("expected ErrForbidden (ownership mismatch), got %v", err)
 	}
 }
 
@@ -316,7 +316,7 @@ func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, _ := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	reservationID, _ := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 
 	if err := repo.ConfirmReservation(ctx, reservationID, userID); err != nil {
 		t.Fatalf("first confirm: %v", err)
@@ -334,7 +334,7 @@ func TestConfirmReservation_OrderIdempotent(t *testing.T) {
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, _ := repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	reservationID, _ := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 	repo.ConfirmReservation(ctx, reservationID, userID)
 
 	// A second INSERT with the same reservation_id must be silently ignored.
@@ -364,7 +364,7 @@ func TestExpireReservationsBatch_Basic(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		u := insertUser(t)
-		if _, err := repo.CreateReservation(ctx, int(activityID), u, -1*time.Second); err != nil {
+		if _, err := repo.CreateReservation(ctx, activityID, u, -1*time.Second); err != nil {
 			t.Fatalf("CreateReservation[%d]: %v", i, err)
 		}
 	}
@@ -398,12 +398,12 @@ func TestExpireReservationsBatch_DoesNotTouchConfirmed(t *testing.T) {
 	ctx := context.Background()
 
 	// Confirm 1 ticket (normal TTL).
-	validID, _ := repo.CreateReservation(ctx, int(activityID), u1, 30*time.Second)
+	validID, _ := repo.CreateReservation(ctx, activityID, u1, 30*time.Second)
 	repo.ConfirmReservation(ctx, validID, u1)
 
 	// Add 2 expired active reservations.
-	repo.CreateReservation(ctx, int(activityID), u2, -1*time.Second)
-	repo.CreateReservation(ctx, int(activityID), u3, -1*time.Second)
+	repo.CreateReservation(ctx, activityID, u2, -1*time.Second)
+	repo.CreateReservation(ctx, activityID, u3, -1*time.Second)
 
 	n, err := repo.ExpireReservationsBatch(ctx, 100)
 	if err != nil {
@@ -440,7 +440,7 @@ func TestExpireReservationsBatch_NothingToExpire(t *testing.T) {
 	ctx := context.Background()
 
 	// Active reservation with a valid TTL – must NOT be expired.
-	repo.CreateReservation(ctx, int(activityID), userID, 30*time.Second)
+	repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 
 	n, err := repo.ExpireReservationsBatch(ctx, 100)
 	if err != nil {
@@ -479,7 +479,7 @@ func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
 		wg.Add(1)
 		go func(uid uuid.UUID) {
 			defer wg.Done()
-			_, err := repo.CreateReservation(ctx, int(activityID), uid, 30*time.Second)
+			_, err := repo.CreateReservation(ctx, activityID, uid, 30*time.Second)
 			if err == nil {
 				mu.Lock()
 				successCount++
@@ -522,7 +522,7 @@ func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
 	entries := make([]resEntry, totalTickets)
 	for i := 0; i < totalTickets; i++ {
 		uid := insertUser(t)
-		id, err := repo.CreateReservation(ctx, int(activityID), uid, 30*time.Second)
+		id, err := repo.CreateReservation(ctx, activityID, uid, 30*time.Second)
 		if err != nil {
 			t.Fatalf("CreateReservation[%d]: %v", i, err)
 		}

@@ -46,13 +46,12 @@ func NewAuthHandler(repo userRepository, jwtSecret string, jwtExpiry time.Durati
 type RegisterRequest struct {
 	Email    string `json:"email" example:"user@example.com"`
 	Password string `json:"password" example:"secret123"`
-	Role     string `json:"role" example:"user" enums:"user,admin"`
 }
 
 // Register creates a new user account.
 //
 //	@Summary		Register
-//	@Description	Create a new user account. Role defaults to "user" if not provided or invalid.
+//	@Description	Create a new user account. All accounts are created with the "user" role.
 //	@Tags			auth
 //	@Accept			json
 //	@Produce		json
@@ -79,11 +78,6 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	role := req.Role
-	if role != "admin" && role != "user" {
-		role = "user"
-	}
-
 	hashed, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "bcrypt failed", "error", err)
@@ -91,7 +85,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = h.repo.CreateUser(r.Context(), email, string(hashed), role)
+	_, err = h.repo.CreateUser(r.Context(), email, string(hashed), "user")
 	if err != nil {
 		if errors.Is(err, appErr.ErrEmailTaken) {
 			writeError(w, "email already taken", http.StatusConflict)

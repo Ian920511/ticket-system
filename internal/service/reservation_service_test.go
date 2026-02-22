@@ -22,7 +22,7 @@ type mockReservationRepo struct {
 	confirmErr error
 }
 
-func (m *mockReservationRepo) CreateReservation(_ context.Context, _ int, _ uuid.UUID, _ time.Duration) (uuid.UUID, error) {
+func (m *mockReservationRepo) CreateReservation(_ context.Context, _ int64, _ uuid.UUID, _ time.Duration) (uuid.UUID, error) {
 	return m.createID, m.createErr
 }
 

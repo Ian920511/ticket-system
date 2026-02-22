@@ -124,8 +124,10 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 //	@Success		200	"OK"
 //	@Failure		400	{object}	ErrorResponse	"Invalid reservation id"
 //	@Failure		401	{object}	ErrorResponse	"Unauthorized"
+//	@Failure		403	{object}	ErrorResponse	"Reservation belongs to a different user"
+//	@Failure		404	{object}	ErrorResponse	"Reservation not found"
 //	@Failure		409	{object}	ErrorResponse	"Sold out"
-//	@Failure		410	{object}	ErrorResponse	"Reservation expired"
+//	@Failure		410	{object}	ErrorResponse	"Reservation expired or already confirmed"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/reservations/{id}/confirm [post]
 func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +146,14 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 	switch err {
 	case nil:
 		w.WriteHeader(http.StatusOK)
+
+	case appErr.ErrReservationNotFound:
+		h.logger.WarnContext(r.Context(), "reservation not found", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation not found", http.StatusNotFound)
+
+	case appErr.ErrForbidden:
+		h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "forbidden", http.StatusForbidden)
 
 	case appErr.ErrReservationExpired:
 		h.logger.WarnContext(r.Context(), "reservation expired", "reservation_id", reservationID, "request_id", reqID)

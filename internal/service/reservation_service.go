@@ -21,7 +21,7 @@ var serviceTracer = tracing.Tracer("ticket-system/service")
 
 // reservationRepository is the subset of repository.ReservationRepo used by ReservationService.
 type reservationRepository interface {
-	CreateReservation(ctx context.Context, activityID int, userID uuid.UUID, ttl time.Duration) (uuid.UUID, error)
+	CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID, ttl time.Duration) (uuid.UUID, error)
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 }
 
@@ -116,7 +116,7 @@ func (s *ReservationService) attemptCreateReservation(
 	// Mark the boundary between queue wait and DB work in the parent span.
 	trace.SpanFromContext(ctx).AddEvent("queue.wait.done")
 
-	id, err := s.reservationRepo.CreateReservation(ctx, int(activityID), userID, s.reservationTTL)
+	id, err := s.reservationRepo.CreateReservation(ctx, activityID, userID, s.reservationTTL)
 	if err != nil {
 		switch {
 		case errors.Is(err, appErr.ErrSoldOut):

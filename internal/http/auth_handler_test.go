@@ -146,7 +146,7 @@ func TestRegister_EmailTaken(t *testing.T) {
 	}
 }
 
-func TestRegister_DefaultsRoleToUser(t *testing.T) {
+func TestRegister_AlwaysAssignsUserRole(t *testing.T) {
 	var receivedRole string
 	repo := &mockUserRepo{
 		createUser: func(_ context.Context, _, _, role string) (*repository.User, error) {
@@ -154,7 +154,8 @@ func TestRegister_DefaultsRoleToUser(t *testing.T) {
 			return &repository.User{ID: uuid.New(), Email: "u@e.com", Role: role, Status: "active"}, nil
 		},
 	}
-	rr := postRegister(t, `{"email":"u@e.com","password":"secret123","role":"hacker"}`, repo)
+	// Role field is not accepted in the request body; system always assigns "user".
+	rr := postRegister(t, `{"email":"u@e.com","password":"secret123"}`, repo)
 	if rr.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rr.Code)
 	}

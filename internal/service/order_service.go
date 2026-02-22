@@ -27,7 +27,7 @@ func NewOrderService(
 	}
 }
 
-func (s *OrderService) CreateOrder(ctx context.Context, activityID int, userID uuid.UUID) (uuid.UUID, error) {
+func (s *OrderService) CreateOrder(ctx context.Context, activityID int64, userID uuid.UUID) (uuid.UUID, error) {
 	token, err := s.queue.Enqueue(ctx, userID.String())
 	if err != nil {
 		return uuid.Nil, err
