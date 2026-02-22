@@ -42,14 +42,28 @@ func NewAuthHandler(repo userRepository, jwtSecret string, jwtExpiry time.Durati
 	}
 }
 
-type registerRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
-	Role     string `json:"role"`
+// RegisterRequest is the request body for POST /register.
+type RegisterRequest struct {
+	Email    string `json:"email" example:"user@example.com"`
+	Password string `json:"password" example:"secret123"`
+	Role     string `json:"role" example:"user" enums:"user,admin"`
 }
 
+// Register creates a new user account.
+//
+//	@Summary		Register
+//	@Description	Create a new user account. Role defaults to "user" if not provided or invalid.
+//	@Tags			auth
+//	@Accept			json
+//	@Produce		json
+//	@Param			body	body		RegisterRequest		true	"Registration details"
+//	@Success		200		{object}	object				"Empty JSON object on success"
+//	@Failure		400		{object}	ErrorResponse	"Invalid request"
+//	@Failure		409		{object}	ErrorResponse	"Email already taken"
+//	@Failure		500		{object}	ErrorResponse	"Internal error"
+//	@Router			/register [post]
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
-	var req registerRequest
+	var req RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 		return
@@ -93,17 +107,32 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(struct{}{})
 }
 
-type loginRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
+// LoginRequest is the request body for POST /login.
+type LoginRequest struct {
+	Email    string `json:"email" example:"user@example.com"`
+	Password string `json:"password" example:"secret123"`
 }
 
-type loginResponse struct {
-	Token string `json:"token"`
+// LoginResponse is the response body for POST /login.
+type LoginResponse struct {
+	Token string `json:"token" example:"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`
 }
 
+// Login authenticates a user and returns a JWT token.
+//
+//	@Summary		Login
+//	@Description	Authenticate with email and password, receive a JWT token
+//	@Tags			auth
+//	@Accept			json
+//	@Produce		json
+//	@Param			body	body		LoginRequest		true	"Login credentials"
+//	@Success		200		{object}	LoginResponse
+//	@Failure		400		{object}	ErrorResponse	"Invalid request"
+//	@Failure		401		{object}	ErrorResponse	"Invalid credentials"
+//	@Failure		500		{object}	ErrorResponse	"Internal error"
+//	@Router			/login [post]
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
-	var req loginRequest
+	var req LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 		return
@@ -137,5 +166,5 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(loginResponse{Token: signed})
+	_ = json.NewEncoder(w).Encode(LoginResponse{Token: signed})
 }

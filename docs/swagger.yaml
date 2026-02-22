@@ -1,0 +1,583 @@
+basePath: /
+definitions:
+  http.AdminUserView:
+    properties:
+      created_at:
+        type: string
+      email:
+        example: user@example.com
+        type: string
+      id:
+        example: 550e8400-e29b-41d4-a716-446655440000
+        type: string
+      role:
+        example: user
+        type: string
+      status:
+        example: active
+        type: string
+    type: object
+  http.CreateActivityRequest:
+    properties:
+      name:
+        example: Concert Night
+        type: string
+      total_tickets:
+        example: 100
+        type: integer
+    type: object
+  http.CreateReservationRequest:
+    properties:
+      activity_id:
+        example: 1
+        type: integer
+    type: object
+  http.CreateReservationResponse:
+    properties:
+      reservation_id:
+        example: 550e8400-e29b-41d4-a716-446655440000
+        type: string
+    type: object
+  http.ErrorResponse:
+    properties:
+      error:
+        example: error message
+        type: string
+    type: object
+  http.ListActivitiesResponse:
+    properties:
+      activities:
+        items:
+          $ref: '#/definitions/repository.Activity'
+        type: array
+      total:
+        type: integer
+    type: object
+  http.ListUsersResponse:
+    properties:
+      total:
+        type: integer
+      users:
+        items:
+          $ref: '#/definitions/http.AdminUserView'
+        type: array
+    type: object
+  http.LoginRequest:
+    properties:
+      email:
+        example: user@example.com
+        type: string
+      password:
+        example: secret123
+        type: string
+    type: object
+  http.LoginResponse:
+    properties:
+      token:
+        example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        type: string
+    type: object
+  http.MeResponse:
+    properties:
+      email:
+        example: user@example.com
+        type: string
+      id:
+        example: 550e8400-e29b-41d4-a716-446655440000
+        type: string
+      orders:
+        items:
+          $ref: '#/definitions/http.OrderEntry'
+        type: array
+      reservations:
+        items:
+          $ref: '#/definitions/http.ReservationEntry'
+        type: array
+      role:
+        example: user
+        type: string
+    type: object
+  http.OrderEntry:
+    properties:
+      activity_id:
+        example: 1
+        type: integer
+      created_at:
+        type: string
+      id:
+        example: 42
+        type: integer
+    type: object
+  http.RegisterRequest:
+    properties:
+      email:
+        example: user@example.com
+        type: string
+      password:
+        example: secret123
+        type: string
+      role:
+        enum:
+        - user
+        - admin
+        example: user
+        type: string
+    type: object
+  http.ReservationEntry:
+    properties:
+      activity_id:
+        example: 1
+        type: integer
+      created_at:
+        type: string
+      expires_at:
+        type: string
+      id:
+        example: 550e8400-e29b-41d4-a716-446655440000
+        type: string
+    type: object
+  repository.Activity:
+    properties:
+      active_reservations:
+        type: integer
+      available_tickets:
+        type: integer
+      confirmed_tickets:
+        type: integer
+      id:
+        type: integer
+      name:
+        type: string
+      total_tickets:
+        type: integer
+    type: object
+host: localhost:8080
+info:
+  contact: {}
+  description: A ticket reservation system API.
+  title: Ticket System API
+  version: "1.0"
+paths:
+  /activities:
+    get:
+      description: Returns all activities with pagination support
+      parameters:
+      - description: Page size (1-100, default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Offset (default 0)
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.ListActivitiesResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      summary: List activities
+      tags:
+      - activities
+    post:
+      consumes:
+      - application/json
+      description: Create a new ticketed activity. Admin only.
+      parameters:
+      - description: Activity details
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.CreateActivityRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/repository.Activity'
+        "400":
+          description: Invalid request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden - admin only
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create activity
+      tags:
+      - activities
+  /activities/{id}:
+    get:
+      description: Returns a single activity by its numeric ID
+      parameters:
+      - description: Activity ID
+        example: 1
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/repository.Activity'
+        "400":
+          description: Invalid activity id
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Activity not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      summary: Get activity
+      tags:
+      - activities
+  /admin/users:
+    get:
+      description: Returns all registered users with pagination. Admin only.
+      parameters:
+      - description: Page size (1-100, default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Offset (default 0)
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.ListUsersResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden - admin only
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List users
+      tags:
+      - admin
+  /healthz:
+    get:
+      description: Returns 200 if the server process is alive
+      responses:
+        "200":
+          description: OK
+      summary: Liveness check
+      tags:
+      - health
+  /login:
+    post:
+      consumes:
+      - application/json
+      description: Authenticate with email and password, receive a JWT token
+      parameters:
+      - description: Login credentials
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.LoginRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.LoginResponse'
+        "400":
+          description: Invalid request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Invalid credentials
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      summary: Login
+      tags:
+      - auth
+  /readyz:
+    get:
+      description: Returns 200 if the server is ready to accept traffic (database
+        reachable)
+      responses:
+        "200":
+          description: OK
+        "503":
+          description: Service unavailable - database not ready
+      summary: Readiness check
+      tags:
+      - health
+  /register:
+    post:
+      consumes:
+      - application/json
+      description: Create a new user account. Role defaults to "user" if not provided
+        or invalid.
+      parameters:
+      - description: Registration details
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.RegisterRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Empty JSON object on success
+          schema:
+            type: object
+        "400":
+          description: Invalid request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Email already taken
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      summary: Register
+      tags:
+      - auth
+  /reservations:
+    post:
+      consumes:
+      - application/json
+      description: Enqueues the authenticated user and creates a pending reservation.
+        Must be confirmed within the TTL.
+      parameters:
+      - description: Activity to reserve
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.CreateReservationRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/http.CreateReservationResponse'
+        "400":
+          description: Invalid request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "408":
+          description: Queue timeout
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Sold out / already purchased / already in queue
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Queue full or retry exceeded
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create reservation
+      tags:
+      - reservations
+  /reservations/{id}/confirm:
+    post:
+      description: Confirms a pending reservation identified by its UUID. The reservation
+        must not have expired.
+      parameters:
+      - description: Reservation UUID
+        example: '"550e8400-e29b-41d4-a716-446655440000"'
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: Invalid reservation id
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Sold out
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "410":
+          description: Reservation expired
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Confirm reservation
+      tags:
+      - reservations
+  /users/{id}/ban:
+    delete:
+      description: Sets a user's status back to active. Admin only.
+      parameters:
+      - description: User UUID
+        example: '"550e8400-e29b-41d4-a716-446655440000"'
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: Invalid user id
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden - admin only
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: User not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Unban user
+      tags:
+      - admin
+    post:
+      description: Sets a user's status to banned. Admin only.
+      parameters:
+      - description: User UUID
+        example: '"550e8400-e29b-41d4-a716-446655440000"'
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: Invalid user id
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden - admin only
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: User not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Ban user
+      tags:
+      - admin
+  /users/me:
+    get:
+      description: Returns the authenticated user's profile along with their active
+        reservations and confirmed orders
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.MeResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get current user
+      tags:
+      - users
+securityDefinitions:
+  BearerAuth:
+    description: Type "Bearer" followed by a space and the JWT token.
+    in: header
+    name: Authorization
+    type: apiKey
+swagger: "2.0"

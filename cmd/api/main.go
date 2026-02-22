@@ -1,3 +1,15 @@
+// @title           Ticket System API
+// @version         1.0
+// @description     A ticket reservation system API.
+//
+// @host            localhost:8080
+// @BasePath        /
+//
+// @securityDefinitions.apikey	BearerAuth
+// @in							header
+// @name						Authorization
+// @description				Type "Bearer" followed by a space and the JWT token.
+
 package main
 
 import (
@@ -16,8 +28,10 @@ import (
 	_ "github.com/lib/pq"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/riandyrn/otelchi"
+	httpSwagger "github.com/swaggo/http-swagger"
 
 	"ticket-system/internal/config"
+	_ "ticket-system/docs"
 	httpHandler "ticket-system/internal/http"
 	appmiddleware "ticket-system/internal/http/middleware"
 	"ticket-system/internal/metrics"
@@ -174,6 +188,11 @@ func main() {
 		r.Post("/users/{id}/ban", userHandler.BanUser)
 		r.Delete("/users/{id}/ban", userHandler.UnbanUser)
 	})
+
+	// --- Swagger UI ---
+	r.Get("/swagger/*", httpSwagger.Handler(
+		httpSwagger.URL("/swagger/doc.json"),
+	))
 
 	// --- API Server ---
 	srv := &http.Server{

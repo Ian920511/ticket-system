@@ -14,8 +14,9 @@ import (
 	"ticket-system/internal/repository"
 )
 
-type listActivitiesResponse struct {
-	Total      int                  `json:"total"`
+// ListActivitiesResponse is the response body for GET /activities.
+type ListActivitiesResponse struct {
+	Total      int                    `json:"total"`
 	Activities []*repository.Activity `json:"activities"`
 }
 
@@ -37,13 +38,29 @@ func NewActivityHandler(repo activityRepository, logger *slog.Logger) *ActivityH
 	}
 }
 
-type createActivityRequest struct {
-	Name         string `json:"name"`
-	TotalTickets int    `json:"total_tickets"`
+// CreateActivityRequest is the request body for POST /activities.
+type CreateActivityRequest struct {
+	Name         string `json:"name" example:"Concert Night"`
+	TotalTickets int    `json:"total_tickets" example:"100"`
 }
 
+// CreateActivity creates a new activity (admin only).
+//
+//	@Summary		Create activity
+//	@Description	Create a new ticketed activity. Admin only.
+//	@Tags			activities
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			body	body		CreateActivityRequest	true	"Activity details"
+//	@Success		201		{object}	repository.Activity
+//	@Failure		400		{object}	ErrorResponse	"Invalid request"
+//	@Failure		401		{object}	ErrorResponse	"Unauthorized"
+//	@Failure		403		{object}	ErrorResponse	"Forbidden - admin only"
+//	@Failure		500		{object}	ErrorResponse	"Internal error"
+//	@Router			/activities [post]
 func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request) {
-	var req createActivityRequest
+	var req CreateActivityRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
@@ -70,6 +87,17 @@ func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(activity)
 }
 
+// ListActivities returns a paginated list of activities.
+//
+//	@Summary		List activities
+//	@Description	Returns all activities with pagination support
+//	@Tags			activities
+//	@Produce		json
+//	@Param			limit	query		int	false	"Page size (1-100, default 20)"
+//	@Param			offset	query		int	false	"Offset (default 0)"
+//	@Success		200		{object}	ListActivitiesResponse
+//	@Failure		500		{object}	ErrorResponse	"Internal error"
+//	@Router			/activities [get]
 func (h *ActivityHandler) ListActivities(w http.ResponseWriter, r *http.Request) {
 	limit := 20
 	offset := 0
@@ -95,9 +123,21 @@ func (h *ActivityHandler) ListActivities(w http.ResponseWriter, r *http.Request)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(listActivitiesResponse{Total: total, Activities: activities})
+	_ = json.NewEncoder(w).Encode(ListActivitiesResponse{Total: total, Activities: activities})
 }
 
+// GetActivity returns a single activity by ID.
+//
+//	@Summary		Get activity
+//	@Description	Returns a single activity by its numeric ID
+//	@Tags			activities
+//	@Produce		json
+//	@Param			id	path		int					true	"Activity ID"	example(1)
+//	@Success		200	{object}	repository.Activity
+//	@Failure		400	{object}	ErrorResponse	"Invalid activity id"
+//	@Failure		404	{object}	ErrorResponse	"Activity not found"
+//	@Failure		500	{object}	ErrorResponse	"Internal error"
+//	@Router			/activities/{id} [get]
 func (h *ActivityHandler) GetActivity(w http.ResponseWriter, r *http.Request) {
 	idStr := chi.URLParam(r, "id")
 	id, err := strconv.ParseInt(idStr, 10, 64)

@@ -32,16 +32,35 @@ func NewReservationHandler(svc reservationService, logger *slog.Logger) *Reserva
 	}
 }
 
-type createReservationRequest struct {
-	ActivityID int64 `json:"activity_id"`
+// CreateReservationRequest is the request body for POST /reservations.
+type CreateReservationRequest struct {
+	ActivityID int64 `json:"activity_id" example:"1"`
 }
 
-type createReservationResponse struct {
-	ReservationID string `json:"reservation_id"`
+// CreateReservationResponse is the response body for POST /reservations.
+type CreateReservationResponse struct {
+	ReservationID string `json:"reservation_id" example:"550e8400-e29b-41d4-a716-446655440000"`
 }
 
+// CreateReservation creates a new pending reservation for an activity.
+//
+//	@Summary		Create reservation
+//	@Description	Enqueues the authenticated user and creates a pending reservation. Must be confirmed within the TTL.
+//	@Tags			reservations
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			body	body		CreateReservationRequest	true	"Activity to reserve"
+//	@Success		201		{object}	CreateReservationResponse
+//	@Failure		400		{object}	ErrorResponse	"Invalid request"
+//	@Failure		401		{object}	ErrorResponse	"Unauthorized"
+//	@Failure		408		{object}	ErrorResponse	"Queue timeout"
+//	@Failure		409		{object}	ErrorResponse	"Sold out / already purchased / already in queue"
+//	@Failure		429		{object}	ErrorResponse	"Queue full or retry exceeded"
+//	@Failure		500		{object}	ErrorResponse	"Internal error"
+//	@Router			/reservations [post]
 func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Request) {
-	var req createReservationRequest
+	var req CreateReservationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
@@ -93,11 +112,26 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 
-	_ = json.NewEncoder(w).Encode(createReservationResponse{
+	_ = json.NewEncoder(w).Encode(CreateReservationResponse{
 		ReservationID: id.String(),
 	})
 }
 
+// ConfirmReservation confirms a pending reservation and creates an order.
+//
+//	@Summary		Confirm reservation
+//	@Description	Confirms a pending reservation identified by its UUID. The reservation must not have expired.
+//	@Tags			reservations
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			id	path		string				true	"Reservation UUID"	example("550e8400-e29b-41d4-a716-446655440000")
+//	@Success		200	"OK"
+//	@Failure		400	{object}	ErrorResponse	"Invalid reservation id"
+//	@Failure		401	{object}	ErrorResponse	"Unauthorized"
+//	@Failure		409	{object}	ErrorResponse	"Sold out"
+//	@Failure		410	{object}	ErrorResponse	"Reservation expired"
+//	@Failure		500	{object}	ErrorResponse	"Internal error"
+//	@Router			/reservations/{id}/confirm [post]
 func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.Request) {
 	idStr := chi.URLParam(r, "id")
 	if idStr == "" {
