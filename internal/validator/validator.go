@@ -2,6 +2,7 @@ package validator
 
 import (
 	"errors"
+	"net/mail"
 	"strconv"
 	"strings"
 )
@@ -20,10 +21,11 @@ func Email(s string) (string, error) {
 	if s == "" {
 		return "", ErrRequired
 	}
-	if !strings.Contains(s, "@") {
+	addr, err := mail.ParseAddress(s)
+	if err != nil {
 		return "", ErrInvalidEmail
 	}
-	return s, nil
+	return addr.Address, nil
 }
 
 // Password validates that a password meets minimum length requirements.

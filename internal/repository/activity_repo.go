@@ -41,8 +41,8 @@ func (r *ActivityRepo) CreateActivity(ctx context.Context, name string, totalTic
 
 	var a Activity
 	err := r.db.QueryRowContext(ctx, `
-		INSERT INTO activities (name, total_tickets, remaining_tickets, confirmed_tickets, active_reservations)
-		VALUES ($1, $2, $2, 0, 0)
+		INSERT INTO activities (name, total_tickets, confirmed_tickets, active_reservations)
+		VALUES ($1, $2, 0, 0)
 		RETURNING id, name, total_tickets, confirmed_tickets, active_reservations
 	`, name, totalTickets).Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations)
 	if err != nil {

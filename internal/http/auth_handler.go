@@ -137,7 +137,12 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 	user, err := h.repo.GetUserByEmail(r.Context(), email)
 	if err != nil {
-		writeError(w, "invalid credentials", http.StatusUnauthorized)
+		if errors.Is(err, appErr.ErrUserNotFound) {
+			writeError(w, "invalid credentials", http.StatusUnauthorized)
+		} else {
+			h.logger.ErrorContext(r.Context(), "get user failed during login", "error", err)
+			writeError(w, "internal error", http.StatusInternalServerError)
+		}
 		return
 	}
 

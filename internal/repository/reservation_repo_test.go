@@ -46,10 +46,8 @@ CREATE TABLE IF NOT EXISTS activities (
     id                   BIGSERIAL PRIMARY KEY,
     name                 TEXT NOT NULL,
     total_tickets        INT  NOT NULL,
-    remaining_tickets    INT  NOT NULL DEFAULT 0,
     confirmed_tickets    INT  NOT NULL DEFAULT 0,
     active_reservations  INT  NOT NULL DEFAULT 0,
-    CONSTRAINT chk_remaining_nonneg_t               CHECK (remaining_tickets   >= 0),
     CONSTRAINT chk_active_reservations_nonneg_t     CHECK (active_reservations >= 0),
     CONSTRAINT chk_confirmed_le_total_t             CHECK (confirmed_tickets   <= total_tickets),
     CONSTRAINT chk_active_plus_confirmed_le_total_t CHECK (active_reservations + confirmed_tickets <= total_tickets)
@@ -57,7 +55,7 @@ CREATE TABLE IF NOT EXISTS activities (
 
 CREATE TABLE IF NOT EXISTS reservations (
     id          UUID        PRIMARY KEY,
-    activity_id INT         NOT NULL REFERENCES activities(id),
+    activity_id BIGINT      NOT NULL REFERENCES activities(id),
     user_id     UUID        NOT NULL REFERENCES users(id),
     status      TEXT        NOT NULL CHECK (status IN ('active', 'confirmed', 'expired')),
     expires_at  TIMESTAMPTZ NOT NULL,
@@ -111,8 +109,7 @@ func insertActivity(t *testing.T, totalTickets int) int64 {
 	t.Helper()
 	var id int64
 	err := testDB.QueryRow(
-		`INSERT INTO activities (name, total_tickets, remaining_tickets)
-		 VALUES ($1, $2, $2) RETURNING id`,
+		`INSERT INTO activities (name, total_tickets) VALUES ($1, $2) RETURNING id`,
 		fmt.Sprintf("test-%d", time.Now().UnixNano()), totalTickets,
 	).Scan(&id)
 	if err != nil {

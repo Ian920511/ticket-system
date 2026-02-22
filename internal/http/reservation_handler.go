@@ -71,7 +71,11 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	user := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	user, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	if !ok {
+		writeError(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	id, err := h.svc.CreateReservation(r.Context(), req.ActivityID, user.ID)
 	if err != nil {
 		reqID := chimiddleware.GetReqID(r.Context())
@@ -137,7 +141,11 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	user := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	user, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	if !ok {
+		writeError(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	err = h.svc.ConfirmReservation(r.Context(), reservationID, user.ID)
 
 	reqID := chimiddleware.GetReqID(r.Context())

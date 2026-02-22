@@ -18,6 +18,8 @@ func TestEmail(t *testing.T) {
 		{"empty", "", "", validator.ErrRequired},
 		{"whitespace only", "   ", "", validator.ErrRequired},
 		{"missing @", "notanemail", "", validator.ErrInvalidEmail},
+		{"missing domain", "a@", "", validator.ErrInvalidEmail},
+		{"missing local", "@example.com", "", validator.ErrInvalidEmail},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

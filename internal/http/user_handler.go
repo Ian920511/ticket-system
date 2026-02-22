@@ -73,7 +73,11 @@ type MeResponse struct {
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/users/me [get]
 func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
-	user := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	user, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	if !ok {
+		writeError(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 
 	// Fetch active reservations that have not yet expired.
 	resRows, err := h.db.QueryContext(r.Context(), `
