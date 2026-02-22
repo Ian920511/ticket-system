@@ -5,11 +5,6 @@ import (
 	"net/http"
 )
 
-// ErrorResponse is the body returned for all error responses.
-type ErrorResponse struct {
-	Error string `json:"error" example:"error message"`
-}
-
 type HealthHandler struct {
 	db *sql.DB
 }
@@ -39,7 +34,7 @@ func (h *HealthHandler) Healthz(w http.ResponseWriter, r *http.Request) {
 //	@Router			/readyz [get]
 func (h *HealthHandler) Readyz(w http.ResponseWriter, r *http.Request) {
 	if err := h.db.PingContext(r.Context()); err != nil {
-		http.Error(w, "database not ready", http.StatusServiceUnavailable)
+		writeError(w, "database not ready", http.StatusServiceUnavailable)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

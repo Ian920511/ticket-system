@@ -3,11 +3,9 @@ package http
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -16,6 +14,7 @@ import (
 	appErr "ticket-system/internal/errors"
 	httpmw "ticket-system/internal/http/middleware"
 	"ticket-system/internal/repository"
+	"ticket-system/internal/validator"
 )
 
 type userRepository2 interface {
@@ -85,7 +84,7 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 	`, user.ID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "query reservations failed", "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	defer resRows.Close()
@@ -95,14 +94,14 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 		var e ReservationEntry
 		if err := resRows.Scan(&e.ID, &e.ActivityID, &e.ExpiresAt, &e.CreatedAt); err != nil {
 			h.logger.ErrorContext(r.Context(), "scan reservation failed", "error", err)
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+			writeError(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 		reservations = append(reservations, e)
 	}
 	if err := resRows.Err(); err != nil {
 		h.logger.ErrorContext(r.Context(), "reservations rows error", "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
@@ -115,7 +114,7 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 	`, user.ID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "query orders failed", "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	defer ordRows.Close()
@@ -125,27 +124,24 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 		var e OrderEntry
 		if err := ordRows.Scan(&e.ID, &e.ActivityID, &e.CreatedAt); err != nil {
 			h.logger.ErrorContext(r.Context(), "scan order failed", "error", err)
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+			writeError(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 		orders = append(orders, e)
 	}
 	if err := ordRows.Err(); err != nil {
 		h.logger.ErrorContext(r.Context(), "orders rows error", "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	resp := MeResponse{
+	writeJSON(w, http.StatusOK, MeResponse{
 		ID:           user.ID,
 		Email:        user.Email,
 		Role:         user.Role,
 		Reservations: reservations,
 		Orders:       orders,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	})
 }
 
 // AdminUserView is the user representation returned in admin endpoints.
@@ -178,23 +174,15 @@ type ListUsersResponse struct {
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
 //	@Router			/admin/users [get]
 func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
-	limit := 20
-	offset := 0
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
-			limit = n
-		}
-	}
-	if v := r.URL.Query().Get("offset"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			offset = n
-		}
-	}
+	limit, offset := validator.Pagination(
+		r.URL.Query().Get("limit"),
+		r.URL.Query().Get("offset"),
+	)
 
 	users, total, err := h.repo.ListUsers(r.Context(), limit, offset)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "list users failed", "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
@@ -209,8 +197,7 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(ListUsersResponse{Total: total, Users: views})
+	writeJSON(w, http.StatusOK, ListUsersResponse{Total: total, Users: views})
 }
 
 // BanUser sets a user's status to 'banned' (admin only).
@@ -231,17 +218,17 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) BanUser(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		writeError(w, "invalid user id", http.StatusBadRequest)
 		return
 	}
 
 	if err := h.repo.UpdateUserStatus(r.Context(), id, "banned"); err != nil {
 		if errors.Is(err, appErr.ErrUserNotFound) {
-			http.Error(w, `{"error":"user not found"}`, http.StatusNotFound)
+			writeError(w, "user not found", http.StatusNotFound)
 			return
 		}
 		h.logger.ErrorContext(r.Context(), "ban user failed", "user_id", id, "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
@@ -266,17 +253,17 @@ func (h *UserHandler) BanUser(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) UnbanUser(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		writeError(w, "invalid user id", http.StatusBadRequest)
 		return
 	}
 
 	if err := h.repo.UpdateUserStatus(r.Context(), id, "active"); err != nil {
 		if errors.Is(err, appErr.ErrUserNotFound) {
-			http.Error(w, `{"error":"user not found"}`, http.StatusNotFound)
+			writeError(w, "user not found", http.StatusNotFound)
 			return
 		}
 		h.logger.ErrorContext(r.Context(), "unban user failed", "user_id", id, "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 

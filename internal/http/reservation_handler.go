@@ -13,6 +13,7 @@ import (
 
 	appErr "ticket-system/internal/errors"
 	httpmw "ticket-system/internal/http/middleware"
+	"ticket-system/internal/validator"
 )
 
 type reservationService interface {
@@ -62,12 +63,12 @@ type CreateReservationResponse struct {
 func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Request) {
 	var req CreateReservationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
+		writeError(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	if req.ActivityID <= 0 {
-		http.Error(w, "invalid activity_id", http.StatusBadRequest)
+	if err := validator.PositiveInt64(req.ActivityID); err != nil {
+		writeError(w, "invalid activity_id", http.StatusBadRequest)
 		return
 	}
 
@@ -79,42 +80,37 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 		switch {
 		case errors.Is(err, appErr.ErrRetryExceed):
 			h.logger.WarnContext(r.Context(), "retry exhausted", "activity_id", req.ActivityID, "request_id", reqID)
-			http.Error(w, "service busy, please try again later", http.StatusTooManyRequests)
+			writeError(w, "service busy, please try again later", http.StatusTooManyRequests)
 
 		case errors.Is(err, appErr.ErrQueueFull):
 			h.logger.WarnContext(r.Context(), "queue full", "activity_id", req.ActivityID, "request_id", reqID)
-			http.Error(w, "queue full", http.StatusTooManyRequests)
+			writeError(w, "queue full", http.StatusTooManyRequests)
 
 		case errors.Is(err, appErr.ErrQueueTimeout):
 			h.logger.WarnContext(r.Context(), "queue timeout", "activity_id", req.ActivityID, "request_id", reqID)
-			http.Error(w, "queue timeout", http.StatusRequestTimeout)
+			writeError(w, "queue timeout", http.StatusRequestTimeout)
 
 		case errors.Is(err, appErr.ErrSoldOut):
 			h.logger.WarnContext(r.Context(), "sold out", "activity_id", req.ActivityID, "request_id", reqID)
-			http.Error(w, "sold out", http.StatusConflict)
+			writeError(w, "sold out", http.StatusConflict)
 
 		case errors.Is(err, appErr.ErrAlreadyPurchased):
 			h.logger.WarnContext(r.Context(), "already purchased", "activity_id", req.ActivityID, "request_id", reqID)
-			http.Error(w, "already purchased a ticket for this activity", http.StatusConflict)
+			writeError(w, "already purchased a ticket for this activity", http.StatusConflict)
 
 		case errors.Is(err, appErr.ErrAlreadyInQueue):
 			h.logger.WarnContext(r.Context(), "already in queue", "activity_id", req.ActivityID, "request_id", reqID)
-			http.Error(w, "already in queue", http.StatusConflict)
+			writeError(w, "already in queue", http.StatusConflict)
 
 		default:
 			h.logger.ErrorContext(r.Context(), "create reservation failed", "activity_id", req.ActivityID, "request_id", reqID, "error", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
+			writeError(w, "internal error", http.StatusInternalServerError)
 		}
 
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-
-	_ = json.NewEncoder(w).Encode(CreateReservationResponse{
-		ReservationID: id.String(),
-	})
+	writeJSON(w, http.StatusCreated, CreateReservationResponse{ReservationID: id.String()})
 }
 
 // ConfirmReservation confirms a pending reservation and creates an order.
@@ -134,23 +130,14 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 //	@Router			/reservations/{id}/confirm [post]
 func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.Request) {
 	idStr := chi.URLParam(r, "id")
-	if idStr == "" {
-		http.Error(w, "missing reservation id", http.StatusBadRequest)
-		return
-	}
-
 	reservationID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, "invalid reservation id", http.StatusBadRequest)
+		writeError(w, "invalid reservation id", http.StatusBadRequest)
 		return
 	}
 
 	user := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
-	err = h.svc.ConfirmReservation(
-		r.Context(),
-		reservationID,
-		user.ID,
-	)
+	err = h.svc.ConfirmReservation(r.Context(), reservationID, user.ID)
 
 	reqID := chimiddleware.GetReqID(r.Context())
 
@@ -160,14 +147,14 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 
 	case appErr.ErrReservationExpired:
 		h.logger.WarnContext(r.Context(), "reservation expired", "reservation_id", reservationID, "request_id", reqID)
-		http.Error(w, "reservation expired", http.StatusGone) // 410
+		writeError(w, "reservation expired", http.StatusGone)
 
 	case appErr.ErrSoldOut:
 		h.logger.WarnContext(r.Context(), "sold out on confirm", "reservation_id", reservationID, "request_id", reqID)
-		http.Error(w, "sold out", http.StatusConflict) // 409
+		writeError(w, "sold out", http.StatusConflict)
 
 	default:
 		h.logger.ErrorContext(r.Context(), "confirm reservation failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 	}
 }

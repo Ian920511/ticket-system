@@ -1,0 +1,75 @@
+package validator
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+)
+
+var (
+	ErrRequired     = errors.New("required")
+	ErrInvalidEmail = errors.New("invalid email")
+	ErrTooShort     = errors.New("too short")
+	ErrOutOfRange   = errors.New("out of range")
+)
+
+// Email normalizes and validates an email address.
+// Returns the normalized email (trimmed, lowercased) or an error.
+func Email(s string) (string, error) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if s == "" {
+		return "", ErrRequired
+	}
+	if !strings.Contains(s, "@") {
+		return "", ErrInvalidEmail
+	}
+	return s, nil
+}
+
+// Password validates that a password meets minimum length requirements.
+func Password(s string) error {
+	if len(s) < 6 {
+		return ErrTooShort
+	}
+	return nil
+}
+
+// RequiredString trims whitespace and validates that a string is non-empty.
+// Returns the trimmed string or an error.
+func RequiredString(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", ErrRequired
+	}
+	return s, nil
+}
+
+// PositiveInt validates that an int is greater than zero.
+func PositiveInt(n int) error {
+	if n <= 0 {
+		return ErrOutOfRange
+	}
+	return nil
+}
+
+// PositiveInt64 validates that an int64 is greater than zero.
+func PositiveInt64(n int64) error {
+	if n <= 0 {
+		return ErrOutOfRange
+	}
+	return nil
+}
+
+// Pagination parses limit and offset query string values.
+// Defaults: limit=20, offset=0. Limit is clamped to [1, 100].
+func Pagination(limitStr, offsetStr string) (limit, offset int) {
+	limit = 20
+	if n, err := strconv.Atoi(limitStr); err == nil && n > 0 && n <= 100 {
+		limit = n
+	}
+	offset = 0
+	if n, err := strconv.Atoi(offsetStr); err == nil && n >= 0 {
+		offset = n
+	}
+	return
+}

@@ -8,6 +8,7 @@ import (
 
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/service"
+	"ticket-system/internal/validator"
 )
 
 type OrderHandler struct {
@@ -29,39 +30,31 @@ type createOrderResponse struct {
 func (h *OrderHandler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 	var req createOrderRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
+		writeError(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	if req.ActivityID <= 0 {
-		http.Error(w, "invalid activity_id", http.StatusBadRequest)
+	if err := validator.PositiveInt(req.ActivityID); err != nil {
+		writeError(w, "invalid activity_id", http.StatusBadRequest)
 		return
 	}
 
-	reservationID, err := h.svc.CreateOrder(
-		r.Context(),
-		req.ActivityID,
-		uuid.Nil,
-	)
+	reservationID, err := h.svc.CreateOrder(r.Context(), req.ActivityID, uuid.Nil)
 
 	switch err {
 	case nil:
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(createOrderResponse{
-			ReservationID: reservationID.String(),
-		})
+		writeJSON(w, http.StatusCreated, createOrderResponse{ReservationID: reservationID.String()})
 
 	case appErr.ErrQueueFull:
-		http.Error(w, "queue full", http.StatusTooManyRequests)
+		writeError(w, "queue full", http.StatusTooManyRequests)
 
 	case appErr.ErrQueueTimeout:
-		http.Error(w, "queue timeout", http.StatusRequestTimeout)
+		writeError(w, "queue timeout", http.StatusRequestTimeout)
 
 	case appErr.ErrSoldOut:
-		http.Error(w, "sold out", http.StatusConflict)
+		writeError(w, "sold out", http.StatusConflict)
 
 	default:
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 	}
 }

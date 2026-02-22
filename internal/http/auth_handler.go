@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -15,6 +14,7 @@ import (
 
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/repository"
+	"ticket-system/internal/validator"
 )
 
 type userRepository interface {
@@ -65,17 +65,17 @@ type RegisterRequest struct {
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	var req RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeError(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
-	if req.Email == "" || !strings.Contains(req.Email, "@") {
-		http.Error(w, `{"error":"invalid email"}`, http.StatusBadRequest)
+	email, err := validator.Email(req.Email)
+	if err != nil {
+		writeError(w, "invalid email", http.StatusBadRequest)
 		return
 	}
-	if len(req.Password) < 6 {
-		http.Error(w, `{"error":"password must be at least 6 characters"}`, http.StatusBadRequest)
+	if err := validator.Password(req.Password); err != nil {
+		writeError(w, "password must be at least 6 characters", http.StatusBadRequest)
 		return
 	}
 
@@ -87,24 +87,22 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	hashed, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "bcrypt failed", "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	_, err = h.repo.CreateUser(r.Context(), req.Email, string(hashed), role)
+	_, err = h.repo.CreateUser(r.Context(), email, string(hashed), role)
 	if err != nil {
 		if errors.Is(err, appErr.ErrEmailTaken) {
-			http.Error(w, `{"error":"email already taken"}`, http.StatusConflict)
+			writeError(w, "email already taken", http.StatusConflict)
 			return
 		}
 		h.logger.ErrorContext(r.Context(), "create user failed", "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(struct{}{})
+	writeJSON(w, http.StatusOK, struct{}{})
 }
 
 // LoginRequest is the request body for POST /login.
@@ -134,20 +132,24 @@ type LoginResponse struct {
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	var req LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		writeError(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	// Normalize email for lookup; ignore validation error since we return "invalid credentials" anyway.
+	email, _ := validator.Email(req.Email)
+	if email == "" {
+		email = req.Email
+	}
 
-	user, err := h.repo.GetUserByEmail(r.Context(), req.Email)
+	user, err := h.repo.GetUserByEmail(r.Context(), email)
 	if err != nil {
-		http.Error(w, `{"error":"invalid credentials"}`, http.StatusUnauthorized)
+		writeError(w, "invalid credentials", http.StatusUnauthorized)
 		return
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
-		http.Error(w, `{"error":"invalid credentials"}`, http.StatusUnauthorized)
+		writeError(w, "invalid credentials", http.StatusUnauthorized)
 		return
 	}
 
@@ -161,10 +163,9 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	signed, err := token.SignedString([]byte(h.jwtSecret))
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "jwt sign failed", "error", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(LoginResponse{Token: signed})
+	writeJSON(w, http.StatusOK, LoginResponse{Token: signed})
 }

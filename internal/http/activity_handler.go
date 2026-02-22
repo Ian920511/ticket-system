@@ -12,6 +12,7 @@ import (
 
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/repository"
+	"ticket-system/internal/validator"
 )
 
 // ListActivitiesResponse is the response body for GET /activities.
@@ -62,29 +63,28 @@ type CreateActivityRequest struct {
 func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request) {
 	var req CreateActivityRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
+		writeError(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	if req.Name == "" {
-		http.Error(w, "name is required", http.StatusBadRequest)
+	name, err := validator.RequiredString(req.Name)
+	if err != nil {
+		writeError(w, "name is required", http.StatusBadRequest)
 		return
 	}
-	if req.TotalTickets <= 0 {
-		http.Error(w, "total_tickets must be greater than 0", http.StatusBadRequest)
+	if err := validator.PositiveInt(req.TotalTickets); err != nil {
+		writeError(w, "total_tickets must be greater than 0", http.StatusBadRequest)
 		return
 	}
 
-	activity, err := h.repo.CreateActivity(r.Context(), req.Name, req.TotalTickets)
+	activity, err := h.repo.CreateActivity(r.Context(), name, req.TotalTickets)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "create activity failed", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(activity)
+	writeJSON(w, http.StatusCreated, activity)
 }
 
 // ListActivities returns a paginated list of activities.
@@ -99,31 +99,22 @@ func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request)
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
 //	@Router			/activities [get]
 func (h *ActivityHandler) ListActivities(w http.ResponseWriter, r *http.Request) {
-	limit := 20
-	offset := 0
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 100 {
-			limit = n
-		}
-	}
-	if v := r.URL.Query().Get("offset"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			offset = n
-		}
-	}
+	limit, offset := validator.Pagination(
+		r.URL.Query().Get("limit"),
+		r.URL.Query().Get("offset"),
+	)
 
 	activities, total, err := h.repo.ListActivities(r.Context(), limit, offset)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "list activities failed", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	if activities == nil {
 		activities = []*repository.Activity{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(ListActivitiesResponse{Total: total, Activities: activities})
+	writeJSON(w, http.StatusOK, ListActivitiesResponse{Total: total, Activities: activities})
 }
 
 // GetActivity returns a single activity by ID.
@@ -139,24 +130,22 @@ func (h *ActivityHandler) ListActivities(w http.ResponseWriter, r *http.Request)
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/activities/{id} [get]
 func (h *ActivityHandler) GetActivity(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.ParseInt(idStr, 10, 64)
-	if err != nil || id <= 0 {
-		http.Error(w, "invalid activity id", http.StatusBadRequest)
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || validator.PositiveInt64(id) != nil {
+		writeError(w, "invalid activity id", http.StatusBadRequest)
 		return
 	}
 
 	activity, err := h.repo.GetActivity(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, appErr.ErrActivityNotFound) {
-			http.Error(w, "activity not found", http.StatusNotFound)
+			writeError(w, "activity not found", http.StatusNotFound)
 			return
 		}
 		h.logger.ErrorContext(r.Context(), "get activity failed", "activity_id", id, "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(activity)
+	writeJSON(w, http.StatusOK, activity)
 }
