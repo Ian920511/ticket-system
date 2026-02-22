@@ -151,3 +151,147 @@ if err == sql.ErrNoRows {
 | `ErrForbidden`           | 403 Forbidden |
 | `ErrReservationExpired`  | 410 Gone      |
 | `ErrSoldOut`             | 409 Conflict  |
+
+---
+
+## Issue 5 — HTTP Server 缺少 Timeout 設定
+
+### 問題
+`http.Server` 未設定任何 timeout，三個欄位均為零值（無限等待）：
+
+```go
+// cmd/api/main.go（修復前）
+srv := &http.Server{
+    Addr:    cfg.ServerAddr,
+    Handler: r,
+}
+```
+
+攻擊者可以超慢速度傳送請求（Slowloris 攻擊），持續佔用連線直到系統資源耗盡。
+
+### 原因
+`net/http` 預設不設定任何 timeout。缺少 `ReadTimeout` 代表可以任意拖延 request header / body 傳送；缺少 `WriteTimeout` 代表可以任意拖延讀取 response body；缺少 `IdleTimeout` 代表 keep-alive 連線永不關閉。
+
+### 解法
+在 `config.go` 新增三個欄位並給予安全預設值，`main.go` 的 API server 及 metrics server 皆套用：
+
+```go
+// internal/config/config.go（修復後）
+ReadTimeout:  30 * time.Second  // SERVER_READ_TIMEOUT
+WriteTimeout: 60 * time.Second  // SERVER_WRITE_TIMEOUT
+IdleTimeout:  120 * time.Second // SERVER_IDLE_TIMEOUT
+
+// cmd/api/main.go（修復後）
+srv := &http.Server{
+    Addr:         cfg.ServerAddr,
+    Handler:      r,
+    ReadTimeout:  cfg.ReadTimeout,
+    WriteTimeout: cfg.WriteTimeout,
+    IdleTimeout:  cfg.IdleTimeout,
+}
+```
+
+---
+
+## Issue 6 — `GET /users/me` 回傳已過期的 Reservation
+
+### 問題
+`/users/me` 的 active reservations 查詢只篩選 `status = 'active'`，未篩選 `expires_at > now()`：
+
+```sql
+-- internal/http/user_handler.go（修復前）
+WHERE user_id = $1 AND status = 'active'
+```
+
+過期但尚未被 cleanup service 清除的 reservation 會出現在回應中，使用者看到「有效」的預約實際上已無法 confirm。
+
+### 原因
+Cleanup service 是背景批次清理，有時間差（最長 `CLEANUP_INTERVAL`，預設 5 秒）。前端若依賴此 API 判斷 reservation 有效性，會在這段時間內得到錯誤資料，導致使用者嘗試 confirm 時卻收到 410 Gone。
+
+### 解法
+SQL 加上即時過期判斷：
+
+```sql
+-- internal/http/user_handler.go（修復後）
+WHERE user_id = $1 AND status = 'active' AND expires_at > now()
+```
+
+---
+
+## Issue 7 — Auth Middleware 錯誤回應 Content-Type 不一致
+
+### 問題
+`RequireAuth` 使用標準庫 `http.Error()` 回傳錯誤，導致 Content-Type 為 `text/plain`，與其他 handler 回傳的 `application/json` 不一致：
+
+```go
+// internal/http/middleware/auth.go（修復前）
+http.Error(w, "missing authorization header", http.StatusUnauthorized)
+// → Content-Type: text/plain; charset=utf-8
+// → body: "missing authorization header\n"
+```
+
+客戶端若統一用 JSON 解析回應，遇到 401/403 會直接失敗。
+
+### 原因
+`http.Error` 固定設定 `Content-Type: text/plain; charset=utf-8`，無法覆蓋。必須手動設定 header 再寫 body。
+
+### 解法
+新增 `writeJSONError` helper，統一回傳 JSON 格式的錯誤：
+
+```go
+// internal/http/middleware/auth.go（修復後）
+func writeJSONError(w http.ResponseWriter, msg string, code int) {
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(code)
+    fmt.Fprintf(w, `{"error":%q}`, msg)
+}
+// 所有 http.Error(...) 替換為 writeJSONError(...)
+```
+
+---
+
+## Issue 8 — 缺少 Request Body 大小限制
+
+### 問題
+所有接受 body 的路由皆未限制 payload 大小，client 可傳送任意大小的 JSON body：
+
+```go
+// internal/http/reservation_handler.go（修復前）
+json.NewDecoder(r.Body).Decode(&req)  // r.Body 無限制
+```
+
+攻擊者可傳送 GB 級別的 body，造成記憶體耗盡 (OOM) 或觸發 GC 壓力影響可用性。
+
+### 原因
+`net/http` 不會自動限制 request body 大小，需主動套用 `http.MaxBytesReader`。
+
+### 解法
+新增 `MaxBodySize` middleware（預設 1 MB），全域套用於 chi router；並在 `decodeJSON` helper 中偵測 `*http.MaxBytesError` 回傳 413：
+
+```go
+// internal/http/middleware/body.go（新增）
+func MaxBodySize(maxBytes int64) func(http.Handler) http.Handler {
+    return func(next http.Handler) http.Handler {
+        return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+            r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+            next.ServeHTTP(w, r)
+        })
+    }
+}
+
+// internal/http/respond.go（新增 decodeJSON helper）
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+    if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+        var maxBytesErr *http.MaxBytesError
+        if errors.As(err, &maxBytesErr) {
+            writeError(w, "request body too large", http.StatusRequestEntityTooLarge)
+        } else {
+            writeError(w, "invalid request body", http.StatusBadRequest)
+        }
+        return err
+    }
+    return nil
+}
+```
+
+可透過環境變數 `MAX_BODY_BYTES` 調整限制（預設 `1048576`）。

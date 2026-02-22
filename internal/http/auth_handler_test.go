@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,6 +162,18 @@ func TestRegister_AlwaysAssignsUserRole(t *testing.T) {
 	}
 	if receivedRole != "user" {
 		t.Errorf("expected role %q, got %q", "user", receivedRole)
+	}
+}
+
+func TestRegister_RequestBodyTooLarge(t *testing.T) {
+	h := newAuthHandler(&mockUserRepo{})
+	req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"email":"user@example.com","password":"secret123"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	req.Body = http.MaxBytesReader(rr, req.Body, 1)
+	h.Register(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413, got %d", rr.Code)
 	}
 }
 

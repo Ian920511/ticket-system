@@ -56,6 +56,7 @@ type CreateReservationResponse struct {
 //	@Failure		401		{object}	ErrorResponse	"Unauthorized"
 //	@Failure		408		{object}	ErrorResponse	"Queue timeout"
 //	@Failure		409		{object}	ErrorResponse	"Sold out / already purchased / already in queue"
+//	@Failure		413		{object}	ErrorResponse	"Request body too large"
 //	@Failure		429		{object}	ErrorResponse	"Queue full or retry exceeded"
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
 //	@Router			/reservations [post]

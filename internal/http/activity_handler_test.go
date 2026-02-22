@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -125,6 +126,18 @@ func TestCreateActivity_InternalError(t *testing.T) {
 	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":10}`, repo)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+func TestCreateActivity_RequestBodyTooLarge(t *testing.T) {
+	handler := apphttp.NewActivityHandler(&mockActivityRepository{}, noopLogger())
+	req := httptest.NewRequest(http.MethodPost, "/activities", strings.NewReader(`{"name":"Concert","total_tickets":100}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	req.Body = http.MaxBytesReader(rr, req.Body, 1)
+	handler.CreateActivity(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413, got %d", rr.Code)
 	}
 }
 

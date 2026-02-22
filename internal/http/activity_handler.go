@@ -57,6 +57,7 @@ type CreateActivityRequest struct {
 //	@Failure		400		{object}	ErrorResponse	"Invalid request"
 //	@Failure		401		{object}	ErrorResponse	"Unauthorized"
 //	@Failure		403		{object}	ErrorResponse	"Forbidden - admin only"
+//	@Failure		413		{object}	ErrorResponse	"Request body too large"
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
 //	@Router			/activities [post]
 func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request) {

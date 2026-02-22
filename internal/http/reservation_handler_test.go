@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -149,6 +150,19 @@ func TestCreateReservation_InternalError(t *testing.T) {
 	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+func TestCreateReservation_RequestBodyTooLarge(t *testing.T) {
+	handler := apphttp.NewReservationHandler(&mockReservationService{}, noopLogger())
+	req := httptest.NewRequest(http.MethodPost, "/reservations", strings.NewReader(`{"activity_id":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = withAuthUser(req)
+	rr := httptest.NewRecorder()
+	req.Body = http.MaxBytesReader(rr, req.Body, 1)
+	handler.CreateReservation(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413, got %d", rr.Code)
 	}
 }
 
