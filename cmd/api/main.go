@@ -157,6 +157,7 @@ func main() {
 	// otelchi must be first: starts the root span and propagates W3C trace context.
 	r.Use(otelchi.Middleware(cfg.OTELServiceName, otelchi.WithChiRoutes(r)))
 	r.Use(chimiddleware.RequestID)
+	r.Use(appmiddleware.MaxBodySize(cfg.MaxBodyBytes))
 	// RequestMetrics must come before RequestLogger so the WrapResponseWriter
 	// is already in place when RequestLogger captures the response status.
 	r.Use(appmiddleware.RequestMetrics())
@@ -197,8 +198,11 @@ func main() {
 
 	// --- API Server ---
 	srv := &http.Server{
-		Addr:    cfg.ServerAddr,
-		Handler: r,
+		Addr:         cfg.ServerAddr,
+		Handler:      r,
+		ReadTimeout:  cfg.ReadTimeout,
+		WriteTimeout: cfg.WriteTimeout,
+		IdleTimeout:  cfg.IdleTimeout,
 	}
 
 	go func() {
@@ -216,8 +220,11 @@ func main() {
 		promhttp.HandlerOpts{Registry: metrics.Registry},
 	))
 	metricsSrv := &http.Server{
-		Addr:    cfg.MetricsAddr,
-		Handler: metricsMux,
+		Addr:         cfg.MetricsAddr,
+		Handler:      metricsMux,
+		ReadTimeout:  cfg.ReadTimeout,
+		WriteTimeout: cfg.WriteTimeout,
+		IdleTimeout:  cfg.IdleTimeout,
 	}
 
 	go func() {

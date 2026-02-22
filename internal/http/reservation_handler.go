@@ -2,7 +2,6 @@ package http
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -62,8 +61,7 @@ type CreateReservationResponse struct {
 //	@Router			/reservations [post]
 func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Request) {
 	var req CreateReservationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, "invalid request body", http.StatusBadRequest)
+	if err := decodeJSON(w, r, &req); err != nil {
 		return
 	}
 

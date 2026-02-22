@@ -27,6 +27,11 @@ type Config struct {
 	OTELServiceName   string
 	OTELSamplingRatio float64
 
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
+	IdleTimeout  time.Duration
+	MaxBodyBytes int64
+
 	JWTSecret string
 	JWTExpiry time.Duration
 }
@@ -63,6 +68,11 @@ func Load() Config {
 		OTELEndpoint:      getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4317"),
 		OTELServiceName:   getEnv("OTEL_SERVICE_NAME", "ticket-system"),
 		OTELSamplingRatio: getEnvFloat64("OTEL_SAMPLING_RATIO", 1.0),
+
+		ReadTimeout:  getEnvDuration("SERVER_READ_TIMEOUT", 30*time.Second),
+		WriteTimeout: getEnvDuration("SERVER_WRITE_TIMEOUT", 60*time.Second),
+		IdleTimeout:  getEnvDuration("SERVER_IDLE_TIMEOUT", 120*time.Second),
+		MaxBodyBytes: getEnvInt64("MAX_BODY_BYTES", 1<<20), // 1 MB
 
 		JWTSecret: jwtSecret,
 		JWTExpiry: getEnvDuration("JWT_EXPIRY", 24*time.Hour),
@@ -113,6 +123,19 @@ func getEnvBool(key string, fallback bool) bool {
 		os.Exit(1)
 	}
 	return b
+}
+
+func getEnvInt64(key string, fallback int64) int64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		slog.Error("invalid env var", "key", key, "value", v, "error", err)
+		os.Exit(1)
+	}
+	return n
 }
 
 func getEnvFloat64(key string, fallback float64) float64 {

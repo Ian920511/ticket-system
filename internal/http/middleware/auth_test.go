@@ -94,6 +94,16 @@ func TestRequireAuth_MissingHeader(t *testing.T) {
 	}
 }
 
+func TestRequireAuth_ResponseIsJSON(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rr := httptest.NewRecorder()
+	middleware.RequireAuth(authTestSecret)(okHandler).ServeHTTP(rr, req)
+	ct := rr.Header().Get("Content-Type")
+	if ct != "application/json" {
+		t.Errorf("expected Content-Type application/json, got %q", ct)
+	}
+}
+
 func TestRequireAuth_InvalidToken(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Authorization", "Bearer bad.token.here")

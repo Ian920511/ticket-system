@@ -75,11 +75,11 @@ type MeResponse struct {
 func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 	user := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
 
-	// Fetch active reservations
+	// Fetch active reservations that have not yet expired.
 	resRows, err := h.db.QueryContext(r.Context(), `
 		SELECT id, activity_id, expires_at, created_at
 		FROM reservations
-		WHERE user_id = $1 AND status = 'active'
+		WHERE user_id = $1 AND status = 'active' AND expires_at > now()
 		ORDER BY created_at DESC
 	`, user.ID)
 	if err != nil {
