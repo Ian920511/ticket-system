@@ -164,12 +164,12 @@ func main() {
 	// --- Rate limiter (applied per-route to /login and /register) ---
 	var rlMiddleware func(http.Handler) http.Handler
 	if cfg.RateLimitEnabled {
-		rateLimiter := appmiddleware.NewRateLimiter(
+		rateLimiter := appmiddleware.NewRedisRateLimiter(
+			rdb,
 			cfg.RateLimitRequests,
 			cfg.RateLimitWindow,
 			cfg.RateLimitTrustProxy,
 		)
-		rateLimiter.StartCleanup(ctx, cfg.RateLimitCleanupInterval)
 		rlMiddleware = rateLimiter.Middleware()
 	}
 

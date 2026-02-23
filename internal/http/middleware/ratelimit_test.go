@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/redis/go-redis/v9"
 
 	"ticket-system/internal/http/middleware"
 	"ticket-system/internal/metrics"
@@ -28,9 +30,19 @@ func newRequest(remoteAddr string) *http.Request {
 	return req
 }
 
+// newTestRedisLimiter creates a RedisRateLimiter backed by an in-process miniredis.
+// The miniredis instance and Redis client are cleaned up automatically via t.Cleanup.
+func newTestRedisLimiter(t *testing.T, limit int, window time.Duration, trustProxy bool) (*middleware.RedisRateLimiter, *miniredis.Miniredis) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { rdb.Close() })
+	return middleware.NewRedisRateLimiter(rdb, limit, window, trustProxy), mr
+}
+
 func TestRateLimit_AllowsUnderLimit(t *testing.T) {
 	const limit = 5
-	rl := middleware.NewRateLimiter(limit, time.Minute, false)
+	rl, _ := newTestRedisLimiter(t, limit, time.Minute, false)
 	handler := rl.Middleware()(rlOKHandler)
 
 	for i := 0; i < limit; i++ {
@@ -44,7 +56,7 @@ func TestRateLimit_AllowsUnderLimit(t *testing.T) {
 
 func TestRateLimit_DeniesAtLimit(t *testing.T) {
 	const limit = 3
-	rl := middleware.NewRateLimiter(limit, time.Minute, false)
+	rl, _ := newTestRedisLimiter(t, limit, time.Minute, false)
 	handler := rl.Middleware()(rlOKHandler)
 
 	for i := 0; i < limit; i++ {
@@ -64,9 +76,7 @@ func TestRateLimit_DeniesAtLimit(t *testing.T) {
 
 func TestRateLimit_WindowReset(t *testing.T) {
 	const limit = 3
-	now := time.Now()
-	rl := middleware.NewRateLimiter(limit, time.Minute, false)
-	rl.SetNowFunc(func() time.Time { return now })
+	rl, mr := newTestRedisLimiter(t, limit, time.Minute, false)
 	handler := rl.Middleware()(rlOKHandler)
 
 	// Exhaust the window.
@@ -81,8 +91,8 @@ func TestRateLimit_WindowReset(t *testing.T) {
 		t.Fatalf("pre-reset: expected 429, got %d", rr.Code)
 	}
 
-	// Advance clock past the window.
-	rl.SetNowFunc(func() time.Time { return now.Add(time.Minute + time.Second) })
+	// Advance miniredis clock past the window so the key expires.
+	mr.FastForward(time.Minute + time.Second)
 
 	// Should be allowed again.
 	for i := 0; i < limit; i++ {
@@ -95,7 +105,7 @@ func TestRateLimit_WindowReset(t *testing.T) {
 }
 
 func TestRateLimit_ResponseFormat(t *testing.T) {
-	rl := middleware.NewRateLimiter(0, time.Minute, false) // limit=0 → every request denied
+	rl, _ := newTestRedisLimiter(t, 0, time.Minute, false) // limit=0 → every request denied
 	handler := rl.Middleware()(rlOKHandler)
 
 	rr := httptest.NewRecorder()
@@ -119,7 +129,7 @@ func TestRateLimit_ResponseFormat(t *testing.T) {
 }
 
 func TestRateLimit_RetryAfterHeader(t *testing.T) {
-	rl := middleware.NewRateLimiter(0, time.Minute, false)
+	rl, _ := newTestRedisLimiter(t, 0, time.Minute, false)
 	handler := rl.Middleware()(rlOKHandler)
 
 	rr := httptest.NewRecorder()
@@ -140,7 +150,7 @@ func TestRateLimit_RetryAfterHeader(t *testing.T) {
 
 func TestRateLimit_IsolatesIPs(t *testing.T) {
 	const limit = 3
-	rl := middleware.NewRateLimiter(limit, time.Minute, false)
+	rl, _ := newTestRedisLimiter(t, limit, time.Minute, false)
 	handler := rl.Middleware()(rlOKHandler)
 
 	for i := 0; i < limit; i++ {
@@ -164,7 +174,7 @@ func TestRateLimit_ConcurrentSafe(t *testing.T) {
 	const limit = 5
 	const goroutines = 50
 
-	rl := middleware.NewRateLimiter(limit, time.Minute, false)
+	rl, _ := newTestRedisLimiter(t, limit, time.Minute, false)
 	handler := rl.Middleware()(rlOKHandler)
 
 	var allowed atomic.Int64
@@ -189,7 +199,7 @@ func TestRateLimit_ConcurrentSafe(t *testing.T) {
 
 func TestRateLimit_TrustProxyXRealIP(t *testing.T) {
 	const limit = 2
-	rl := middleware.NewRateLimiter(limit, time.Minute, true) // trustProxy=true
+	rl, _ := newTestRedisLimiter(t, limit, time.Minute, true) // trustProxy=true
 	handler := rl.Middleware()(rlOKHandler)
 
 	for i := 0; i < limit; i++ {
@@ -217,7 +227,7 @@ func TestRateLimit_TrustProxyXRealIP(t *testing.T) {
 func TestRateLimit_TrustProxyFallback(t *testing.T) {
 	// When trustProxy=true but no proxy headers are set, RemoteAddr is used.
 	const limit = 2
-	rl := middleware.NewRateLimiter(limit, time.Minute, true)
+	rl, _ := newTestRedisLimiter(t, limit, time.Minute, true)
 	handler := rl.Middleware()(rlOKHandler)
 
 	for i := 0; i < limit; i++ {
@@ -239,7 +249,7 @@ func TestRateLimit_MetricIncrement(t *testing.T) {
 		return testutil.ToFloat64(metrics.RateLimitedRequestsTotal.WithLabelValues("/login"))
 	})
 
-	rl := middleware.NewRateLimiter(1, time.Minute, false)
+	rl, _ := newTestRedisLimiter(t, 1, time.Minute, false)
 	handler := rl.Middleware()(rlOKHandler)
 
 	// First request: allowed — metric must NOT increment.
@@ -256,5 +266,25 @@ func TestRateLimit_MetricIncrement(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), req)
 	if got := deltaRateLimited(); got != 1 {
 		t.Errorf("metric after denied request: want delta 1, got %v", got)
+	}
+}
+
+func TestRateLimit_FailOpen_WhenRedisUnavailable(t *testing.T) {
+	// Point to a non-existent Redis — every command will error.
+	rdb := redis.NewClient(&redis.Options{
+		Addr:        "localhost:1",
+		DialTimeout: 10 * time.Millisecond,
+	})
+	t.Cleanup(func() { rdb.Close() })
+	rl := middleware.NewRedisRateLimiter(rdb, 1, time.Minute, false)
+	handler := rl.Middleware()(rlOKHandler)
+
+	// All requests must be allowed even after the limit would be exceeded.
+	for i := 0; i < 5; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newRequest("9.9.9.9:1"))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("fail-open: request %d got %d, want 200", i+1, rr.Code)
+		}
 	}
 }
