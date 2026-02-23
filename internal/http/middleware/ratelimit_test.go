@@ -1,0 +1,260 @@
+package middleware_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"ticket-system/internal/http/middleware"
+	"ticket-system/internal/metrics"
+)
+
+// rlOKHandler is a simple HTTP handler that always returns 200 OK.
+var rlOKHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+})
+
+// newRequest builds a test request with the given RemoteAddr.
+func newRequest(remoteAddr string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/login", nil)
+	req.RemoteAddr = remoteAddr
+	return req
+}
+
+func TestRateLimit_AllowsUnderLimit(t *testing.T) {
+	const limit = 5
+	rl := middleware.NewRateLimiter(limit, time.Minute, false)
+	handler := rl.Middleware()(rlOKHandler)
+
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newRequest("1.2.3.4:9000"))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("request %d: got %d, want 200", i+1, rr.Code)
+		}
+	}
+}
+
+func TestRateLimit_DeniesAtLimit(t *testing.T) {
+	const limit = 3
+	rl := middleware.NewRateLimiter(limit, time.Minute, false)
+	handler := rl.Middleware()(rlOKHandler)
+
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newRequest("10.0.0.1:80"))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("request %d (should be allowed): got %d, want 200", i+1, rr.Code)
+		}
+	}
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, newRequest("10.0.0.1:80"))
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("request %d (should be denied): got %d, want 429", limit+1, rr.Code)
+	}
+}
+
+func TestRateLimit_WindowReset(t *testing.T) {
+	const limit = 3
+	now := time.Now()
+	rl := middleware.NewRateLimiter(limit, time.Minute, false)
+	rl.SetNowFunc(func() time.Time { return now })
+	handler := rl.Middleware()(rlOKHandler)
+
+	// Exhaust the window.
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newRequest("2.2.2.2:1"))
+	}
+	// Confirm it is now rate-limited.
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, newRequest("2.2.2.2:1"))
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("pre-reset: expected 429, got %d", rr.Code)
+	}
+
+	// Advance clock past the window.
+	rl.SetNowFunc(func() time.Time { return now.Add(time.Minute + time.Second) })
+
+	// Should be allowed again.
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newRequest("2.2.2.2:1"))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("post-reset request %d: got %d, want 200", i+1, rr.Code)
+		}
+	}
+}
+
+func TestRateLimit_ResponseFormat(t *testing.T) {
+	rl := middleware.NewRateLimiter(0, time.Minute, false) // limit=0 → every request denied
+	handler := rl.Middleware()(rlOKHandler)
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, newRequest("3.3.3.3:1"))
+
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("status: got %d, want 429", rr.Code)
+	}
+	if ct := rr.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type: got %q, want %q", ct, "application/json")
+	}
+	var body struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body.Error != "rate limit exceeded" {
+		t.Errorf("error message: got %q, want %q", body.Error, "rate limit exceeded")
+	}
+}
+
+func TestRateLimit_RetryAfterHeader(t *testing.T) {
+	rl := middleware.NewRateLimiter(0, time.Minute, false)
+	handler := rl.Middleware()(rlOKHandler)
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, newRequest("4.4.4.4:1"))
+
+	ra := rr.Header().Get("Retry-After")
+	if ra == "" {
+		t.Fatal("Retry-After header missing on 429 response")
+	}
+	n, err := strconv.Atoi(ra)
+	if err != nil {
+		t.Fatalf("Retry-After is not an integer: %q", ra)
+	}
+	if n <= 0 {
+		t.Errorf("Retry-After should be > 0, got %d", n)
+	}
+}
+
+func TestRateLimit_IsolatesIPs(t *testing.T) {
+	const limit = 3
+	rl := middleware.NewRateLimiter(limit, time.Minute, false)
+	handler := rl.Middleware()(rlOKHandler)
+
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newRequest("5.5.5.5:1"))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("IP-A request %d: got %d, want 200", i+1, rr.Code)
+		}
+	}
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newRequest("6.6.6.6:2"))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("IP-B request %d: got %d, want 200", i+1, rr.Code)
+		}
+	}
+}
+
+func TestRateLimit_ConcurrentSafe(t *testing.T) {
+	// This test is intentionally NOT run with t.Parallel() to keep races detectable.
+	const limit = 5
+	const goroutines = 50
+
+	rl := middleware.NewRateLimiter(limit, time.Minute, false)
+	handler := rl.Middleware()(rlOKHandler)
+
+	var allowed atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, newRequest("7.7.7.7:1"))
+			if rr.Code == http.StatusOK {
+				allowed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := allowed.Load(); got != limit {
+		t.Errorf("concurrent allowed: got %d, want %d", got, limit)
+	}
+}
+
+func TestRateLimit_TrustProxyXRealIP(t *testing.T) {
+	const limit = 2
+	rl := middleware.NewRateLimiter(limit, time.Minute, true) // trustProxy=true
+	handler := rl.Middleware()(rlOKHandler)
+
+	for i := 0; i < limit; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/login", nil)
+		req.RemoteAddr = "127.0.0.1:1234" // proxy address
+		req.Header.Set("X-Real-IP", "9.9.9.9")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("request %d via X-Real-IP: got %d, want 200", i+1, rr.Code)
+		}
+	}
+
+	// Next request from the same X-Real-IP should be denied.
+	req := httptest.NewRequest(http.MethodPost, "/login", nil)
+	req.RemoteAddr = "127.0.0.1:9999"
+	req.Header.Set("X-Real-IP", "9.9.9.9")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("X-Real-IP rate limit: got %d, want 429", rr.Code)
+	}
+}
+
+func TestRateLimit_TrustProxyFallback(t *testing.T) {
+	// When trustProxy=true but no proxy headers are set, RemoteAddr is used.
+	const limit = 2
+	rl := middleware.NewRateLimiter(limit, time.Minute, true)
+	handler := rl.Middleware()(rlOKHandler)
+
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newRequest("8.8.8.8:80"))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("request %d: got %d, want 200", i+1, rr.Code)
+		}
+	}
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, newRequest("8.8.8.8:80"))
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("fallback to RemoteAddr: got %d, want 429", rr.Code)
+	}
+}
+
+func TestRateLimit_MetricIncrement(t *testing.T) {
+	deltaRateLimited := delta(func() float64 {
+		return testutil.ToFloat64(metrics.RateLimitedRequestsTotal.WithLabelValues("/login"))
+	})
+
+	rl := middleware.NewRateLimiter(1, time.Minute, false)
+	handler := rl.Middleware()(rlOKHandler)
+
+	// First request: allowed — metric must NOT increment.
+	req := httptest.NewRequest(http.MethodPost, "/login", nil)
+	req.RemoteAddr = "11.11.11.11:1"
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if got := deltaRateLimited(); got != 0 {
+		t.Errorf("metric after allowed request: want delta 0, got %v", got)
+	}
+
+	// Second request: denied — metric MUST increment.
+	req = httptest.NewRequest(http.MethodPost, "/login", nil)
+	req.RemoteAddr = "11.11.11.11:1"
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if got := deltaRateLimited(); got != 1 {
+		t.Errorf("metric after denied request: want delta 1, got %v", got)
+	}
+}

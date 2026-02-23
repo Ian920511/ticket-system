@@ -152,6 +152,18 @@ func main() {
 	authHandler := httpHandler.NewAuthHandler(userRepo, cfg.JWTSecret, cfg.JWTExpiry, logger)
 	userHandler := httpHandler.NewUserHandler(userRepo, logger)
 
+	// --- Rate limiter (applied per-route to /login and /register) ---
+	var rlMiddleware func(http.Handler) http.Handler
+	if cfg.RateLimitEnabled {
+		rateLimiter := appmiddleware.NewRateLimiter(
+			cfg.RateLimitRequests,
+			cfg.RateLimitWindow,
+			cfg.RateLimitTrustProxy,
+		)
+		rateLimiter.StartCleanup(ctx, cfg.RateLimitCleanupInterval)
+		rlMiddleware = rateLimiter.Middleware()
+	}
+
 	// --- Router ---
 	r := chi.NewRouter()
 	// otelchi must be first: starts the root span and propagates W3C trace context.
@@ -166,8 +178,13 @@ func main() {
 	// --- Public routes ---
 	r.Get("/healthz", healthHandler.Healthz)
 	r.Get("/readyz", healthHandler.Readyz)
-	r.Post("/register", authHandler.Register)
-	r.Post("/login", authHandler.Login)
+	if rlMiddleware != nil {
+		r.With(rlMiddleware).Post("/register", authHandler.Register)
+		r.With(rlMiddleware).Post("/login", authHandler.Login)
+	} else {
+		r.Post("/register", authHandler.Register)
+		r.Post("/login", authHandler.Login)
+	}
 	r.Get("/activities", activityHandler.ListActivities)
 	r.Get("/activities/{id}", activityHandler.GetActivity)
 

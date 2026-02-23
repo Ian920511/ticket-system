@@ -12,6 +12,14 @@ var Registry = prometheus.NewRegistry()
 
 // HTTP metrics
 var (
+	RateLimitedRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "http_rate_limited_requests_total",
+			Help: "Total number of requests rejected by the per-IP rate limiter.",
+		},
+		[]string{"path"},
+	)
+
 	HTTPRequestsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "http_requests_total",
@@ -154,6 +162,7 @@ func init() {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 
 		// HTTP
+		RateLimitedRequestsTotal,
 		HTTPRequestsTotal,
 		HTTPRequestDuration,
 		HTTPRequestsInFlight,

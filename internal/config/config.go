@@ -34,6 +34,12 @@ type Config struct {
 
 	JWTSecret string
 	JWTExpiry time.Duration
+
+	RateLimitEnabled         bool
+	RateLimitRequests        int
+	RateLimitWindow          time.Duration
+	RateLimitTrustProxy      bool
+	RateLimitCleanupInterval time.Duration
 }
 
 func Load() Config {
@@ -76,6 +82,12 @@ func Load() Config {
 
 		JWTSecret: jwtSecret,
 		JWTExpiry: getEnvDuration("JWT_EXPIRY", 24*time.Hour),
+
+		RateLimitEnabled:         getEnvBool("RATE_LIMIT_ENABLED", true),
+		RateLimitRequests:        getEnvInt("RATE_LIMIT_REQUESTS", 10),
+		RateLimitWindow:          getEnvDuration("RATE_LIMIT_WINDOW", time.Minute),
+		RateLimitTrustProxy:      getEnvBool("RATE_LIMIT_TRUST_PROXY", false),
+		RateLimitCleanupInterval: getEnvDuration("RATE_LIMIT_CLEANUP_INTERVAL", 5*time.Minute),
 	}
 }
 

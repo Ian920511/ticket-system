@@ -59,6 +59,7 @@ type RegisterRequest struct {
 //	@Failure		400		{object}	ErrorResponse	"Invalid request"
 //	@Failure		409		{object}	ErrorResponse	"Email already taken"
 //	@Failure		413		{object}	ErrorResponse	"Request body too large"
+//	@Failure		429		{object}	ErrorResponse	"Rate limit exceeded"
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
 //	@Router			/register [post]
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
@@ -121,6 +122,7 @@ type LoginResponse struct {
 //	@Failure		400		{object}	ErrorResponse	"Invalid request"
 //	@Failure		401		{object}	ErrorResponse	"Invalid credentials"
 //	@Failure		413		{object}	ErrorResponse	"Request body too large"
+//	@Failure		429		{object}	ErrorResponse	"Rate limit exceeded"
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
 //	@Router			/login [post]
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
