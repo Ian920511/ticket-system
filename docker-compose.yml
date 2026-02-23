@@ -36,6 +36,23 @@ services:
       timeout: 5s
       retries: 5
 
+  postgres-test:
+    image: postgres:16
+    container_name: ticket-postgres-test
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-ticket}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      POSTGRES_DB: ticketdb_test
+    ports:
+      - "5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ticket -d ticketdb_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
   jaeger:
     image: jaegertracing/all-in-one:1.57
     container_name: ticket-jaeger

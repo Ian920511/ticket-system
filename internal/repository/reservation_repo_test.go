@@ -553,3 +553,49 @@ func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
 	}
 	t.Logf("tickets=%d  confirmOK=%d  confirmed_in_db=%d", total, confirmOK, confirmed)
 }
+
+// TestCreateReservation_NoOversellWithDriftedCounter verifies that the
+// availability check uses the real reservation row count rather than the
+// denormalized active_reservations counter.
+//
+// Setup: 1 total ticket, 1 active reservation row already exists, but the
+// counter is manually zeroed to simulate drift. Without the COUNT-based check
+// a second reservation would succeed (counter=0 → "space available") causing
+// an oversell. With the fix it must fail with ErrSoldOut.
+func TestCreateReservation_NoOversellWithDriftedCounter(t *testing.T) {
+	truncateAll(t)
+
+	activityID := insertActivity(t, 1)
+	existingUser := insertUser(t)
+	newUser := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Create the first reservation normally (counter becomes 1).
+	_, err := repo.CreateReservation(ctx, activityID, existingUser, 30*time.Second)
+	if err != nil {
+		t.Fatalf("first CreateReservation: %v", err)
+	}
+
+	// Simulate counter drift: force active_reservations back to 0.
+	if _, err := testDB.Exec(
+		"UPDATE activities SET active_reservations = 0 WHERE id = $1", activityID,
+	); err != nil {
+		t.Fatalf("manual counter reset: %v", err)
+	}
+
+	// A second user must still be blocked despite the zeroed counter.
+	_, err = repo.CreateReservation(ctx, activityID, newUser, 30*time.Second)
+	if !errors.Is(err, appErr.ErrSoldOut) {
+		t.Errorf("expected ErrSoldOut with drifted counter, got %v", err)
+	}
+
+	// Verify: only 1 active reservation row exists.
+	var activeRows int
+	testDB.QueryRow(
+		"SELECT COUNT(*) FROM reservations WHERE activity_id = $1 AND status = 'active'", activityID,
+	).Scan(&activeRows)
+	if activeRows != 1 {
+		t.Errorf("expected 1 active reservation row, got %d", activeRows)
+	}
+}

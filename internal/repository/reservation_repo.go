@@ -69,13 +69,18 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 		return uuid.Nil, appErr.ErrAlreadyPurchased
 	}
 
-	//檢查 availability
+	// 檢查 availability：使用實際 reservation 行數而非計數器，避免計數器漂移造成超賣
 	var newActive int
 	err = tx.QueryRowContext(ctx, `
 		UPDATE activities
 		SET active_reservations = active_reservations + 1
 		WHERE id = $1
-		  AND (total_tickets - confirmed_tickets - active_reservations) > 0
+		  AND (
+		    total_tickets - confirmed_tickets - (
+		      SELECT COUNT(*) FROM reservations r
+		      WHERE r.activity_id = $1 AND r.status = 'active'
+		    )
+		  ) > 0
 		RETURNING active_reservations
 	`, activityID).Scan(&newActive)
 
