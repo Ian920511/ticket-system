@@ -2,7 +2,6 @@ package http
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -21,18 +20,18 @@ type userRepository2 interface {
 	GetUserByID(ctx context.Context, id uuid.UUID) (*repository.User, error)
 	UpdateUserStatus(ctx context.Context, id uuid.UUID, status string) error
 	ListUsers(ctx context.Context, limit, offset int) ([]*repository.User, int, error)
+	GetActiveReservations(ctx context.Context, userID uuid.UUID) ([]repository.UserReservation, error)
+	GetUserOrders(ctx context.Context, userID uuid.UUID) ([]repository.UserOrder, error)
 }
 
 type UserHandler struct {
 	repo   userRepository2
-	db     *sql.DB
 	logger *slog.Logger
 }
 
-func NewUserHandler(repo userRepository2, db *sql.DB, logger *slog.Logger) *UserHandler {
+func NewUserHandler(repo userRepository2, logger *slog.Logger) *UserHandler {
 	return &UserHandler{
 		repo:   repo,
-		db:     db,
 		logger: logger.With("handler", "user"),
 	}
 }
@@ -79,64 +78,37 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fetch active reservations that have not yet expired.
-	resRows, err := h.db.QueryContext(r.Context(), `
-		SELECT id, activity_id, expires_at, created_at
-		FROM reservations
-		WHERE user_id = $1 AND status = 'active' AND expires_at > now()
-		ORDER BY created_at DESC
-	`, user.ID)
+	resvs, err := h.repo.GetActiveReservations(r.Context(), user.ID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "query reservations failed", "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	defer resRows.Close()
 
-	reservations := []ReservationEntry{}
-	for resRows.Next() {
-		var e ReservationEntry
-		if err := resRows.Scan(&e.ID, &e.ActivityID, &e.ExpiresAt, &e.CreatedAt); err != nil {
-			h.logger.ErrorContext(r.Context(), "scan reservation failed", "error", err)
-			writeError(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		reservations = append(reservations, e)
-	}
-	if err := resRows.Err(); err != nil {
-		h.logger.ErrorContext(r.Context(), "reservations rows error", "error", err)
-		writeError(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
-	// Fetch confirmed orders
-	ordRows, err := h.db.QueryContext(r.Context(), `
-		SELECT o.id, o.activity_id, o.created_at
-		FROM orders o
-		WHERE o.user_id = $1
-		ORDER BY o.created_at DESC
-	`, user.ID)
+	ords, err := h.repo.GetUserOrders(r.Context(), user.ID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "query orders failed", "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	defer ordRows.Close()
 
-	orders := []OrderEntry{}
-	for ordRows.Next() {
-		var e OrderEntry
-		if err := ordRows.Scan(&e.ID, &e.ActivityID, &e.CreatedAt); err != nil {
-			h.logger.ErrorContext(r.Context(), "scan order failed", "error", err)
-			writeError(w, "internal error", http.StatusInternalServerError)
-			return
+	reservations := make([]ReservationEntry, len(resvs))
+	for i, rv := range resvs {
+		reservations[i] = ReservationEntry{
+			ID:         rv.ID,
+			ActivityID: rv.ActivityID,
+			ExpiresAt:  rv.ExpiresAt,
+			CreatedAt:  rv.CreatedAt,
 		}
-		orders = append(orders, e)
 	}
-	if err := ordRows.Err(); err != nil {
-		h.logger.ErrorContext(r.Context(), "orders rows error", "error", err)
-		writeError(w, "internal error", http.StatusInternalServerError)
-		return
+
+	orders := make([]OrderEntry, len(ords))
+	for i, o := range ords {
+		orders[i] = OrderEntry{
+			ID:         o.ID,
+			ActivityID: o.ActivityID,
+			CreatedAt:  o.CreatedAt,
+		}
 	}
 
 	writeJSON(w, http.StatusOK, MeResponse{

@@ -150,7 +150,7 @@ func main() {
 	activityHandler := httpHandler.NewActivityHandler(activityRepo, logger)
 	healthHandler := httpHandler.NewHealthHandler(db)
 	authHandler := httpHandler.NewAuthHandler(userRepo, cfg.JWTSecret, cfg.JWTExpiry, logger)
-	userHandler := httpHandler.NewUserHandler(userRepo, db, logger)
+	userHandler := httpHandler.NewUserHandler(userRepo, logger)
 
 	// --- Router ---
 	r := chi.NewRouter()

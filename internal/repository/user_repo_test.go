@@ -354,3 +354,139 @@ func TestListUsers_Pagination(t *testing.T) {
 		t.Errorf("expected 1 user on page2, got %d", len(page2))
 	}
 }
+
+// ── GetActiveReservations ─────────────────────────────────────────────────────
+
+func TestGetActiveReservations_Empty(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	userID := insertUser(t)
+	resvs, err := repository.NewUserRepo(testDB).GetActiveReservations(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetActiveReservations: %v", err)
+	}
+	if len(resvs) != 0 {
+		t.Errorf("expected 0 reservations, got %d", len(resvs))
+	}
+}
+
+func TestGetActiveReservations_ReturnsActive(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	userID := insertUser(t)
+	activityID := insertActivity(t, 5)
+	resID := uuid.New()
+	_, err := testDB.Exec(`
+		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, 'active', now() + interval '1 hour')
+	`, resID, activityID, userID)
+	if err != nil {
+		t.Fatalf("insert reservation: %v", err)
+	}
+
+	resvs, err := repository.NewUserRepo(testDB).GetActiveReservations(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetActiveReservations: %v", err)
+	}
+	if len(resvs) != 1 {
+		t.Fatalf("expected 1 reservation, got %d", len(resvs))
+	}
+	if resvs[0].ID != resID {
+		t.Errorf("expected id %v, got %v", resID, resvs[0].ID)
+	}
+	if resvs[0].ActivityID != activityID {
+		t.Errorf("expected activity_id %d, got %d", activityID, resvs[0].ActivityID)
+	}
+}
+
+func TestGetActiveReservations_SkipsExpiredAndConfirmed(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	userID := insertUser(t)
+	activityID := insertActivity(t, 5)
+
+	// expired reservation
+	_, err := testDB.Exec(`
+		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, 'active', now() - interval '1 hour')
+	`, uuid.New(), activityID, userID)
+	if err != nil {
+		t.Fatalf("insert expired reservation: %v", err)
+	}
+
+	// confirmed reservation
+	_, err = testDB.Exec(`
+		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, 'confirmed', now() + interval '1 hour')
+	`, uuid.New(), activityID, userID)
+	if err != nil {
+		t.Fatalf("insert confirmed reservation: %v", err)
+	}
+
+	resvs, err := repository.NewUserRepo(testDB).GetActiveReservations(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetActiveReservations: %v", err)
+	}
+	if len(resvs) != 0 {
+		t.Errorf("expected 0 reservations, got %d", len(resvs))
+	}
+}
+
+// ── GetUserOrders ─────────────────────────────────────────────────────────────
+
+func TestGetUserOrders_Empty(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	userID := insertUser(t)
+	orders, err := repository.NewUserRepo(testDB).GetUserOrders(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetUserOrders: %v", err)
+	}
+	if len(orders) != 0 {
+		t.Errorf("expected 0 orders, got %d", len(orders))
+	}
+}
+
+func TestGetUserOrders_ReturnsOrders(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	userID := insertUser(t)
+	activityID := insertActivity(t, 5)
+	resID := uuid.New()
+	_, err := testDB.Exec(`
+		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, 'confirmed', now() + interval '1 hour')
+	`, resID, activityID, userID)
+	if err != nil {
+		t.Fatalf("insert reservation: %v", err)
+	}
+
+	var orderID int64
+	err = testDB.QueryRow(`
+		INSERT INTO orders (activity_id, user_id, status, reservation_id)
+		VALUES ($1, $2, 'confirmed', $3)
+		RETURNING id
+	`, activityID, userID, resID).Scan(&orderID)
+	if err != nil {
+		t.Fatalf("insert order: %v", err)
+	}
+
+	orders, err := repository.NewUserRepo(testDB).GetUserOrders(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetUserOrders: %v", err)
+	}
+	if len(orders) != 1 {
+		t.Fatalf("expected 1 order, got %d", len(orders))
+	}
+	if orders[0].ID != orderID {
+		t.Errorf("expected order id %d, got %d", orderID, orders[0].ID)
+	}
+	if orders[0].ActivityID != activityID {
+		t.Errorf("expected activity_id %d, got %d", activityID, orders[0].ActivityID)
+	}
+}

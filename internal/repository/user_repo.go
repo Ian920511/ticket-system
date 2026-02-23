@@ -27,6 +27,19 @@ type User struct {
 	CreatedAt time.Time
 }
 
+type UserReservation struct {
+	ID         uuid.UUID
+	ActivityID int64
+	ExpiresAt  time.Time
+	CreatedAt  time.Time
+}
+
+type UserOrder struct {
+	ID         int64
+	ActivityID int64
+	CreatedAt  time.Time
+}
+
 type UserRepo struct {
 	db *sql.DB
 }
@@ -163,6 +176,78 @@ func (r *UserRepo) GetUserStatus(ctx context.Context, id uuid.UUID) (string, err
 		return "", err
 	}
 	return status, nil
+}
+
+func (r *UserRepo) GetActiveReservations(ctx context.Context, userID uuid.UUID) ([]UserReservation, error) {
+	ctx, span := userTracer.Start(ctx, "UserRepo.GetActiveReservations",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.String("user.id", userID.String()),
+		),
+	)
+	defer span.End()
+
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, activity_id, expires_at, created_at
+		FROM reservations
+		WHERE user_id = $1 AND status = 'active' AND expires_at > now()
+		ORDER BY created_at DESC
+	`, userID)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := []UserReservation{}
+	for rows.Next() {
+		var rv UserReservation
+		if err := rows.Scan(&rv.ID, &rv.ActivityID, &rv.ExpiresAt, &rv.CreatedAt); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return nil, err
+		}
+		result = append(result, rv)
+	}
+	return result, rows.Err()
+}
+
+func (r *UserRepo) GetUserOrders(ctx context.Context, userID uuid.UUID) ([]UserOrder, error) {
+	ctx, span := userTracer.Start(ctx, "UserRepo.GetUserOrders",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.String("user.id", userID.String()),
+		),
+	)
+	defer span.End()
+
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, activity_id, created_at
+		FROM orders
+		WHERE user_id = $1
+		ORDER BY created_at DESC
+	`, userID)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := []UserOrder{}
+	for rows.Next() {
+		var o UserOrder
+		if err := rows.Scan(&o.ID, &o.ActivityID, &o.CreatedAt); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return nil, err
+		}
+		result = append(result, o)
+	}
+	return result, rows.Err()
 }
 
 func (r *UserRepo) ListUsers(ctx context.Context, limit, offset int) ([]*User, int, error) {

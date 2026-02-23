@@ -21,9 +21,11 @@ import (
 // ── Mock userRepository2 ──────────────────────────────────────────────────────
 
 type mockUserRepository2 struct {
-	getUserByID      func(ctx context.Context, id uuid.UUID) (*repository.User, error)
-	updateUserStatus func(ctx context.Context, id uuid.UUID, status string) error
-	listUsers        func(ctx context.Context, limit, offset int) ([]*repository.User, int, error)
+	getUserByID          func(ctx context.Context, id uuid.UUID) (*repository.User, error)
+	updateUserStatus     func(ctx context.Context, id uuid.UUID, status string) error
+	listUsers            func(ctx context.Context, limit, offset int) ([]*repository.User, int, error)
+	getActiveReservations func(ctx context.Context, userID uuid.UUID) ([]repository.UserReservation, error)
+	getUserOrders        func(ctx context.Context, userID uuid.UUID) ([]repository.UserOrder, error)
 }
 
 func (m *mockUserRepository2) GetUserByID(ctx context.Context, id uuid.UUID) (*repository.User, error) {
@@ -47,12 +49,24 @@ func (m *mockUserRepository2) ListUsers(ctx context.Context, limit, offset int) 
 	return []*repository.User{}, 0, nil
 }
 
+func (m *mockUserRepository2) GetActiveReservations(ctx context.Context, userID uuid.UUID) ([]repository.UserReservation, error) {
+	if m.getActiveReservations != nil {
+		return m.getActiveReservations(ctx, userID)
+	}
+	return []repository.UserReservation{}, nil
+}
+
+func (m *mockUserRepository2) GetUserOrders(ctx context.Context, userID uuid.UUID) ([]repository.UserOrder, error) {
+	if m.getUserOrders != nil {
+		return m.getUserOrders(ctx, userID)
+	}
+	return []repository.UserOrder{}, nil
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-// newUserHandler creates a UserHandler with a nil *sql.DB, suitable for tests
-// that only exercise the repo-interface methods (ListUsers, BanUser, UnbanUser).
 func newUserHandler(repo *mockUserRepository2) *apphttp.UserHandler {
-	return apphttp.NewUserHandler(repo, nil, noopLogger())
+	return apphttp.NewUserHandler(repo, noopLogger())
 }
 
 func withChiID(r *http.Request, id string) *http.Request {
@@ -271,7 +285,6 @@ func TestUserHandler_UnbanUser_NotFound(t *testing.T) {
 // ── GetMe ─────────────────────────────────────────────────────────────────────
 
 func TestUserHandler_GetMe_NoAuthContext(t *testing.T) {
-	// No auth context injected → handler returns 401.
 	req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
 	rr := httptest.NewRecorder()
 	newUserHandler(&mockUserRepository2{}).GetMe(rr, req)
@@ -281,29 +294,96 @@ func TestUserHandler_GetMe_NoAuthContext(t *testing.T) {
 	}
 }
 
-func TestUserHandler_GetMe_WithAuthContext_NilDB(t *testing.T) {
-	// Inject valid auth context; the handler will attempt a DB query and panic/error
-	// because db is nil — verify it returns 500 rather than 200.
+func TestUserHandler_GetMe_Success(t *testing.T) {
+	userID := uuid.New()
+	now := time.Now()
+	resID := uuid.New()
+
+	repo := &mockUserRepository2{
+		getActiveReservations: func(_ context.Context, _ uuid.UUID) ([]repository.UserReservation, error) {
+			return []repository.UserReservation{
+				{ID: resID, ActivityID: 42, ExpiresAt: now.Add(time.Hour), CreatedAt: now},
+			}, nil
+		},
+		getUserOrders: func(_ context.Context, _ uuid.UUID) ([]repository.UserOrder, error) {
+			return []repository.UserOrder{
+				{ID: 7, ActivityID: 42, CreatedAt: now},
+			}, nil
+		},
+	}
+
 	req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
-	user := httpmw.AuthenticatedUser{ID: uuid.New(), Email: "me@example.com", Role: "user"}
-	ctx := context.WithValue(req.Context(), httpmw.UserContextKey, user)
+	ctx := context.WithValue(req.Context(), httpmw.UserContextKey,
+		httpmw.AuthenticatedUser{ID: userID, Email: "me@example.com", Role: "user"})
 	req = req.WithContext(ctx)
 
 	rr := httptest.NewRecorder()
+	newUserHandler(repo).GetMe(rr, req)
 
-	// Recover from potential nil-pointer panic so the test itself doesn't fail.
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				// nil DB caused a panic — mark 500 for assertion.
-				rr.Code = http.StatusInternalServerError
-			}
-		}()
-		newUserHandler(&mockUserRepository2{}).GetMe(rr, req)
-	}()
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rr.Code)
+	}
 
-	// With a nil *sql.DB, either a panic (recovered as 500) or a 500 response is acceptable.
+	var resp struct {
+		ID           string                   `json:"id"`
+		Email        string                   `json:"email"`
+		Role         string                   `json:"role"`
+		Reservations []map[string]interface{} `json:"reservations"`
+		Orders       []map[string]interface{} `json:"orders"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.ID != userID.String() {
+		t.Errorf("expected id %s, got %s", userID, resp.ID)
+	}
+	if resp.Email != "me@example.com" {
+		t.Errorf("expected email me@example.com, got %s", resp.Email)
+	}
+	if len(resp.Reservations) != 1 {
+		t.Errorf("expected 1 reservation, got %d", len(resp.Reservations))
+	}
+	if len(resp.Orders) != 1 {
+		t.Errorf("expected 1 order, got %d", len(resp.Orders))
+	}
+}
+
+func TestUserHandler_GetMe_ReservationsError(t *testing.T) {
+	repo := &mockUserRepository2{
+		getActiveReservations: func(_ context.Context, _ uuid.UUID) ([]repository.UserReservation, error) {
+			return nil, errors.New("db error")
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
+	ctx := context.WithValue(req.Context(), httpmw.UserContextKey,
+		httpmw.AuthenticatedUser{ID: uuid.New(), Email: "me@example.com", Role: "user"})
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	newUserHandler(repo).GetMe(rr, req)
+
 	if rr.Code != http.StatusInternalServerError {
-		t.Errorf("expected 500 with nil db, got %d", rr.Code)
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+func TestUserHandler_GetMe_OrdersError(t *testing.T) {
+	repo := &mockUserRepository2{
+		getUserOrders: func(_ context.Context, _ uuid.UUID) ([]repository.UserOrder, error) {
+			return nil, errors.New("db error")
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
+	ctx := context.WithValue(req.Context(), httpmw.UserContextKey,
+		httpmw.AuthenticatedUser{ID: uuid.New(), Email: "me@example.com", Role: "user"})
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	newUserHandler(repo).GetMe(rr, req)
+
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
 	}
 }
