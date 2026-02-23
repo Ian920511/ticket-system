@@ -599,3 +599,70 @@ func TestCreateReservation_NoOversellWithDriftedCounter(t *testing.T) {
 		t.Errorf("expected 1 active reservation row, got %d", activeRows)
 	}
 }
+
+// ── ReconcileCounters ─────────────────────────────────────────────────────────
+
+func TestReconcileCounters_NoWork(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	n, err := newRepo().ReconcileCounters(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileCounters: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("expected 0 corrected, got %d", n)
+	}
+}
+
+func TestReconcileCounters_FixesDrift(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	// Use 100 tickets so we can set active_reservations = 5 without violating constraints.
+	activityID := insertActivity(t, 100)
+
+	// Artificially set counter to a value > actual active reservations (drift scenario).
+	// Must satisfy: active_reservations + confirmed_tickets <= total_tickets.
+	if _, err := testDB.Exec(
+		"UPDATE activities SET active_reservations = 5 WHERE id = $1", activityID,
+	); err != nil {
+		t.Fatalf("simulate drift: %v", err)
+	}
+
+	n, err := newRepo().ReconcileCounters(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileCounters: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("expected 1 activity corrected, got %d", n)
+	}
+
+	// Counter should now reflect actual active reservation count (0).
+	var counter int
+	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&counter)
+	if counter != 0 {
+		t.Errorf("expected counter corrected to 0, got %d", counter)
+	}
+}
+
+func TestReconcileCounters_InSyncActivitiesNotUpdated(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+
+	// Create a real active reservation so counter is correctly 1.
+	if _, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second); err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	// Counter should already be in sync (=1), so ReconcileCounters returns 0.
+	n, err := repo.ReconcileCounters(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileCounters: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("expected 0 corrected (already in sync), got %d", n)
+	}
+}

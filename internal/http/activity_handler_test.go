@@ -24,6 +24,9 @@ type mockActivityRepository struct {
 	createActivity *repository.Activity
 	getErr         error
 	getActivity    *repository.Activity
+	listErr        error
+	listActivities []*repository.Activity
+	listTotal      int
 }
 
 func (m *mockActivityRepository) CreateActivity(_ context.Context, _ string, _ int) (*repository.Activity, error) {
@@ -35,7 +38,10 @@ func (m *mockActivityRepository) GetActivity(_ context.Context, _ int64) (*repos
 }
 
 func (m *mockActivityRepository) ListActivities(_ context.Context, _, _ int) ([]*repository.Activity, int, error) {
-	return nil, 0, nil
+	if m.listErr != nil {
+		return nil, 0, m.listErr
+	}
+	return m.listActivities, m.listTotal, nil
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -204,6 +210,77 @@ func TestGetActivity_NotFound(t *testing.T) {
 func TestGetActivity_InternalError(t *testing.T) {
 	repo := &mockActivityRepository{getErr: errors.New("db error")}
 	rr := getActivityByID(t, "1", repo)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// ── ListActivities ────────────────────────────────────────────────────────────
+
+func listActivities(t *testing.T, query string, repo *mockActivityRepository) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewActivityHandler(repo, noopLogger())
+	req := httptest.NewRequest(http.MethodGet, "/activities"+query, nil)
+	rr := httptest.NewRecorder()
+	handler.ListActivities(rr, req)
+	return rr
+}
+
+func TestListActivities_Success(t *testing.T) {
+	activities := []*repository.Activity{
+		{ID: 2, Name: "B", TotalTickets: 50, AvailableTickets: 50},
+		{ID: 1, Name: "A", TotalTickets: 100, AvailableTickets: 100},
+	}
+	repo := &mockActivityRepository{listActivities: activities, listTotal: 2}
+
+	rr := listActivities(t, "", repo)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rr.Code)
+	}
+
+	var resp struct {
+		Total      int                    `json:"total"`
+		Activities []*repository.Activity `json:"activities"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Total != 2 {
+		t.Errorf("expected total 2, got %d", resp.Total)
+	}
+	if len(resp.Activities) != 2 {
+		t.Errorf("expected 2 activities, got %d", len(resp.Activities))
+	}
+}
+
+func TestListActivities_EmptyList(t *testing.T) {
+	repo := &mockActivityRepository{listActivities: []*repository.Activity{}, listTotal: 0}
+
+	rr := listActivities(t, "", repo)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rr.Code)
+	}
+
+	var resp struct {
+		Total      int                    `json:"total"`
+		Activities []*repository.Activity `json:"activities"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Total != 0 {
+		t.Errorf("expected total 0, got %d", resp.Total)
+	}
+	if len(resp.Activities) != 0 {
+		t.Errorf("expected empty activities, got %d", len(resp.Activities))
+	}
+}
+
+func TestListActivities_InternalError(t *testing.T) {
+	repo := &mockActivityRepository{listErr: errors.New("db error")}
+	rr := listActivities(t, "", repo)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
 	}
