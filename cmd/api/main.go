@@ -27,6 +27,7 @@ import (
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	_ "github.com/lib/pq"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/redis/go-redis/v9"
 	"github.com/riandyrn/otelchi"
 	httpSwagger "github.com/swaggo/http-swagger"
 
@@ -119,8 +120,16 @@ func main() {
 	activityRepo := repository.NewActivityRepo(db)
 	userRepo := repository.NewUserRepo(db)
 
+	// --- Redis client ---
+	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
+	if err := rdb.Ping(context.Background()).Err(); err != nil {
+		logger.Error("failed to connect to redis", "error", err)
+		os.Exit(1)
+	}
+	defer rdb.Close()
+
 	// --- Queue (metrics → traced decorator stack) ---
-	rawQueue := queue.NewFIFOQueue(cfg.QueueSize, cfg.QueueTimeout)
+	rawQueue := queue.NewRedisQueue(rdb, cfg.QueueSize, cfg.QueueTimeout)
 	instrumentedQueue := queue.NewTracedQueue(queue.NewMetricsQueue(rawQueue))
 
 	// --- Services ---
@@ -148,7 +157,7 @@ func main() {
 	// --- HTTP Handlers ---
 	reservationHandler := httpHandler.NewReservationHandler(reservationService, logger)
 	activityHandler := httpHandler.NewActivityHandler(activityRepo, logger)
-	healthHandler := httpHandler.NewHealthHandler(db)
+	healthHandler := httpHandler.NewHealthHandler(db, &redisPingAdapter{rdb})
 	authHandler := httpHandler.NewAuthHandler(userRepo, cfg.JWTSecret, cfg.JWTExpiry, logger)
 	userHandler := httpHandler.NewUserHandler(userRepo, logger)
 
@@ -289,3 +298,8 @@ func main() {
 
 	logger.Info("shutdown complete")
 }
+
+// redisPingAdapter adapts *redis.Client to the httpHandler.redisPinger interface.
+type redisPingAdapter struct{ c *redis.Client }
+
+func (r *redisPingAdapter) Ping(ctx context.Context) error { return r.c.Ping(ctx).Err() }

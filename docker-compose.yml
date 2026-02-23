@@ -5,10 +5,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
       jaeger:
         condition: service_started
     environment:
       DATABASE_URL: "postgres://${POSTGRES_USER:-ticket}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ticketdb}?sslmode=disable"
+      REDIS_URL: "redis:6379"
       TRACING_ENABLED: "true"
       OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger:4317"
       OTEL_SERVICE_NAME: "ticket-system"
@@ -49,6 +52,18 @@ services:
       - /var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ticket -d ticketdb_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: ticket-redis
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 5

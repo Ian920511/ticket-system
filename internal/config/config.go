@@ -32,6 +32,8 @@ type Config struct {
 	IdleTimeout  time.Duration
 	MaxBodyBytes int64
 
+	RedisURL string
+
 	JWTSecret string
 	JWTExpiry time.Duration
 
@@ -46,6 +48,12 @@ func Load() Config {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		slog.Error("DATABASE_URL is not set")
+		os.Exit(1)
+	}
+
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		slog.Error("REDIS_URL is not set")
 		os.Exit(1)
 	}
 
@@ -79,6 +87,8 @@ func Load() Config {
 		WriteTimeout: getEnvDuration("SERVER_WRITE_TIMEOUT", 60*time.Second),
 		IdleTimeout:  getEnvDuration("SERVER_IDLE_TIMEOUT", 120*time.Second),
 		MaxBodyBytes: getEnvInt64("MAX_BODY_BYTES", 1<<20), // 1 MB
+
+		RedisURL: redisURL,
 
 		JWTSecret: jwtSecret,
 		JWTExpiry: getEnvDuration("JWT_EXPIRY", 24*time.Hour),
