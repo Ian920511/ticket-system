@@ -1,15 +1,19 @@
 package http
 
 import (
-	"database/sql"
+	"context"
 	"net/http"
 )
 
-type HealthHandler struct {
-	db *sql.DB
+type dbPinger interface {
+	PingContext(ctx context.Context) error
 }
 
-func NewHealthHandler(db *sql.DB) *HealthHandler {
+type HealthHandler struct {
+	db dbPinger
+}
+
+func NewHealthHandler(db dbPinger) *HealthHandler {
 	return &HealthHandler{db: db}
 }
 
