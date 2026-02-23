@@ -935,4 +935,97 @@ persistent bug.
 
 The cleanup service remains operational after counter drift caused by one-time operational events.
 Drift is surfaced via metric and structured log rather than causing a silent service stall.
+
+---
+
+## Decision 19: Externalize FIFO Queue to Redis for Durability and Horizontal Scalability
+
+### Context
+
+Decision 10 introduced an in-memory FIFO queue to provide fair admission under
+high concurrency, and noted two known limitations:
+
+- Queue state is lost on process restart.
+- Fairness and deduplication guarantees are limited to a single process instance.
+
+Decision 11 added bounded admission control.
+Decision 12 made the queue context-aware.
+Decision 13 introduced queue-level abandon timeout.
+
+These decisions validated the queue semantics. The remaining gap was durability
+and the inability to scale beyond a single instance.
+
+### Problem
+
+The in-memory queue has two structural limitations in a production environment:
+
+1. **No durability**: Any queue state — tokens waiting, the user deduplication map —
+   is lost on process restart or crash. Users must retry from scratch, and
+   in-flight requests at the head of the queue are silently dropped.
+
+2. **Single-instance only**: The queue gate cannot be shared across multiple
+   service replicas. Horizontal scaling would require sticky routing or external
+   coordination, both of which increase operational complexity.
+
+### Decision
+
+Replace the in-memory `FIFOQueue` with a Redis-backed `RedisQueue`.
+
+**Queue ordering** uses Redis list operations:
+- `LPUSH ticket:queue:list {token}` — enqueue (add to head)
+- `BLMOVE ticket:queue:list ticket:queue:processing RIGHT LEFT` — dispatcher
+  atomically moves the oldest token (tail = FIFO) to a processing slot
+
+**Deduplication** uses Redis atomic conditional set:
+- `SET ticket:queue:user:{userID} {token} NX PX {ttl}` — SETNX with TTL
+  ensures at most one queued entry per user; the slot is freed when `Leave` is
+  called or the TTL expires
+
+**Crash recovery** uses the processing slot:
+- `BLMOVE` atomically places the dispatched token into `ticket:queue:processing`
+- On restart, `recoverOrphans()` reads this list, cleans up orphaned keys, and
+  resets the slot before the dispatcher starts
+
+**WaitTurn signaling** uses in-process Go channels:
+- The dispatcher goroutine writes to a per-token `ready` channel when it is that
+  token's turn; `WaitTurn` blocks on this channel
+- `Leave` closes a `done` channel to signal the dispatcher to advance
+- A `closeCh` broadcast channel is used by `Close()` to unblock all waiting
+  callers without individual channel sends (which would deadlock if the
+  dispatcher had already filled the buffered ready channel)
+
+This is a **hybrid design**: Redis provides durability and ordering; in-process
+channels provide low-latency signaling. The trade-off is that WaitTurn
+signaling remains in-process, so the queue still serializes access within a
+single instance. Multi-instance support would require distributed signaling
+(e.g. Redis Pub/Sub per token) and is deferred.
+
+### Rationale
+
+- Durability: tokens survive process restarts; users do not lose their queue
+  position due to deployments or crashes
+- Crash recovery: the processing slot acts as a write-ahead log for the single
+  in-flight token; `recoverOrphans()` restores consistency on startup
+- SETNX dedup with TTL provides a self-healing safety net: even if `Leave` is
+  never called (e.g. mid-crash), the dedup key expires automatically
+- The existing `Queue` interface is unchanged; all decorator layers
+  (MetricsQueue, TracedQueue) and the service layer require no modification
+
+### Trade-offs
+
+- Redis is now a required infrastructure dependency; the service cannot start
+  without a reachable Redis instance
+- WaitTurn signaling is still in-process, so a single replica serializes all
+  queue advancement; true multi-instance FIFO would require per-token Pub/Sub
+  or a distributed lock protocol
+- `LREM` (used on context cancellation to remove a waiting token) is O(N) in
+  queue depth; acceptable at current scale but worth monitoring under very high
+  concurrency
+
+### Outcome
+
+The queue is now durable and operationally safe for single-instance production
+deployments with rolling restarts. Queue state survives process crashes.
+The deduplication invariant is self-healing via TTL. The path to multi-instance
+support is clear: replace in-process channel signaling with Redis Pub/Sub.
 Persistent or recurring drift is still caught by the second-drift fatal-error path.
