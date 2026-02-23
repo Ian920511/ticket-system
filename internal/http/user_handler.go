@@ -16,7 +16,7 @@ import (
 	"ticket-system/internal/validator"
 )
 
-type userRepository2 interface {
+type userProfileRepository interface {
 	GetUserByID(ctx context.Context, id uuid.UUID) (*repository.User, error)
 	UpdateUserStatus(ctx context.Context, id uuid.UUID, status string) error
 	ListUsers(ctx context.Context, limit, offset int) ([]*repository.User, int, error)
@@ -25,11 +25,11 @@ type userRepository2 interface {
 }
 
 type UserHandler struct {
-	repo   userRepository2
+	repo   userProfileRepository
 	logger *slog.Logger
 }
 
-func NewUserHandler(repo userRepository2, logger *slog.Logger) *UserHandler {
+func NewUserHandler(repo userProfileRepository, logger *slog.Logger) *UserHandler {
 	return &UserHandler{
 		repo:   repo,
 		logger: logger.With("handler", "user"),

@@ -18,9 +18,9 @@ import (
 	"ticket-system/internal/repository"
 )
 
-// ── Mock userRepository2 ──────────────────────────────────────────────────────
+// ── Mock userProfileRepository ────────────────────────────────────────────────
 
-type mockUserRepository2 struct {
+type mockUserProfileRepository struct {
 	getUserByID          func(ctx context.Context, id uuid.UUID) (*repository.User, error)
 	updateUserStatus     func(ctx context.Context, id uuid.UUID, status string) error
 	listUsers            func(ctx context.Context, limit, offset int) ([]*repository.User, int, error)
@@ -28,35 +28,35 @@ type mockUserRepository2 struct {
 	getUserOrders        func(ctx context.Context, userID uuid.UUID) ([]repository.UserOrder, error)
 }
 
-func (m *mockUserRepository2) GetUserByID(ctx context.Context, id uuid.UUID) (*repository.User, error) {
+func (m *mockUserProfileRepository) GetUserByID(ctx context.Context, id uuid.UUID) (*repository.User, error) {
 	if m.getUserByID != nil {
 		return m.getUserByID(ctx, id)
 	}
 	return &repository.User{ID: id, Email: "user@example.com", Role: "user", Status: "active"}, nil
 }
 
-func (m *mockUserRepository2) UpdateUserStatus(ctx context.Context, id uuid.UUID, status string) error {
+func (m *mockUserProfileRepository) UpdateUserStatus(ctx context.Context, id uuid.UUID, status string) error {
 	if m.updateUserStatus != nil {
 		return m.updateUserStatus(ctx, id, status)
 	}
 	return nil
 }
 
-func (m *mockUserRepository2) ListUsers(ctx context.Context, limit, offset int) ([]*repository.User, int, error) {
+func (m *mockUserProfileRepository) ListUsers(ctx context.Context, limit, offset int) ([]*repository.User, int, error) {
 	if m.listUsers != nil {
 		return m.listUsers(ctx, limit, offset)
 	}
 	return []*repository.User{}, 0, nil
 }
 
-func (m *mockUserRepository2) GetActiveReservations(ctx context.Context, userID uuid.UUID) ([]repository.UserReservation, error) {
+func (m *mockUserProfileRepository) GetActiveReservations(ctx context.Context, userID uuid.UUID) ([]repository.UserReservation, error) {
 	if m.getActiveReservations != nil {
 		return m.getActiveReservations(ctx, userID)
 	}
 	return []repository.UserReservation{}, nil
 }
 
-func (m *mockUserRepository2) GetUserOrders(ctx context.Context, userID uuid.UUID) ([]repository.UserOrder, error) {
+func (m *mockUserProfileRepository) GetUserOrders(ctx context.Context, userID uuid.UUID) ([]repository.UserOrder, error) {
 	if m.getUserOrders != nil {
 		return m.getUserOrders(ctx, userID)
 	}
@@ -65,7 +65,7 @@ func (m *mockUserRepository2) GetUserOrders(ctx context.Context, userID uuid.UUI
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-func newUserHandler(repo *mockUserRepository2) *apphttp.UserHandler {
+func newUserHandler(repo *mockUserProfileRepository) *apphttp.UserHandler {
 	return apphttp.NewUserHandler(repo, noopLogger())
 }
 
@@ -83,7 +83,7 @@ func TestUserHandler_ListUsers_Success(t *testing.T) {
 		{ID: uuid.New(), Email: "a@example.com", Role: "user", Status: "active", CreatedAt: now},
 		{ID: uuid.New(), Email: "b@example.com", Role: "admin", Status: "active", CreatedAt: now},
 	}
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		listUsers: func(_ context.Context, _, _ int) ([]*repository.User, int, error) {
 			return users, 2, nil
 		},
@@ -113,7 +113,7 @@ func TestUserHandler_ListUsers_Success(t *testing.T) {
 }
 
 func TestUserHandler_ListUsers_EmptyList(t *testing.T) {
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		listUsers: func(_ context.Context, _, _ int) ([]*repository.User, int, error) {
 			return []*repository.User{}, 0, nil
 		},
@@ -139,7 +139,7 @@ func TestUserHandler_ListUsers_EmptyList(t *testing.T) {
 }
 
 func TestUserHandler_ListUsers_InternalError(t *testing.T) {
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		listUsers: func(_ context.Context, _, _ int) ([]*repository.User, int, error) {
 			return nil, 0, errors.New("db error")
 		},
@@ -160,7 +160,7 @@ func TestUserHandler_BanUser_Success(t *testing.T) {
 	targetID := uuid.New()
 	var bannedID uuid.UUID
 
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		updateUserStatus: func(_ context.Context, id uuid.UUID, status string) error {
 			bannedID = id
 			return nil
@@ -184,7 +184,7 @@ func TestUserHandler_BanUser_InvalidID(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/users/not-a-uuid/ban", nil)
 	req = withChiID(req, "not-a-uuid")
 	rr := httptest.NewRecorder()
-	newUserHandler(&mockUserRepository2{}).BanUser(rr, req)
+	newUserHandler(&mockUserProfileRepository{}).BanUser(rr, req)
 
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
@@ -192,7 +192,7 @@ func TestUserHandler_BanUser_InvalidID(t *testing.T) {
 }
 
 func TestUserHandler_BanUser_NotFound(t *testing.T) {
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		updateUserStatus: func(_ context.Context, _ uuid.UUID, _ string) error {
 			return appErr.ErrUserNotFound
 		},
@@ -210,7 +210,7 @@ func TestUserHandler_BanUser_NotFound(t *testing.T) {
 }
 
 func TestUserHandler_BanUser_InternalError(t *testing.T) {
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		updateUserStatus: func(_ context.Context, _ uuid.UUID, _ string) error {
 			return errors.New("db error")
 		},
@@ -233,7 +233,7 @@ func TestUserHandler_UnbanUser_Success(t *testing.T) {
 	targetID := uuid.New()
 	var unbannedID uuid.UUID
 
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		updateUserStatus: func(_ context.Context, id uuid.UUID, status string) error {
 			unbannedID = id
 			return nil
@@ -257,7 +257,7 @@ func TestUserHandler_UnbanUser_InvalidID(t *testing.T) {
 	req := httptest.NewRequest(http.MethodDelete, "/users/bad-id/ban", nil)
 	req = withChiID(req, "bad-id")
 	rr := httptest.NewRecorder()
-	newUserHandler(&mockUserRepository2{}).UnbanUser(rr, req)
+	newUserHandler(&mockUserProfileRepository{}).UnbanUser(rr, req)
 
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
@@ -265,7 +265,7 @@ func TestUserHandler_UnbanUser_InvalidID(t *testing.T) {
 }
 
 func TestUserHandler_UnbanUser_NotFound(t *testing.T) {
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		updateUserStatus: func(_ context.Context, _ uuid.UUID, _ string) error {
 			return appErr.ErrUserNotFound
 		},
@@ -287,7 +287,7 @@ func TestUserHandler_UnbanUser_NotFound(t *testing.T) {
 func TestUserHandler_GetMe_NoAuthContext(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
 	rr := httptest.NewRecorder()
-	newUserHandler(&mockUserRepository2{}).GetMe(rr, req)
+	newUserHandler(&mockUserProfileRepository{}).GetMe(rr, req)
 
 	if rr.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401, got %d", rr.Code)
@@ -299,7 +299,7 @@ func TestUserHandler_GetMe_Success(t *testing.T) {
 	now := time.Now()
 	resID := uuid.New()
 
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		getActiveReservations: func(_ context.Context, _ uuid.UUID) ([]repository.UserReservation, error) {
 			return []repository.UserReservation{
 				{ID: resID, ActivityID: 42, ExpiresAt: now.Add(time.Hour), CreatedAt: now},
@@ -349,7 +349,7 @@ func TestUserHandler_GetMe_Success(t *testing.T) {
 }
 
 func TestUserHandler_GetMe_ReservationsError(t *testing.T) {
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		getActiveReservations: func(_ context.Context, _ uuid.UUID) ([]repository.UserReservation, error) {
 			return nil, errors.New("db error")
 		},
@@ -369,7 +369,7 @@ func TestUserHandler_GetMe_ReservationsError(t *testing.T) {
 }
 
 func TestUserHandler_GetMe_OrdersError(t *testing.T) {
-	repo := &mockUserRepository2{
+	repo := &mockUserProfileRepository{
 		getUserOrders: func(_ context.Context, _ uuid.UUID) ([]repository.UserOrder, error) {
 			return nil, errors.New("db error")
 		},
