@@ -20,6 +20,7 @@ func TestEmail(t *testing.T) {
 		{"missing @", "notanemail", "", validator.ErrInvalidEmail},
 		{"missing domain", "a@", "", validator.ErrInvalidEmail},
 		{"missing local", "@example.com", "", validator.ErrInvalidEmail},
+		{"too long", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com", "", validator.ErrTooLong},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,10 +41,13 @@ func TestPassword(t *testing.T) {
 		input   string
 		wantErr error
 	}{
-		{"valid", "secret", nil},
-		{"exactly 6 chars", "123456", nil},
-		{"too short", "12345", validator.ErrTooShort},
+		{"valid", "secret12", nil},
+		{"exactly 8 chars", "12345678", nil},
+		{"too short 7 chars", "1234567", validator.ErrTooShort},
+		{"too short 6 chars", "123456", validator.ErrTooShort},
 		{"empty", "", validator.ErrTooShort},
+		{"exactly 72 bytes", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil},
+		{"73 bytes too long", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", validator.ErrTooLong},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

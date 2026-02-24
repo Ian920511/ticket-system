@@ -324,7 +324,7 @@ const docTemplate = `{
         },
         "/register": {
             "post": {
-                "description": "Create a new user account. All accounts are created with the \"user\" role.",
+                "description": "Create a new user account. All accounts are created with the \"user\" role. Email max 255 chars, password 8–72 bytes.",
                 "consumes": [
                     "application/json"
                 ],
@@ -865,13 +865,20 @@ const docTemplate = `{
         },
         "http.RegisterRequest": {
             "type": "object",
+            "required": [
+                "email",
+                "password"
+            ],
             "properties": {
                 "email": {
                     "type": "string",
+                    "maxLength": 255,
                     "example": "user@example.com"
                 },
                 "password": {
                     "type": "string",
+                    "maxLength": 72,
+                    "minLength": 8,
                     "example": "secret123"
                 }
             }

@@ -43,14 +43,14 @@ func NewAuthHandler(repo userRepository, jwtSecret string, jwtExpiry time.Durati
 
 // RegisterRequest is the request body for POST /register.
 type RegisterRequest struct {
-	Email    string `json:"email" example:"user@example.com"`
-	Password string `json:"password" example:"secret123"`
+	Email    string `json:"email"    validate:"required,max=255" example:"user@example.com"`
+	Password string `json:"password" validate:"required,min=8,max=72"  example:"secret123"`
 }
 
 // Register creates a new user account.
 //
 //	@Summary		Register
-//	@Description	Create a new user account. All accounts are created with the "user" role.
+//	@Description	Create a new user account. All accounts are created with the "user" role. Email max 255 chars, password 8–72 bytes.
 //	@Tags			auth
 //	@Accept			json
 //	@Produce		json
@@ -70,11 +70,19 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 
 	email, err := validator.Email(req.Email)
 	if err != nil {
-		writeError(w, "invalid email", http.StatusBadRequest)
+		if errors.Is(err, validator.ErrTooLong) {
+			writeError(w, "email must be at most 255 characters", http.StatusBadRequest)
+		} else {
+			writeError(w, "invalid email", http.StatusBadRequest)
+		}
 		return
 	}
 	if err := validator.Password(req.Password); err != nil {
-		writeError(w, "password must be at least 6 characters", http.StatusBadRequest)
+		if errors.Is(err, validator.ErrTooLong) {
+			writeError(w, "password must be at most 72 bytes", http.StatusBadRequest)
+		} else {
+			writeError(w, "password must be at least 8 characters", http.StatusBadRequest)
+		}
 		return
 	}
 

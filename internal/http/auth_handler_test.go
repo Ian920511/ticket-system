@@ -129,7 +129,27 @@ func TestRegister_InvalidEmail(t *testing.T) {
 }
 
 func TestRegister_ShortPassword(t *testing.T) {
-	rr := postRegister(t, `{"email":"user@example.com","password":"abc"}`, &mockUserRepo{})
+	rr := postRegister(t, `{"email":"user@example.com","password":"1234567"}`, &mockUserRepo{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestRegister_EmailTooLong(t *testing.T) {
+	// 256-character local part → email exceeds 255 chars after parsing
+	long := strings.Repeat("a", 256) + "@example.com"
+	body, _ := json.Marshal(map[string]string{"email": long, "password": "secret123!"})
+	rr := postRegister(t, string(body), &mockUserRepo{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestRegister_PasswordTooLong(t *testing.T) {
+	// 73-byte password exceeds bcrypt limit of 72 bytes
+	long := strings.Repeat("a", 73)
+	body, _ := json.Marshal(map[string]string{"email": "user@example.com", "password": long})
+	rr := postRegister(t, string(body), &mockUserRepo{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}

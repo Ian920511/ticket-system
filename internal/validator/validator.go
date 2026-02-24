@@ -26,13 +26,19 @@ func Email(s string) (string, error) {
 	if err != nil {
 		return "", ErrInvalidEmail
 	}
+	if len(addr.Address) > 255 {
+		return "", ErrTooLong
+	}
 	return addr.Address, nil
 }
 
-// Password validates that a password meets minimum length requirements.
+// Password validates that a password meets length requirements (8–72 bytes).
 func Password(s string) error {
-	if len(s) < 6 {
+	if len(s) < 8 {
 		return ErrTooShort
+	}
+	if len([]byte(s)) > 72 {
+		return ErrTooLong
 	}
 	return nil
 }
