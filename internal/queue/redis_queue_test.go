@@ -77,6 +77,46 @@ func TestRedisQueue_Enqueue_MaxSize(t *testing.T) {
 	}
 }
 
+// TestRedisQueue_Enqueue_ConcurrentMaxSize verifies the atomic Lua script prevents
+// TOCTOU races: concurrent Enqueue calls never exceed maxSize.
+func TestRedisQueue_Enqueue_ConcurrentMaxSize(t *testing.T) {
+	const maxSize = 3
+	const goroutines = 10
+	q, cleanup := newTestRedisQueue(t, maxSize, 10*time.Second)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	var (
+		mu      sync.Mutex
+		success int
+		wg      sync.WaitGroup
+	)
+
+	start := make(chan struct{})
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			_, err := q.Enqueue(ctx, fmt.Sprintf("user-%d", id))
+			if err == nil {
+				mu.Lock()
+				success++
+				mu.Unlock()
+			} else if !errors.Is(err, appErr.ErrQueueFull) && !errors.Is(err, appErr.ErrAlreadyInQueue) {
+				t.Errorf("unexpected error from goroutine %d: %v", id, err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if success != maxSize {
+		t.Fatalf("expected exactly %d successful enqueues, got %d", maxSize, success)
+	}
+}
+
 // TestRedisQueue_Enqueue_Closed verifies ErrQueueClosed is returned after Close().
 func TestRedisQueue_Enqueue_Closed(t *testing.T) {
 	q, _ := newTestRedisQueue(t, 10, 5*time.Second)

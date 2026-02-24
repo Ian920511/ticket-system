@@ -12,6 +12,23 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// atomicEnqueue atomically checks total queue depth (waiting + processing) and
+// pushes the token if under capacity. Returns -1 if at capacity, otherwise the
+// new list length.
+// KEYS[1]: list key, KEYS[2]: processing key,
+// ARGV[1]: maxSize (0 = unlimited), ARGV[2]: token value.
+var atomicEnqueue = redis.NewScript(`
+local maxSize = tonumber(ARGV[1])
+if maxSize > 0 then
+  local waiting = redis.call('LLEN', KEYS[1])
+  local processing = redis.call('LLEN', KEYS[2])
+  if waiting + processing >= maxSize then
+    return -1
+  end
+end
+return redis.call('LPUSH', KEYS[1], ARGV[2])
+`)
+
 // waitEntry holds in-process channels for a single queued token.
 //   - ready: dispatcher → WaitTurn (buffered 1). nil = your turn.
 //   - done:  WaitTurn/Leave → dispatcher (closed to unblock after processing).
@@ -106,17 +123,6 @@ func (q *RedisQueue) Enqueue(ctx context.Context, userID string) (Token, error) 
 	}
 	q.mu.Unlock()
 
-	// Capacity check.
-	if q.maxSize > 0 {
-		n, err := q.rdb.LLen(ctx, q.listKey).Result()
-		if err != nil {
-			return "", fmt.Errorf("queue: llen: %w", err)
-		}
-		if int(n) >= q.maxSize {
-			return "", appErr.ErrQueueFull
-		}
-	}
-
 	token := Token(uuid.NewString())
 
 	// SETNX dedup: only one queued entry per userID.
@@ -152,8 +158,9 @@ func (q *RedisQueue) Enqueue(ctx context.Context, userID string) (Token, error) 
 	q.waiters[token] = entry
 	q.mu.Unlock()
 
-	// LPUSH adds to head; BLMOVE takes from tail → FIFO order.
-	if err := q.rdb.LPush(ctx, q.listKey, string(token)).Err(); err != nil {
+	// atomicEnqueue: (LLEN list + LLEN proc) check + LPUSH in one Lua script — eliminates TOCTOU.
+	result, err := atomicEnqueue.Run(ctx, q.rdb, []string{q.listKey, q.procKey}, q.maxSize, string(token)).Int64()
+	if err != nil {
 		q.mu.Lock()
 		delete(q.waiters, token)
 		q.mu.Unlock()
@@ -161,7 +168,17 @@ func (q *RedisQueue) Enqueue(ctx context.Context, userID string) (Token, error) 
 			q.rdb.Del(context.Background(), fmt.Sprintf(q.userFmt, userID))
 			q.rdb.Del(context.Background(), fmt.Sprintf(q.tokenFmt, token))
 		}
-		return "", fmt.Errorf("queue: lpush: %w", err)
+		return "", fmt.Errorf("queue: enqueue: %w", err)
+	}
+	if result == -1 {
+		q.mu.Lock()
+		delete(q.waiters, token)
+		q.mu.Unlock()
+		if userID != "" {
+			q.rdb.Del(context.Background(), fmt.Sprintf(q.userFmt, userID))
+			q.rdb.Del(context.Background(), fmt.Sprintf(q.tokenFmt, token))
+		}
+		return "", appErr.ErrQueueFull
 	}
 
 	// Auto-expiry: mirrors the in-memory FIFOQueue behaviour.
