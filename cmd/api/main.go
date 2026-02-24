@@ -25,6 +25,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
+	"github.com/go-chi/cors"
 	_ "github.com/lib/pq"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
@@ -177,6 +178,13 @@ func main() {
 	r := chi.NewRouter()
 	// otelchi must be first: starts the root span and propagates W3C trace context.
 	r.Use(otelchi.Middleware(cfg.OTELServiceName, otelchi.WithChiRoutes(r)))
+	r.Use(cors.Handler(cors.Options{
+		AllowedOrigins:   cfg.CORSAllowedOrigins,
+		AllowedMethods:   cfg.CORSAllowedMethods,
+		AllowedHeaders:   cfg.CORSAllowedHeaders,
+		MaxAge:           cfg.CORSMaxAge,
+		AllowCredentials: cfg.CORSAllowCredentials,
+	}))
 	r.Use(chimiddleware.RequestID)
 	r.Use(appmiddleware.MaxBodySize(cfg.MaxBodyBytes))
 	// RequestMetrics must come before RequestLogger so the WrapResponseWriter

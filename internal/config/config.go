@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -41,6 +42,12 @@ type Config struct {
 	RateLimitRequests   int
 	RateLimitWindow     time.Duration
 	RateLimitTrustProxy bool
+
+	CORSAllowedOrigins   []string
+	CORSAllowedMethods   []string
+	CORSAllowedHeaders   []string
+	CORSMaxAge           int
+	CORSAllowCredentials bool
 }
 
 func Load() Config {
@@ -96,6 +103,12 @@ func Load() Config {
 		RateLimitRequests:   getEnvInt("RATE_LIMIT_REQUESTS", 10),
 		RateLimitWindow:     getEnvDuration("RATE_LIMIT_WINDOW", time.Minute),
 		RateLimitTrustProxy: getEnvBool("RATE_LIMIT_TRUST_PROXY", false),
+
+		CORSAllowedOrigins:   getEnvStringSlice("CORS_ALLOWED_ORIGINS", []string{"*"}),
+		CORSAllowedMethods:   getEnvStringSlice("CORS_ALLOWED_METHODS", []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"}),
+		CORSAllowedHeaders:   getEnvStringSlice("CORS_ALLOWED_HEADERS", []string{"Authorization", "Content-Type", "X-Request-ID"}),
+		CORSMaxAge:           getEnvInt("CORS_MAX_AGE", 300),
+		CORSAllowCredentials: getEnvBool("CORS_ALLOW_CREDENTIALS", false),
 	}
 }
 
@@ -169,4 +182,19 @@ func getEnvFloat64(key string, fallback float64) float64 {
 		os.Exit(1)
 	}
 	return f
+}
+
+func getEnvStringSlice(key string, fallback []string) []string {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	parts := strings.Split(v, ",")
+	result := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
 }
