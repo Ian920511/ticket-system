@@ -269,22 +269,31 @@ func TestRateLimit_MetricIncrement(t *testing.T) {
 	}
 }
 
-func TestRateLimit_FailOpen_WhenRedisUnavailable(t *testing.T) {
+func TestRateLimit_FallbackToMemory_WhenRedisUnavailable(t *testing.T) {
 	// Point to a non-existent Redis — every command will error.
 	rdb := redis.NewClient(&redis.Options{
 		Addr:        "localhost:1",
 		DialTimeout: 10 * time.Millisecond,
 	})
 	t.Cleanup(func() { rdb.Close() })
-	rl := middleware.NewRedisRateLimiter(rdb, 1, time.Minute, false)
+
+	const limit = 3
+	rl := middleware.NewRedisRateLimiter(rdb, limit, time.Minute, false)
 	handler := rl.Middleware()(rlOKHandler)
 
-	// All requests must be allowed even after the limit would be exceeded.
-	for i := 0; i < 5; i++ {
+	// First `limit` requests must be allowed by the in-memory fallback.
+	for i := 0; i < limit; i++ {
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, newRequest("9.9.9.9:1"))
 		if rr.Code != http.StatusOK {
-			t.Fatalf("fail-open: request %d got %d, want 200", i+1, rr.Code)
+			t.Fatalf("fallback: request %d got %d, want 200", i+1, rr.Code)
 		}
+	}
+
+	// The (limit+1)-th request must be denied by the in-memory fallback.
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, newRequest("9.9.9.9:1"))
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("fallback: request %d got %d, want 429", limit+1, rr.Code)
 	}
 }

@@ -57,6 +57,7 @@ type RedisRateLimiter struct {
 	limit      int
 	window     time.Duration
 	trustProxy bool
+	fallback   *RateLimiter // used when Redis is unavailable
 }
 
 // NewRedisRateLimiter constructs a RedisRateLimiter.
@@ -70,20 +71,21 @@ func NewRedisRateLimiter(rdb *redis.Client, limit int, window time.Duration, tru
 		limit:      limit,
 		window:     window,
 		trustProxy: trustProxy,
+		fallback:   NewRateLimiter(limit, window, trustProxy),
 	}
 }
 
 // Allow reports whether the request is within the rate limit for its source IP.
 // Returns (true, 0) when allowed; (false, retryAfter) when denied.
-// On Redis error, fails open (allows the request).
+// On Redis error, falls back to the in-memory RateLimiter for per-instance protection.
 func (rl *RedisRateLimiter) Allow(ctx context.Context, r *http.Request) (bool, time.Duration) {
 	ip := extractIP(rl.trustProxy, r)
 	key := "ticket:ratelimit:" + ip
 
 	count, err := atomicIncr.Run(ctx, rl.rdb, []string{key}, max(1, int(rl.window.Seconds()))).Int64()
 	if err != nil {
-		// Fail open: Redis unavailable → allow the request.
-		return true, 0
+		// Redis unavailable: fall back to in-memory limiter for per-instance protection.
+		return rl.fallback.Allow(r)
 	}
 	if int(count) > rl.limit {
 		ttl, err := rl.rdb.TTL(ctx, key).Result()
