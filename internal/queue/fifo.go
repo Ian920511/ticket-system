@@ -67,10 +67,12 @@ func (q *queue) Enqueue(ctx context.Context, userID string) (Token, error) {
 	q.cond.Broadcast()
 
 	go func() {
+		timer := time.NewTimer(q.timeout)
+		defer timer.Stop()
 		select {
 		case <-ctx.Done():
 			q.Leave(token)
-		case <-time.After(q.timeout):
+		case <-timer.C:
 			q.Leave(token)
 		}
 	}()

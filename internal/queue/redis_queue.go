@@ -183,10 +183,12 @@ func (q *RedisQueue) Enqueue(ctx context.Context, userID string) (Token, error) 
 
 	// Auto-expiry: mirrors the in-memory FIFOQueue behaviour.
 	go func() {
+		timer := time.NewTimer(q.timeout)
+		defer timer.Stop()
 		select {
 		case <-ctx.Done():
 			q.Leave(token)
-		case <-time.After(q.timeout):
+		case <-timer.C:
 			q.Leave(token)
 		}
 	}()
