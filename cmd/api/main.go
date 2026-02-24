@@ -278,7 +278,7 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer shutdownCancel()
 
-	// 1. Stop API server (drain in-flight requests first)
+	// 1. Stop API server (drain in-flight requests; they may still use queue/DB)
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("server shutdown error", "error", err)
 	}
@@ -288,20 +288,20 @@ func main() {
 		logger.Error("metrics server shutdown error", "error", err)
 	}
 
-	// 3. Flush buffered spans to the tracing backend before closing.
-	if err := tracingShutdown(shutdownCtx); err != nil {
-		logger.Error("tracing shutdown error", "error", err)
-	}
+	// 3. Close queue (no HTTP requests in-flight after step 1; signals all WaitTurn waiters)
+	instrumentedQueue.Close()
 
 	// 4. Stop cleanup goroutine and DB collector
 	cancel()
 
-	// 5. Close queue (reject new enqueues, wake up waiters)
-	instrumentedQueue.Close()
-
-	// 6. Close DB connection pool
+	// 5. Close DB connection pool (all consumers have stopped)
 	if err := db.Close(); err != nil {
 		logger.Error("db close error", "error", err)
+	}
+
+	// 6. Flush buffered spans last — captures spans from queue/DB shutdown above.
+	if err := tracingShutdown(shutdownCtx); err != nil {
+		logger.Error("tracing shutdown error", "error", err)
 	}
 
 	logger.Info("shutdown complete")
