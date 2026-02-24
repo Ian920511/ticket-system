@@ -5,7 +5,7 @@ CREATE TABLE reservations (
   activity_id INT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('active', 'confirmed')),
   expires_at TIMESTAMPTZ NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 
   CONSTRAINT fk_reservations_activity
     FOREIGN KEY (activity_id)
