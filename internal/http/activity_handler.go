@@ -40,7 +40,7 @@ func NewActivityHandler(repo activityRepository, logger *slog.Logger) *ActivityH
 
 // CreateActivityRequest is the request body for POST /activities.
 type CreateActivityRequest struct {
-	Name         string `json:"name" example:"Concert Night"`
+	Name         string `json:"name" example:"Concert Night" validate:"max=255"`
 	TotalTickets int    `json:"total_tickets" example:"100"`
 }
 
@@ -69,6 +69,10 @@ func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request)
 	name, err := validator.RequiredString(req.Name)
 	if err != nil {
 		writeError(w, "name is required", http.StatusBadRequest)
+		return
+	}
+	if err := validator.MaxLength(name, 255); err != nil {
+		writeError(w, "name must be 255 characters or fewer", http.StatusBadRequest)
 		return
 	}
 	if err := validator.PositiveInt(req.TotalTickets); err != nil {

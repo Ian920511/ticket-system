@@ -21,6 +21,7 @@ definitions:
     properties:
       name:
         example: Concert Night
+        maxLength: 255
         type: string
       total_tickets:
         example: 100
@@ -39,6 +40,7 @@ definitions:
         type: string
     type: object
   http.ErrorResponse:
+    description: Error response body
     properties:
       error:
         example: error message
@@ -115,12 +117,6 @@ definitions:
         type: string
       password:
         example: secret123
-        type: string
-      role:
-        enum:
-        - user
-        - admin
-        example: user
         type: string
     type: object
   http.ReservationEntry:
@@ -212,6 +208,10 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "403":
           description: Forbidden - admin only
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "413":
+          description: Request body too large
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":
@@ -345,12 +345,12 @@ paths:
   /readyz:
     get:
       description: Returns 200 if the server is ready to accept traffic (database
-        reachable)
+        and redis reachable)
       responses:
         "200":
           description: OK
         "503":
-          description: Service unavailable - database not ready
+          description: Service unavailable - database or redis not ready
       summary: Readiness check
       tags:
       - health
@@ -358,8 +358,8 @@ paths:
     post:
       consumes:
       - application/json
-      description: Create a new user account. Role defaults to "user" if not provided
-        or invalid.
+      description: Create a new user account. All accounts are created with the "user"
+        role.
       parameters:
       - description: Registration details
         in: body
@@ -433,6 +433,10 @@ paths:
           description: Sold out / already purchased / already in queue
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "429":
           description: Queue full or retry exceeded
           schema:
@@ -470,12 +474,20 @@ paths:
           description: Unauthorized
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Reservation belongs to a different user
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Reservation not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "409":
           description: Sold out
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "410":
-          description: Reservation expired
+          description: Reservation expired or already confirmed
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":

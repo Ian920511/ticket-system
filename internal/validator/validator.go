@@ -11,6 +11,7 @@ var (
 	ErrRequired     = errors.New("required")
 	ErrInvalidEmail = errors.New("invalid email")
 	ErrTooShort     = errors.New("too short")
+	ErrTooLong      = errors.New("too long")
 	ErrOutOfRange   = errors.New("out of range")
 )
 
@@ -32,6 +33,14 @@ func Email(s string) (string, error) {
 func Password(s string) error {
 	if len(s) < 6 {
 		return ErrTooShort
+	}
+	return nil
+}
+
+// MaxLength validates that a string does not exceed max characters.
+func MaxLength(s string, max int) error {
+	if len(s) > max {
+		return ErrTooLong
 	}
 	return nil
 }

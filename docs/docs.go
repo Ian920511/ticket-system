@@ -107,6 +107,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "500": {
                         "description": "Internal error",
                         "schema": {
@@ -301,7 +307,7 @@ const docTemplate = `{
         },
         "/readyz": {
             "get": {
-                "description": "Returns 200 if the server is ready to accept traffic (database reachable)",
+                "description": "Returns 200 if the server is ready to accept traffic (database and redis reachable)",
                 "tags": [
                     "health"
                 ],
@@ -311,14 +317,14 @@ const docTemplate = `{
                         "description": "OK"
                     },
                     "503": {
-                        "description": "Service unavailable - database not ready"
+                        "description": "Service unavailable - database or redis not ready"
                     }
                 }
             }
         },
         "/register": {
             "post": {
-                "description": "Create a new user account. Role defaults to \"user\" if not provided or invalid.",
+                "description": "Create a new user account. All accounts are created with the \"user\" role.",
                 "consumes": [
                     "application/json"
                 ],
@@ -440,6 +446,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "429": {
                         "description": "Queue full or retry exceeded",
                         "schema": {
@@ -496,6 +508,18 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "Reservation belongs to a different user",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Reservation not found",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "409": {
                         "description": "Sold out",
                         "schema": {
@@ -503,7 +527,7 @@ const docTemplate = `{
                         }
                     },
                     "410": {
-                        "description": "Reservation expired",
+                        "description": "Reservation expired or already confirmed",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -707,6 +731,7 @@ const docTemplate = `{
             "properties": {
                 "name": {
                     "type": "string",
+                    "maxLength": 255,
                     "example": "Concert Night"
                 },
                 "total_tickets": {
@@ -734,6 +759,7 @@ const docTemplate = `{
             }
         },
         "http.ErrorResponse": {
+            "description": "Error response body",
             "type": "object",
             "properties": {
                 "error": {
@@ -847,14 +873,6 @@ const docTemplate = `{
                 "password": {
                     "type": "string",
                     "example": "secret123"
-                },
-                "role": {
-                    "type": "string",
-                    "enum": [
-                        "user",
-                        "admin"
-                    ],
-                    "example": "user"
                 }
             }
         },

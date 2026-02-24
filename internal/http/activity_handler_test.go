@@ -135,6 +135,14 @@ func TestCreateActivity_InternalError(t *testing.T) {
 	}
 }
 
+func TestCreateActivity_NameTooLong(t *testing.T) {
+	longName := strings.Repeat("a", 256)
+	rr := postCreateActivity(t, `{"name":"`+longName+`","total_tickets":10}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
 func TestCreateActivity_RequestBodyTooLarge(t *testing.T) {
 	handler := apphttp.NewActivityHandler(&mockActivityRepository{}, noopLogger())
 	req := httptest.NewRequest(http.MethodPost, "/activities", strings.NewReader(`{"name":"Concert","total_tickets":100}`))

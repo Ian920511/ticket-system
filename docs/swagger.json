@@ -101,6 +101,12 @@
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "500": {
                         "description": "Internal error",
                         "schema": {
@@ -295,7 +301,7 @@
         },
         "/readyz": {
             "get": {
-                "description": "Returns 200 if the server is ready to accept traffic (database reachable)",
+                "description": "Returns 200 if the server is ready to accept traffic (database and redis reachable)",
                 "tags": [
                     "health"
                 ],
@@ -305,14 +311,14 @@
                         "description": "OK"
                     },
                     "503": {
-                        "description": "Service unavailable - database not ready"
+                        "description": "Service unavailable - database or redis not ready"
                     }
                 }
             }
         },
         "/register": {
             "post": {
-                "description": "Create a new user account. Role defaults to \"user\" if not provided or invalid.",
+                "description": "Create a new user account. All accounts are created with the \"user\" role.",
                 "consumes": [
                     "application/json"
                 ],
@@ -434,6 +440,12 @@
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "429": {
                         "description": "Queue full or retry exceeded",
                         "schema": {
@@ -490,6 +502,18 @@
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "Reservation belongs to a different user",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Reservation not found",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "409": {
                         "description": "Sold out",
                         "schema": {
@@ -497,7 +521,7 @@
                         }
                     },
                     "410": {
-                        "description": "Reservation expired",
+                        "description": "Reservation expired or already confirmed",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -701,6 +725,7 @@
             "properties": {
                 "name": {
                     "type": "string",
+                    "maxLength": 255,
                     "example": "Concert Night"
                 },
                 "total_tickets": {
@@ -728,6 +753,7 @@
             }
         },
         "http.ErrorResponse": {
+            "description": "Error response body",
             "type": "object",
             "properties": {
                 "error": {
@@ -841,14 +867,6 @@
                 "password": {
                     "type": "string",
                     "example": "secret123"
-                },
-                "role": {
-                    "type": "string",
-                    "enum": [
-                        "user",
-                        "admin"
-                    ],
-                    "example": "user"
                 }
             }
         },
