@@ -257,16 +257,8 @@ func (r *UserRepo) ListUsers(ctx context.Context, limit, offset int) ([]*User, i
 	)
 	defer span.End()
 
-	var total int
-	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&total)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return nil, 0, err
-	}
-
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, email, role, status, created_at
+		SELECT id, email, role, status, created_at, COUNT(*) OVER() AS total
 		FROM users
 		ORDER BY created_at DESC
 		LIMIT $1 OFFSET $2
@@ -278,10 +270,11 @@ func (r *UserRepo) ListUsers(ctx context.Context, limit, offset int) ([]*User, i
 	}
 	defer rows.Close()
 
+	var total int
 	var users []*User
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Email, &u.Role, &u.Status, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Email, &u.Role, &u.Status, &u.CreatedAt, &total); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return nil, 0, err

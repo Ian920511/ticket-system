@@ -61,16 +61,8 @@ func (r *ActivityRepo) ListActivities(ctx context.Context, limit, offset int) ([
 	)
 	defer span.End()
 
-	var total int
-	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activities`).Scan(&total)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return nil, 0, err
-	}
-
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, name, total_tickets, confirmed_tickets, active_reservations
+		SELECT id, name, total_tickets, confirmed_tickets, active_reservations, COUNT(*) OVER() AS total
 		FROM activities
 		ORDER BY id DESC
 		LIMIT $1 OFFSET $2
@@ -82,10 +74,11 @@ func (r *ActivityRepo) ListActivities(ctx context.Context, limit, offset int) ([
 	}
 	defer rows.Close()
 
+	var total int
 	var activities []*Activity
 	for rows.Next() {
 		var a Activity
-		if err := rows.Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations, &total); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return nil, 0, err
