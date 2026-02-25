@@ -173,31 +173,34 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
 
-	// Public routes
 	r.Get("/healthz", healthHandler.Healthz)
-	r.Post("/register", authHandler.Register)
-	r.Post("/login", authHandler.Login)
-	r.Get("/activities", activityHandler.ListActivities)
-	r.Get("/activities/{id}", activityHandler.GetActivity)
 
-	// Authenticated routes
-	r.Group(func(r chi.Router) {
-		r.Use(appmiddleware.RequireAuth(e2eJWTSecret))
-		r.Use(appmiddleware.RequireActive(userRepo))
-		r.Post("/reservations", reservationHandler.CreateReservation)
-		r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
-		r.Get("/users/me", userHandler.GetMe)
-	})
+	r.Route("/v1", func(r chi.Router) {
+		// Public routes
+		r.Post("/register", authHandler.Register)
+		r.Post("/login", authHandler.Login)
+		r.Get("/activities", activityHandler.ListActivities)
+		r.Get("/activities/{id}", activityHandler.GetActivity)
 
-	// Admin-only routes
-	r.Group(func(r chi.Router) {
-		r.Use(appmiddleware.RequireAuth(e2eJWTSecret))
-		r.Use(appmiddleware.RequireActive(userRepo))
-		r.Use(appmiddleware.RequireAdmin)
-		r.Post("/activities", activityHandler.CreateActivity)
-		r.Get("/admin/users", userHandler.ListUsers)
-		r.Post("/users/{id}/ban", userHandler.BanUser)
-		r.Delete("/users/{id}/ban", userHandler.UnbanUser)
+		// Authenticated routes
+		r.Group(func(r chi.Router) {
+			r.Use(appmiddleware.RequireAuth(e2eJWTSecret))
+			r.Use(appmiddleware.RequireActive(userRepo))
+			r.Post("/reservations", reservationHandler.CreateReservation)
+			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
+			r.Get("/users/me", userHandler.GetMe)
+		})
+
+		// Admin-only routes
+		r.Group(func(r chi.Router) {
+			r.Use(appmiddleware.RequireAuth(e2eJWTSecret))
+			r.Use(appmiddleware.RequireActive(userRepo))
+			r.Use(appmiddleware.RequireAdmin)
+			r.Post("/activities", activityHandler.CreateActivity)
+			r.Get("/admin/users", userHandler.ListUsers)
+			r.Post("/users/{id}/ban", userHandler.BanUser)
+			r.Delete("/users/{id}/ban", userHandler.UnbanUser)
+		})
 	})
 
 	srv := httptest.NewServer(r)
@@ -273,7 +276,7 @@ func decodeBody(t *testing.T, resp *http.Response, v any) {
 func (s *testServer) mustRegister(t *testing.T, email, password string) {
 	t.Helper()
 	body := fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)
-	resp := s.post(t, "/register", body, "")
+	resp := s.post(t, "/v1/register", body, "")
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("register %s: expected 200, got %d", email, resp.StatusCode)
@@ -284,7 +287,7 @@ func (s *testServer) mustRegister(t *testing.T, email, password string) {
 func (s *testServer) mustLogin(t *testing.T, email, password string) string {
 	t.Helper()
 	body := fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)
-	resp := s.post(t, "/login", body, "")
+	resp := s.post(t, "/v1/login", body, "")
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
 		t.Fatalf("login %s: expected 200, got %d", email, resp.StatusCode)
@@ -303,7 +306,7 @@ func (s *testServer) mustLogin(t *testing.T, email, password string) string {
 func (s *testServer) mustCreateActivity(t *testing.T, name string, totalTickets int, adminToken string) int64 {
 	t.Helper()
 	body := fmt.Sprintf(`{"name":%q,"total_tickets":%d}`, name, totalTickets)
-	resp := s.post(t, "/activities", body, adminToken)
+	resp := s.post(t, "/v1/activities", body, adminToken)
 	if resp.StatusCode != http.StatusCreated {
 		resp.Body.Close()
 		t.Fatalf("create activity: expected 201, got %d", resp.StatusCode)
@@ -322,7 +325,7 @@ func (s *testServer) mustCreateActivity(t *testing.T, name string, totalTickets 
 func (s *testServer) mustCreateReservation(t *testing.T, activityID int64, token string) string {
 	t.Helper()
 	body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
-	resp := s.post(t, "/reservations", body, token)
+	resp := s.post(t, "/v1/reservations", body, token)
 	if resp.StatusCode != http.StatusCreated {
 		resp.Body.Close()
 		t.Fatalf("create reservation: expected 201, got %d", resp.StatusCode)
@@ -372,16 +375,16 @@ func TestE2E_HappyPath(t *testing.T) {
 
 	reservationID := srv.mustCreateReservation(t, activityID, userToken)
 
-	confirmResp := srv.post(t, "/reservations/"+reservationID+"/confirm", "", userToken)
+	confirmResp := srv.post(t, "/v1/reservations/"+reservationID+"/confirm", "", userToken)
 	defer confirmResp.Body.Close()
 	if confirmResp.StatusCode != http.StatusOK {
 		t.Fatalf("confirm: expected 200, got %d", confirmResp.StatusCode)
 	}
 
-	meResp := srv.get(t, "/users/me", userToken)
+	meResp := srv.get(t, "/v1/users/me", userToken)
 	if meResp.StatusCode != http.StatusOK {
 		meResp.Body.Close()
-		t.Fatalf("/users/me: expected 200, got %d", meResp.StatusCode)
+		t.Fatalf("/v1/users/me: expected 200, got %d", meResp.StatusCode)
 	}
 	var me struct {
 		Reservations []any `json:"reservations"`
@@ -422,7 +425,7 @@ func TestE2E_SoldOut(t *testing.T) {
 	reserve := func(idx int, token string) {
 		defer wg.Done()
 		body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
-		resp := srv.post(t, "/reservations", body, token)
+		resp := srv.post(t, "/v1/reservations", body, token)
 		resp.Body.Close()
 		results[idx] = result{status: resp.StatusCode}
 	}
@@ -467,7 +470,7 @@ func TestE2E_ExpiredReservation(t *testing.T) {
 	// Wait for the reservation to expire (TTL + buffer).
 	time.Sleep(ttl + time.Second)
 
-	confirmResp := srv.post(t, "/reservations/"+reservationID+"/confirm", "", token)
+	confirmResp := srv.post(t, "/v1/reservations/"+reservationID+"/confirm", "", token)
 	defer confirmResp.Body.Close()
 	if confirmResp.StatusCode != http.StatusGone {
 		t.Errorf("confirm after expiry: expected 410, got %d", confirmResp.StatusCode)
@@ -490,7 +493,7 @@ func TestE2E_DuplicateReservation(t *testing.T) {
 
 	// Second reservation for the same activity should be rejected.
 	body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
-	resp := srv.post(t, "/reservations", body, token)
+	resp := srv.post(t, "/v1/reservations", body, token)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusConflict {
 		t.Errorf("duplicate reservation: expected 409, got %d", resp.StatusCode)
@@ -508,10 +511,10 @@ func TestE2E_BannedUser(t *testing.T) {
 	userToken := srv.mustLogin(t, "banned@e2e.test", "userpass123")
 
 	// Look up the user ID so admin can ban them.
-	meResp := srv.get(t, "/users/me", userToken)
+	meResp := srv.get(t, "/v1/users/me", userToken)
 	if meResp.StatusCode != http.StatusOK {
 		meResp.Body.Close()
-		t.Fatalf("/users/me before ban: expected 200, got %d", meResp.StatusCode)
+		t.Fatalf("/v1/users/me before ban: expected 200, got %d", meResp.StatusCode)
 	}
 	var me struct {
 		ID string `json:"id"`
@@ -522,7 +525,7 @@ func TestE2E_BannedUser(t *testing.T) {
 	}
 
 	// Admin bans the user.
-	banResp := srv.post(t, "/users/"+me.ID+"/ban", "", adminToken)
+	banResp := srv.post(t, "/v1/users/"+me.ID+"/ban", "", adminToken)
 	defer banResp.Body.Close()
 	if banResp.StatusCode != http.StatusOK {
 		t.Fatalf("ban user: expected 200, got %d", banResp.StatusCode)
@@ -530,7 +533,7 @@ func TestE2E_BannedUser(t *testing.T) {
 
 	// Banned user's request to create a reservation should now be rejected.
 	body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
-	resp := srv.post(t, "/reservations", body, userToken)
+	resp := srv.post(t, "/v1/reservations", body, userToken)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("banned user reservation: expected 403, got %d", resp.StatusCode)

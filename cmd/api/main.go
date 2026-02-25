@@ -3,7 +3,7 @@
 // @description     A ticket reservation system API.
 //
 // @host            localhost:8080
-// @BasePath        /
+// @BasePath        /v1
 //
 // @securityDefinitions.apikey	BearerAuth
 // @in							header
@@ -192,43 +192,46 @@ func main() {
 	r.Use(appmiddleware.RequestMetrics())
 	r.Use(appmiddleware.RequestLogger(logger))
 
-	// --- Public routes ---
+	// --- Health & docs (unversioned) ---
 	r.Get("/healthz", healthHandler.Healthz)
 	r.Get("/readyz", healthHandler.Readyz)
-	if rlMiddleware != nil {
-		r.With(rlMiddleware).Post("/register", authHandler.Register)
-		r.With(rlMiddleware).Post("/login", authHandler.Login)
-	} else {
-		r.Post("/register", authHandler.Register)
-		r.Post("/login", authHandler.Login)
-	}
-	r.Get("/activities", activityHandler.ListActivities)
-	r.Get("/activities/{id}", activityHandler.GetActivity)
-
-	// --- Authenticated routes (active users only) ---
-	r.Group(func(r chi.Router) {
-		r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
-		r.Use(appmiddleware.RequireActive(userRepo))
-		r.Post("/reservations", reservationHandler.CreateReservation)
-		r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
-		r.Get("/users/me", userHandler.GetMe)
-	})
-
-	// --- Admin-only routes ---
-	r.Group(func(r chi.Router) {
-		r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
-		r.Use(appmiddleware.RequireActive(userRepo))
-		r.Use(appmiddleware.RequireAdmin)
-		r.Post("/activities", activityHandler.CreateActivity)
-		r.Get("/admin/users", userHandler.ListUsers)
-		r.Post("/users/{id}/ban", userHandler.BanUser)
-		r.Delete("/users/{id}/ban", userHandler.UnbanUser)
-	})
-
-	// --- Swagger UI ---
 	r.Get("/swagger/*", httpSwagger.Handler(
 		httpSwagger.URL("/swagger/doc.json"),
 	))
+
+	// --- Versioned API ---
+	r.Route("/v1", func(r chi.Router) {
+		// Public routes
+		if rlMiddleware != nil {
+			r.With(rlMiddleware).Post("/register", authHandler.Register)
+			r.With(rlMiddleware).Post("/login", authHandler.Login)
+		} else {
+			r.Post("/register", authHandler.Register)
+			r.Post("/login", authHandler.Login)
+		}
+		r.Get("/activities", activityHandler.ListActivities)
+		r.Get("/activities/{id}", activityHandler.GetActivity)
+
+		// Authenticated routes (active users only)
+		r.Group(func(r chi.Router) {
+			r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
+			r.Use(appmiddleware.RequireActive(userRepo))
+			r.Post("/reservations", reservationHandler.CreateReservation)
+			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
+			r.Get("/users/me", userHandler.GetMe)
+		})
+
+		// Admin-only routes
+		r.Group(func(r chi.Router) {
+			r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
+			r.Use(appmiddleware.RequireActive(userRepo))
+			r.Use(appmiddleware.RequireAdmin)
+			r.Post("/activities", activityHandler.CreateActivity)
+			r.Get("/admin/users", userHandler.ListUsers)
+			r.Post("/users/{id}/ban", userHandler.BanUser)
+			r.Delete("/users/{id}/ban", userHandler.UnbanUser)
+		})
+	})
 
 	// --- API Server ---
 	srv := &http.Server{
