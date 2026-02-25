@@ -332,14 +332,17 @@ func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, error) 
 
 	res, err := r.db.ExecContext(ctx, `
 		UPDATE activities a
-		SET active_reservations = (
-			SELECT COUNT(*) FROM reservations r
-			WHERE r.activity_id = a.id AND r.status = 'active'
-		)
-		WHERE a.active_reservations != (
-			SELECT COUNT(*) FROM reservations r
-			WHERE r.activity_id = a.id AND r.status = 'active'
-		)
+		SET active_reservations = sub.actual_count
+		FROM (
+			SELECT
+				a.id,
+				COUNT(r.id) AS actual_count
+			FROM activities a
+			LEFT JOIN reservations r ON r.activity_id = a.id AND r.status = 'active'
+			GROUP BY a.id
+		) sub
+		WHERE a.id = sub.id
+		  AND a.active_reservations != sub.actual_count
 	`)
 	if err != nil {
 		span.RecordError(err)
