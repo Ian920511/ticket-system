@@ -145,6 +145,22 @@ func TestCreateReservation_SoldOut(t *testing.T) {
 	}
 }
 
+func TestCreateReservation_AlreadyPurchased(t *testing.T) {
+	svc := &mockReservationService{createErr: appErr.ErrAlreadyPurchased}
+	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("expected 409, got %d", rr.Code)
+	}
+}
+
+func TestCreateReservation_AlreadyInQueue(t *testing.T) {
+	svc := &mockReservationService{createErr: appErr.ErrAlreadyInQueue}
+	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("expected 409, got %d", rr.Code)
+	}
+}
+
 func TestCreateReservation_InternalError(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrActiveReservationsDrift}
 	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
@@ -195,6 +211,22 @@ func TestConfirmReservation_SoldOut(t *testing.T) {
 	rr := postConfirmReservation(t, uuid.New().String(), svc)
 	if rr.Code != http.StatusConflict {
 		t.Errorf("expected 409, got %d", rr.Code)
+	}
+}
+
+func TestConfirmReservation_NotFound(t *testing.T) {
+	svc := &mockReservationService{confirmErr: appErr.ErrReservationNotFound}
+	rr := postConfirmReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rr.Code)
+	}
+}
+
+func TestConfirmReservation_Forbidden(t *testing.T) {
+	svc := &mockReservationService{confirmErr: appErr.ErrForbidden}
+	rr := postConfirmReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rr.Code)
 	}
 }
 
