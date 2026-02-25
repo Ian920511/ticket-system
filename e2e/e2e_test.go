@@ -1,0 +1,538 @@
+// E2E tests for the full reservation flow: Register → Login → Reserve → Confirm.
+//
+// Prerequisites:
+//   - A PostgreSQL database with schema applied.
+//   - Set TEST_DATABASE_URL before running, e.g.:
+//     TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable
+//
+// Run:
+//
+//	TEST_DATABASE_URL=... go test -v -race -timeout 60s ./e2e/...
+package e2e_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/go-chi/chi/v5"
+	chimiddleware "github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
+	_ "github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
+	"golang.org/x/crypto/bcrypt"
+
+	apphttp "ticket-system/internal/http"
+	appmiddleware "ticket-system/internal/http/middleware"
+	"ticket-system/internal/queue"
+	"ticket-system/internal/repository"
+	"ticket-system/internal/retry"
+	"ticket-system/internal/service"
+)
+
+const (
+	e2eJWTSecret = "e2e-test-secret"
+	e2eJWTExpiry = 24 * time.Hour
+)
+
+var testDB *sql.DB
+
+// schema mirrors the structure from internal/repository/reservation_repo_test.go.
+const schema = `
+CREATE TABLE IF NOT EXISTS users (
+    id           UUID        PRIMARY KEY,
+    email        TEXT        UNIQUE NOT NULL,
+    password     TEXT        NOT NULL,
+    role         TEXT        NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+    status       TEXT        NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned')),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS activities (
+    id                   BIGSERIAL PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    total_tickets        INT  NOT NULL,
+    confirmed_tickets    INT  NOT NULL DEFAULT 0,
+    active_reservations  INT  NOT NULL DEFAULT 0,
+    CONSTRAINT chk_active_reservations_nonneg_t     CHECK (active_reservations >= 0),
+    CONSTRAINT chk_confirmed_le_total_t             CHECK (confirmed_tickets   <= total_tickets),
+    CONSTRAINT chk_active_plus_confirmed_le_total_t CHECK (active_reservations + confirmed_tickets <= total_tickets)
+);
+
+CREATE TABLE IF NOT EXISTS reservations (
+    id          UUID        PRIMARY KEY,
+    activity_id BIGINT      NOT NULL REFERENCES activities(id),
+    user_id     UUID        NOT NULL REFERENCES users(id),
+    status      TEXT        NOT NULL CHECK (status IN ('active', 'confirmed', 'expired')),
+    expires_at  TIMESTAMPTZ NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id             BIGSERIAL PRIMARY KEY,
+    activity_id    BIGINT    NOT NULL REFERENCES activities(id),
+    user_id        UUID      NOT NULL REFERENCES users(id),
+    status         TEXT      NOT NULL,
+    created_at     TIMESTAMP NOT NULL DEFAULT NOW(),
+    reservation_id UUID      UNIQUE REFERENCES reservations(id)
+);
+`
+
+func TestMain(m *testing.M) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		fmt.Fprintln(os.Stderr, "Skipping E2E tests: TEST_DATABASE_URL not set")
+		os.Exit(0)
+	}
+
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		log.Fatalf("sql.Open: %v", err)
+	}
+	if err := db.Ping(); err != nil {
+		log.Fatalf("db.Ping: %v", err)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		log.Fatalf("schema setup: %v", err)
+	}
+
+	testDB = db
+	code := m.Run()
+	db.Close()
+	os.Exit(code)
+}
+
+// truncateAll removes all rows between test cases.
+func truncateAll(t *testing.T) {
+	t.Helper()
+	_, err := testDB.Exec("TRUNCATE orders, reservations, activities, users RESTART IDENTITY CASCADE")
+	if err != nil {
+		t.Fatalf("truncateAll: %v", err)
+	}
+}
+
+// ── testServer ────────────────────────────────────────────────────────────────
+
+type testServer struct {
+	*httptest.Server
+	db *sql.DB
+}
+
+// noopRedisPinger satisfies the health handler's redisPinger interface.
+type noopRedisPinger struct{}
+
+func (noopRedisPinger) Ping(_ context.Context) error { return nil }
+
+// fastRetryPolicy is used in E2E tests to avoid long retry delays.
+func fastRetryPolicy() retry.Policy {
+	return retry.Policy{MaxAttempts: 2, Delay: 50 * time.Millisecond}
+}
+
+// setupServer starts an in-process HTTP server with real DB + miniredis.
+// reservationTTL controls how long a reservation stays valid before expiring.
+func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
+	t.Helper()
+	truncateAll(t)
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+
+	rawQueue := queue.NewRedisQueue(rdb, 100, 2*time.Second)
+
+	reservationRepo := repository.NewReservationRepo(testDB)
+	activityRepo := repository.NewActivityRepo(testDB)
+	userRepo := repository.NewUserRepo(testDB)
+
+	reservationSvc := service.NewReservationService(
+		reservationRepo,
+		rawQueue,
+		reservationTTL,
+		fastRetryPolicy(),
+	)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	reservationHandler := apphttp.NewReservationHandler(reservationSvc, logger)
+	activityHandler := apphttp.NewActivityHandler(activityRepo, logger)
+	healthHandler := apphttp.NewHealthHandler(testDB, noopRedisPinger{})
+	authHandler := apphttp.NewAuthHandler(userRepo, e2eJWTSecret, e2eJWTExpiry, logger)
+	userHandler := apphttp.NewUserHandler(userRepo, logger)
+
+	r := chi.NewRouter()
+	r.Use(chimiddleware.RequestID)
+
+	// Public routes
+	r.Get("/healthz", healthHandler.Healthz)
+	r.Post("/register", authHandler.Register)
+	r.Post("/login", authHandler.Login)
+	r.Get("/activities", activityHandler.ListActivities)
+	r.Get("/activities/{id}", activityHandler.GetActivity)
+
+	// Authenticated routes
+	r.Group(func(r chi.Router) {
+		r.Use(appmiddleware.RequireAuth(e2eJWTSecret))
+		r.Use(appmiddleware.RequireActive(userRepo))
+		r.Post("/reservations", reservationHandler.CreateReservation)
+		r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
+		r.Get("/users/me", userHandler.GetMe)
+	})
+
+	// Admin-only routes
+	r.Group(func(r chi.Router) {
+		r.Use(appmiddleware.RequireAuth(e2eJWTSecret))
+		r.Use(appmiddleware.RequireActive(userRepo))
+		r.Use(appmiddleware.RequireAdmin)
+		r.Post("/activities", activityHandler.CreateActivity)
+		r.Get("/admin/users", userHandler.ListUsers)
+		r.Post("/users/{id}/ban", userHandler.BanUser)
+		r.Delete("/users/{id}/ban", userHandler.UnbanUser)
+	})
+
+	srv := httptest.NewServer(r)
+	t.Cleanup(func() {
+		srv.Close()
+		rawQueue.Close()
+		rdb.Close()
+	})
+
+	return &testServer{Server: srv, db: testDB}
+}
+
+// ── HTTP helpers ──────────────────────────────────────────────────────────────
+
+func (s *testServer) post(t *testing.T, path, body, token string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, s.URL+path, bytes.NewBufferString(body))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := s.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	return resp
+}
+
+func (s *testServer) get(t *testing.T, path, token string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, s.URL+path, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := s.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	return resp
+}
+
+func (s *testServer) delete(t *testing.T, path, token string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodDelete, s.URL+path, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := s.Client().Do(req)
+	if err != nil {
+		t.Fatalf("DELETE %s: %v", path, err)
+	}
+	return resp
+}
+
+func decodeBody(t *testing.T, resp *http.Response, v any) {
+	t.Helper()
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
+		t.Fatalf("decode response body: %v", err)
+	}
+}
+
+// mustRegister registers a user and fails the test if the response is not 200.
+func (s *testServer) mustRegister(t *testing.T, email, password string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)
+	resp := s.post(t, "/register", body, "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register %s: expected 200, got %d", email, resp.StatusCode)
+	}
+}
+
+// mustLogin authenticates and returns the JWT token.
+func (s *testServer) mustLogin(t *testing.T, email, password string) string {
+	t.Helper()
+	body := fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)
+	resp := s.post(t, "/login", body, "")
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("login %s: expected 200, got %d", email, resp.StatusCode)
+	}
+	var result struct {
+		Token string `json:"token"`
+	}
+	decodeBody(t, resp, &result)
+	if result.Token == "" {
+		t.Fatalf("login %s: empty token", email)
+	}
+	return result.Token
+}
+
+// mustCreateActivity creates an activity as admin and returns its ID.
+func (s *testServer) mustCreateActivity(t *testing.T, name string, totalTickets int, adminToken string) int64 {
+	t.Helper()
+	body := fmt.Sprintf(`{"name":%q,"total_tickets":%d}`, name, totalTickets)
+	resp := s.post(t, "/activities", body, adminToken)
+	if resp.StatusCode != http.StatusCreated {
+		resp.Body.Close()
+		t.Fatalf("create activity: expected 201, got %d", resp.StatusCode)
+	}
+	var result struct {
+		ID int64 `json:"id"`
+	}
+	decodeBody(t, resp, &result)
+	if result.ID == 0 {
+		t.Fatalf("create activity: got zero id")
+	}
+	return result.ID
+}
+
+// mustCreateReservation creates a reservation and returns its UUID string.
+func (s *testServer) mustCreateReservation(t *testing.T, activityID int64, token string) string {
+	t.Helper()
+	body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
+	resp := s.post(t, "/reservations", body, token)
+	if resp.StatusCode != http.StatusCreated {
+		resp.Body.Close()
+		t.Fatalf("create reservation: expected 201, got %d", resp.StatusCode)
+	}
+	var result struct {
+		ReservationID string `json:"reservation_id"`
+	}
+	decodeBody(t, resp, &result)
+	if result.ReservationID == "" {
+		t.Fatalf("create reservation: empty reservation_id")
+	}
+	return result.ReservationID
+}
+
+// seedAdmin inserts an admin user directly into the DB and returns their JWT.
+func (s *testServer) seedAdmin(t *testing.T) string {
+	t.Helper()
+	const email = "admin@e2e.test"
+	const password = "adminpass123"
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt admin: %v", err)
+	}
+	_, err = s.db.ExecContext(context.Background(),
+		`INSERT INTO users (id, email, password, role, status) VALUES ($1, $2, $3, 'admin', 'active')`,
+		uuid.New(), email, string(hash),
+	)
+	if err != nil {
+		t.Fatalf("seedAdmin insert: %v", err)
+	}
+	return s.mustLogin(t, email, password)
+}
+
+// ── Test cases ────────────────────────────────────────────────────────────────
+
+// TestE2E_HappyPath exercises the complete flow:
+// Register → Login → (admin creates activity) → CreateReservation → ConfirmReservation → GET /users/me
+func TestE2E_HappyPath(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	adminToken := srv.seedAdmin(t)
+	activityID := srv.mustCreateActivity(t, "Concert Night", 10, adminToken)
+
+	srv.mustRegister(t, "user@e2e.test", "userpass123")
+	userToken := srv.mustLogin(t, "user@e2e.test", "userpass123")
+
+	reservationID := srv.mustCreateReservation(t, activityID, userToken)
+
+	confirmResp := srv.post(t, "/reservations/"+reservationID+"/confirm", "", userToken)
+	defer confirmResp.Body.Close()
+	if confirmResp.StatusCode != http.StatusOK {
+		t.Fatalf("confirm: expected 200, got %d", confirmResp.StatusCode)
+	}
+
+	meResp := srv.get(t, "/users/me", userToken)
+	if meResp.StatusCode != http.StatusOK {
+		meResp.Body.Close()
+		t.Fatalf("/users/me: expected 200, got %d", meResp.StatusCode)
+	}
+	var me struct {
+		Reservations []any `json:"reservations"`
+		Orders       []any `json:"orders"`
+	}
+	decodeBody(t, meResp, &me)
+
+	if len(me.Reservations) != 0 {
+		t.Errorf("expected 0 active reservations after confirm, got %d", len(me.Reservations))
+	}
+	if len(me.Orders) != 1 {
+		t.Errorf("expected 1 order after confirm, got %d", len(me.Orders))
+	}
+}
+
+// TestE2E_SoldOut verifies that when an activity has only 1 ticket and 2 users
+// race to reserve it, exactly one succeeds (201) and the other gets 409.
+func TestE2E_SoldOut(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	adminToken := srv.seedAdmin(t)
+	activityID := srv.mustCreateActivity(t, "Sold-Out Show", 1, adminToken)
+
+	srv.mustRegister(t, "user1@e2e.test", "userpass123")
+	token1 := srv.mustLogin(t, "user1@e2e.test", "userpass123")
+
+	srv.mustRegister(t, "user2@e2e.test", "userpass123")
+	token2 := srv.mustLogin(t, "user2@e2e.test", "userpass123")
+
+	type result struct {
+		status int
+	}
+	results := make([]result, 2)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	reserve := func(idx int, token string) {
+		defer wg.Done()
+		body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
+		resp := srv.post(t, "/reservations", body, token)
+		resp.Body.Close()
+		results[idx] = result{status: resp.StatusCode}
+	}
+
+	go reserve(0, token1)
+	go reserve(1, token2)
+	wg.Wait()
+
+	successes := 0
+	conflicts := 0
+	for _, r := range results {
+		switch r.status {
+		case http.StatusCreated:
+			successes++
+		case http.StatusConflict:
+			conflicts++
+		default:
+			t.Errorf("unexpected status %d", r.status)
+		}
+	}
+	if successes != 1 {
+		t.Errorf("expected exactly 1 success (201), got %d", successes)
+	}
+	if conflicts != 1 {
+		t.Errorf("expected exactly 1 conflict (409), got %d", conflicts)
+	}
+}
+
+// TestE2E_ExpiredReservation verifies that confirming after the TTL expires returns 410 Gone.
+func TestE2E_ExpiredReservation(t *testing.T) {
+	const ttl = 2 * time.Second
+	srv := setupServer(t, ttl)
+
+	adminToken := srv.seedAdmin(t)
+	activityID := srv.mustCreateActivity(t, "Expiry Test Show", 5, adminToken)
+
+	srv.mustRegister(t, "expiry@e2e.test", "userpass123")
+	token := srv.mustLogin(t, "expiry@e2e.test", "userpass123")
+
+	reservationID := srv.mustCreateReservation(t, activityID, token)
+
+	// Wait for the reservation to expire (TTL + buffer).
+	time.Sleep(ttl + time.Second)
+
+	confirmResp := srv.post(t, "/reservations/"+reservationID+"/confirm", "", token)
+	defer confirmResp.Body.Close()
+	if confirmResp.StatusCode != http.StatusGone {
+		t.Errorf("confirm after expiry: expected 410, got %d", confirmResp.StatusCode)
+	}
+}
+
+// TestE2E_DuplicateReservation verifies that the same user cannot create two
+// reservations for the same activity while one is still active.
+func TestE2E_DuplicateReservation(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	adminToken := srv.seedAdmin(t)
+	activityID := srv.mustCreateActivity(t, "Duplicate Test", 10, adminToken)
+
+	srv.mustRegister(t, "dup@e2e.test", "userpass123")
+	token := srv.mustLogin(t, "dup@e2e.test", "userpass123")
+
+	// First reservation should succeed.
+	srv.mustCreateReservation(t, activityID, token)
+
+	// Second reservation for the same activity should be rejected.
+	body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
+	resp := srv.post(t, "/reservations", body, token)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("duplicate reservation: expected 409, got %d", resp.StatusCode)
+	}
+}
+
+// TestE2E_BannedUser verifies that a banned user cannot access authenticated endpoints.
+func TestE2E_BannedUser(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	adminToken := srv.seedAdmin(t)
+	activityID := srv.mustCreateActivity(t, "Ban Test Show", 10, adminToken)
+
+	srv.mustRegister(t, "banned@e2e.test", "userpass123")
+	userToken := srv.mustLogin(t, "banned@e2e.test", "userpass123")
+
+	// Look up the user ID so admin can ban them.
+	meResp := srv.get(t, "/users/me", userToken)
+	if meResp.StatusCode != http.StatusOK {
+		meResp.Body.Close()
+		t.Fatalf("/users/me before ban: expected 200, got %d", meResp.StatusCode)
+	}
+	var me struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, meResp, &me)
+	if me.ID == "" {
+		t.Fatal("empty user id from /users/me")
+	}
+
+	// Admin bans the user.
+	banResp := srv.post(t, "/users/"+me.ID+"/ban", "", adminToken)
+	defer banResp.Body.Close()
+	if banResp.StatusCode != http.StatusOK {
+		t.Fatalf("ban user: expected 200, got %d", banResp.StatusCode)
+	}
+
+	// Banned user's request to create a reservation should now be rejected.
+	body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
+	resp := srv.post(t, "/reservations", body, userToken)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("banned user reservation: expected 403, got %d", resp.StatusCode)
+	}
+}
