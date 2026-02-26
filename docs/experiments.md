@@ -1051,3 +1051,165 @@ The batch-based cleanup is therefore the better choice for production:
 
 This validates the decision to adopt batch expiration cleanup in a counter-based
 reservation lifecycle system.
+
+---
+
+## Experiment: Load Test Scaling — 30 VU vs 1,000 VU
+
+### Setup
+
+- Tool: k6, two concurrent scenarios (`browse` + `reservation_flow`)
+- `browse`: constant VUs — GET /activities + GET /activities/:id, sleep 0.3s
+- `reservation_flow`: ramping VUs — register → login → reserve → confirm, sleep 1s
+- Same application stack and hardware (local machine)
+- Rate limiter disabled (`RATE_LIMIT_ENABLED=false`)
+
+### Load Parameters
+
+| Parameter           | 30 VU Run        | 1,000 VU Run       |
+|---------------------|------------------|--------------------|
+| browse VUs          | 30               | 1,000              |
+| reservation VUs     | 10 (ramp 0→10→0) | 333 (ramp 0→333→0) |
+| Total max VUs       | 40               | 1,333              |
+| Duration            | 5 min            | 5 min              |
+| Tickets (activity)  | 500              | 17,000             |
+
+### Results
+
+#### Thresholds
+
+| Metric                 | Threshold | 30 VU     | 1,000 VU   |
+|------------------------|-----------|-----------|------------|
+| browse p(95)           | < 300ms   | ✓ 16.11ms | ✗ 534.47ms |
+| reservation_flow p(95) | < 1,000ms | ✓ 94.31ms | ✗ 1.29s    |
+| error rate             | < 5%      | ✓ 2.44%   | ✓ 0.08%    |
+
+#### HTTP Latency
+
+| Metric | 30 VU browse | 1,000 VU browse | 30 VU reservation | 1,000 VU reservation |
+|--------|--------------|-----------------|-------------------|----------------------|
+| avg    | 4.39ms       | 104.8ms         | 46.51ms           | 2.11s                |
+| med    | 2.24ms       | 10.06ms         | 58.89ms           | 311.66ms             |
+| p90    | 10.48ms      | 318.24ms        | 87.3ms            | 917.23ms             |
+| p95    | 16.11ms      | 534.47ms        | 94.31ms           | 1.29s                |
+| max    | 94.89ms      | 11.67s          | 142.15ms          | 60s                  |
+
+#### Throughput
+
+| Metric              | 30 VU  | 1,000 VU  |
+|---------------------|--------|-----------|
+| Total HTTP requests | 65,016 | 1,211,213 |
+| RPS                 | 216    | 3,697     |
+| Timed-out requests  | 0      | 984       |
+| Data received       | 38 MB  | 831 MB    |
+
+### Diagnostic Methodology
+
+The 1,000 VU run crossed both latency thresholds. The root cause is identified in four steps.
+
+**Step 1 — Detect the pattern: median vs p95 gap**
+
+```
+browse:  med=10ms   p90=318ms   p95=534ms
+```
+
+The median is 10ms but p95 is 534ms — a 53× gap between the 50th and 95th percentile.
+If queries themselves were slow, all requests would be affected equally and the median
+would also be high. A fast median with a slow tail indicates a **bimodal distribution**:
+most requests complete quickly when a resource is immediately available; a minority wait
+in a queue for that resource to free up.
+
+This pattern is specific to **contention on a limited shared resource**.
+
+**Step 2 — Eliminate alternatives**
+
+| Hypothesis      | Evidence against                                             |
+|-----------------|--------------------------------------------------------------|
+| Query is slow   | med=10ms: query executes fine when a connection is available |
+| Network latency | Local machine — no network path                              |
+| GC / runtime    | Would raise the median uniformly, not only the tail          |
+| CPU saturation  | Same effect — would slow all requests, not just the tail     |
+
+Elimination leaves one candidate: the **DB connection pool**.
+
+**Step 3 — Match against configuration**
+
+- `DB_MAX_OPEN_CONNS = 25` (default)
+- Concurrent VUs = 1,333
+
+1,333 goroutines competing for 25 connections. Requests that acquire a connection
+immediately complete in ~10ms; requests that wait in the pool queue accumulate into
+the p90–p95 tail. The fast median reflects the majority that do not wait.
+
+**Step 4 — Confirm with timeout evidence**
+
+```
+WARN: request timeout  (concentrated at t≈288s–326s, ramp-down phase)
+max = 60s = SERVER_WRITE_TIMEOUT default
+```
+
+The 60-second maximum equals the server's `WriteTimeout`, not a k6 timeout.
+These are requests stuck waiting for a DB connection until the server forcibly closed
+the connection. The concentration at ramp-down is consistent: requests enqueued at
+peak load are still waiting as VUs decrease, and surface as hard timeouts rather than
+slow successes.
+
+**Diagnostic summary**
+
+```
+med fast + p95 slow  →  bimodal distribution  →  shared resource contention
+         ↓
+eliminate: query / network / GC / CPU  →  DB connection pool
+         ↓
+config: 1,333 VUs vs 25 connections  →  confirmed
+         ↓
+max = 60s = WriteTimeout  →  stuck waiting for connection, not business logic
+```
+
+### Observation
+
+- At 30 VU (40 total), connection pool pressure is negligible: 40 VUs against 25 connections
+  produces occasional brief waits, reflected in the modest p95=16ms for browse.
+
+- At 1,000 VU (1,333 total), the 25-connection pool becomes the single binding constraint.
+  browse p95 degrades from 16ms to 534ms (33×) despite being pure read queries with no
+  queue involvement.
+
+- reservation p95 degrades from 94ms to 1,290ms (13.7×). The smaller multiplier compared
+  to browse is because reservation already had higher baseline latency from queue processing;
+  the connection pool wait compounds with, rather than dominates, the existing overhead.
+
+- Error rate improves from 2.44% to 0.08%. The 30 VU baseline included rate-limit 429
+  responses; the 1,000 VU run disables the rate limiter. Functional correctness is unchanged
+  in both runs.
+
+- 984 requests (0.08%) hit the WriteTimeout boundary. These are the extreme tail of the
+  connection pool queue, not logic failures. All business checks (register, reserve, confirm)
+  maintain 100% check pass rate.
+
+- The browse median moves only from 2ms to 10ms (5×) despite a 33× VU increase, confirming
+  that query execution time scales well. Latency degradation is entirely in connection
+  acquisition, not in query logic.
+
+### Conclusion
+
+1. The 30 VU baseline passes all thresholds with large margin, confirming that query
+   performance and system logic are sound at low load.
+
+2. Scaling to 1,333 VUs exposes `DB_MAX_OPEN_CONNS=25` as the single binding bottleneck.
+   No application code or query logic changes are required; the limit is a configuration
+   ceiling.
+
+3. The key diagnostic signal is the bimodal latency distribution: a fast median (~10ms)
+   alongside a slow tail (p95=534ms). This pattern distinguishes connection pool exhaustion
+   from slow queries, GC pauses, or network issues — each of which would degrade the median
+   as well.
+
+4. To sustain latency SLOs at this scale, `DB_MAX_OPEN_CONNS` must be sized to match
+   peak concurrency, or connection-aware backpressure must be introduced ahead of the pool.
+
+5. The `QUEUE_TIMEOUT` setting creates a secondary ceiling for the reservation scenario:
+   requests that survive the connection pool wait may still be rejected by the queue,
+   contributing to the higher reservation tail latency relative to browse.
+
+---

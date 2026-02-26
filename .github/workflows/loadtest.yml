@@ -1,0 +1,58 @@
+name: Load Test
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * 1'  # Every Monday at 02:00 UTC
+
+jobs:
+  smoke-test:
+    name: k6 Smoke Test
+    runs-on: ubuntu-latest
+
+    env:
+      JWT_SECRET: loadtest-ci-secret
+      POSTGRES_PASSWORD: ticket
+      ADMIN_EMAIL: admin@loadtest.test
+      ADMIN_PASSWORD: AdminLoad123!
+      RATE_LIMIT_ENABLED: "false"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start services
+        run: docker compose up -d api postgres redis
+
+      - name: Wait for API to be healthy
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8080/healthz && echo && break
+            echo "Waiting for API... ($i/30)"
+            sleep 3
+          done
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Seed admin user
+        run: |
+          go run ./loadtest/seed/main.go \
+            --db-url "postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable" \
+            --email "$ADMIN_EMAIL" \
+            --password "$ADMIN_PASSWORD"
+
+      - name: Install k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Run smoke test
+        run: k6 run loadtest/smoke.js
+        env:
+          BASE_URL: http://localhost:8080
+          ADMIN_EMAIL: ${{ env.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ env.ADMIN_PASSWORD }}
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

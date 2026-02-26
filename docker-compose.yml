@@ -18,9 +18,16 @@ services:
       OTEL_SAMPLING_RATIO: "1.0"
       JWT_SECRET: "${JWT_SECRET}"
       JWT_EXPIRY: "${JWT_EXPIRY:-24h}"
+      RATE_LIMIT_ENABLED: "${RATE_LIMIT_ENABLED:-true}"
     ports:
       - "8080:8080"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
 
   postgres:
     image: postgres:16
@@ -77,6 +84,20 @@ services:
       - "16686:16686"  # Jaeger UI
       - "4317:4317"    # OTLP gRPC (api → jaeger)
     restart: unless-stopped
+
+  k6:
+    image: grafana/k6:0.55.0
+    profiles: ["loadtest"]
+    volumes:
+      - ./loadtest:/loadtest
+    environment:
+      BASE_URL: "http://api:8080"
+      ADMIN_EMAIL: "${ADMIN_EMAIL:-admin@loadtest.test}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-AdminLoad123!}"
+    depends_on:
+      api:
+        condition: service_healthy
+    command: run /loadtest/smoke.js
 
 volumes:
   pgdata:

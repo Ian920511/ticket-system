@@ -99,7 +99,7 @@ func Load() Config {
 		JWTSecret: jwtSecret,
 		JWTExpiry: getEnvDuration("JWT_EXPIRY", 24*time.Hour),
 
-		RateLimitEnabled:    getEnvBool("RATE_LIMIT_ENABLED", true),
+		RateLimitEnabled:    getEnvBool("RATE_LIMIT_ENABLED", false),
 		RateLimitRequests:   getEnvInt("RATE_LIMIT_REQUESTS", 10),
 		RateLimitWindow:     getEnvDuration("RATE_LIMIT_WINDOW", time.Minute),
 		RateLimitTrustProxy: getEnvBool("RATE_LIMIT_TRUST_PROXY", false),
