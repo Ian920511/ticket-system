@@ -8,7 +8,7 @@ API server 在 `:8080`。確認兩個服務都啟動後再執行以下指令。
 ## 前置：啟動服務
 
 ```bash
-cd /Users/linpo-an/Documents/sideproject/ticket-system
+cd /ticket-system
 
 docker compose up -d
 
