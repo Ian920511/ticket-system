@@ -12,12 +12,14 @@ import (
 
 	appErr "ticket-system/internal/errors"
 	httpmw "ticket-system/internal/http/middleware"
+	"ticket-system/internal/repository"
 	"ticket-system/internal/validator"
 )
 
 type reservationService interface {
 	CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID) (uuid.UUID, error)
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
+	GetReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
 }
 
 type ReservationHandler struct {
@@ -174,4 +176,68 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 		h.logger.ErrorContext(r.Context(), "confirm reservation failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)
 	}
+}
+
+// GetReservationResponse is the response body for GET /reservations/{id}.
+type GetReservationResponse struct {
+	ID         string `json:"id"`
+	ActivityID int64  `json:"activity_id"`
+	Status     string `json:"status"`
+	ExpiresAt  string `json:"expires_at"`
+	CreatedAt  string `json:"created_at"`
+}
+
+// GetReservation returns the details of a reservation owned by the authenticated user.
+//
+//	@Summary		Get reservation
+//	@Description	Returns details of a reservation. Only the owning user may access it.
+//	@Tags			reservations
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			id	path		string					true	"Reservation UUID"	example("550e8400-e29b-41d4-a716-446655440000")
+//	@Success		200	{object}	GetReservationResponse
+//	@Failure		400	{object}	ErrorResponse	"Invalid reservation id"
+//	@Failure		401	{object}	ErrorResponse	"Unauthorized"
+//	@Failure		403	{object}	ErrorResponse	"Reservation belongs to a different user"
+//	@Failure		404	{object}	ErrorResponse	"Reservation not found"
+//	@Failure		500	{object}	ErrorResponse	"Internal error"
+//	@Router			/reservations/{id} [get]
+func (h *ReservationHandler) GetReservation(w http.ResponseWriter, r *http.Request) {
+	idStr := chi.URLParam(r, "id")
+	reservationID, err := uuid.Parse(idStr)
+	if err != nil {
+		writeError(w, "invalid reservation id", http.StatusBadRequest)
+		return
+	}
+
+	user, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	if !ok {
+		writeError(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	res, err := h.svc.GetReservation(r.Context(), reservationID, user.ID)
+	if err != nil {
+		reqID := chimiddleware.GetReqID(r.Context())
+		switch {
+		case errors.Is(err, appErr.ErrReservationNotFound):
+			h.logger.WarnContext(r.Context(), "reservation not found", "reservation_id", reservationID, "request_id", reqID)
+			writeError(w, "reservation not found", http.StatusNotFound)
+		case errors.Is(err, appErr.ErrForbidden):
+			h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
+			writeError(w, "forbidden", http.StatusForbidden)
+		default:
+			h.logger.ErrorContext(r.Context(), "get reservation failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
+			writeError(w, "internal error", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, GetReservationResponse{
+		ID:         res.ID.String(),
+		ActivityID: res.ActivityID,
+		Status:     res.Status,
+		ExpiresAt:  res.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
+		CreatedAt:  res.CreatedAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
+	})
 }

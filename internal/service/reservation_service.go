@@ -13,6 +13,7 @@ import (
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/metrics"
 	"ticket-system/internal/queue"
+	"ticket-system/internal/repository"
 	"ticket-system/internal/retry"
 	"ticket-system/internal/tracing"
 )
@@ -23,6 +24,7 @@ var serviceTracer = tracing.Tracer("ticket-system/service")
 type reservationRepository interface {
 	CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID, ttl time.Duration) (uuid.UUID, error)
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
+	GetReservationByID(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
 }
 
 type ReservationService struct {
@@ -131,6 +133,29 @@ func (s *ReservationService) attemptCreateReservation(
 
 	metrics.ReservationCreateTotal.WithLabelValues("success").Inc()
 	return id, nil
+}
+
+func (s *ReservationService) GetReservation(
+	ctx context.Context,
+	reservationID uuid.UUID,
+	userID uuid.UUID,
+) (*repository.Reservation, error) {
+	ctx, span := serviceTracer.Start(ctx, "ReservationService.GetReservation",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(
+			attribute.String("reservation.id", reservationID.String()),
+			attribute.String("user.id", userID.String()),
+		),
+	)
+	defer span.End()
+
+	res, err := s.reservationRepo.GetReservationByID(ctx, reservationID, userID)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	return res, nil
 }
 
 // ConfirmReservation consumes a reservation lease and creates an order atomically.

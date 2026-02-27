@@ -17,6 +17,15 @@ import (
 
 var repoTracer = tracing.Tracer("ticket-system/repository")
 
+type Reservation struct {
+	ID         uuid.UUID
+	ActivityID int64
+	UserID     uuid.UUID
+	Status     string
+	ExpiresAt  time.Time
+	CreatedAt  time.Time
+}
+
 type ReservationRepo struct {
 	db *sql.DB
 }
@@ -318,6 +327,44 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 		return 0, err
 	}
 	return expiredTotal, nil
+}
+
+func (r *ReservationRepo) GetReservationByID(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*Reservation, error) {
+	ctx, span := repoTracer.Start(ctx, "ReservationRepo.GetReservationByID",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.String("reservation.id", reservationID.String()),
+			attribute.String("user.id", userID.String()),
+		),
+	)
+	defer span.End()
+
+	var res Reservation
+	err := r.db.QueryRowContext(ctx, `
+		SELECT id, activity_id, user_id, status, expires_at, created_at
+		FROM reservations
+		WHERE id = $1
+	`, reservationID).Scan(&res.ID, &res.ActivityID, &res.UserID, &res.Status, &res.ExpiresAt, &res.CreatedAt)
+
+	if err != nil {
+		if err == sql.ErrNoRows {
+			span.RecordError(appErr.ErrReservationNotFound)
+			span.SetStatus(codes.Error, appErr.ErrReservationNotFound.Error())
+			return nil, appErr.ErrReservationNotFound
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+
+	if res.UserID != userID {
+		span.RecordError(appErr.ErrForbidden)
+		span.SetStatus(codes.Error, appErr.ErrForbidden.Error())
+		return nil, appErr.ErrForbidden
+	}
+
+	return &res, nil
 }
 
 // ReconcileCounters corrects active_reservations for any activity where the

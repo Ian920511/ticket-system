@@ -218,6 +218,7 @@ func main() {
 			r.Use(appmiddleware.RequireActive(userRepo))
 			r.Post("/reservations", reservationHandler.CreateReservation)
 			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
+			r.Get("/reservations/{id}", reservationHandler.GetReservation)
 			r.Get("/users/me", userHandler.GetMe)
 		})
 

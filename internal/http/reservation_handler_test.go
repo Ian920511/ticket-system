@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -17,6 +18,7 @@ import (
 	appErr "ticket-system/internal/errors"
 	apphttp "ticket-system/internal/http"
 	httpmw "ticket-system/internal/http/middleware"
+	"ticket-system/internal/repository"
 )
 
 func noopLogger() *slog.Logger {
@@ -26,9 +28,11 @@ func noopLogger() *slog.Logger {
 // ── Mock service ──────────────────────────────────────────────────────────────
 
 type mockReservationService struct {
-	createErr  error
-	createID   uuid.UUID
-	confirmErr error
+	createErr      error
+	createID       uuid.UUID
+	confirmErr     error
+	getReservation *repository.Reservation
+	getErr         error
 }
 
 func (m *mockReservationService) CreateReservation(_ context.Context, _ int64, _ uuid.UUID) (uuid.UUID, error) {
@@ -37,6 +41,10 @@ func (m *mockReservationService) CreateReservation(_ context.Context, _ int64, _
 
 func (m *mockReservationService) ConfirmReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) error {
 	return m.confirmErr
+}
+
+func (m *mockReservationService) GetReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) (*repository.Reservation, error) {
+	return m.getReservation, m.getErr
 }
 
 // withAuthUser injects a dummy AuthenticatedUser into the request context.
@@ -67,6 +75,20 @@ func postConfirmReservation(t *testing.T, id string, svc *mockReservationService
 	r.Post("/reservations/{id}/confirm", handler.ConfirmReservation)
 
 	req := httptest.NewRequest(http.MethodPost, "/reservations/"+id+"/confirm", nil)
+	req = withAuthUser(req)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
+}
+
+func getReservation(t *testing.T, id string, svc *mockReservationService) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewReservationHandler(svc, noopLogger())
+
+	r := chi.NewRouter()
+	r.Get("/reservations/{id}", handler.GetReservation)
+
+	req := httptest.NewRequest(http.MethodGet, "/reservations/"+id, nil)
 	req = withAuthUser(req)
 	rr := httptest.NewRecorder()
 	r.ServeHTTP(rr, req)
@@ -233,6 +255,64 @@ func TestConfirmReservation_Forbidden(t *testing.T) {
 func TestConfirmReservation_InternalError(t *testing.T) {
 	svc := &mockReservationService{confirmErr: appErr.ErrActiveReservationsDrift}
 	rr := postConfirmReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// ── GetReservation ────────────────────────────────────────────────────────────
+
+func TestGetReservation_Success(t *testing.T) {
+	resID := uuid.New()
+	res := &repository.Reservation{
+		ID:         resID,
+		ActivityID: 1,
+		UserID:     uuid.New(),
+		Status:     "active",
+		ExpiresAt:  time.Now().Add(5 * time.Minute),
+		CreatedAt:  time.Now(),
+	}
+	svc := &mockReservationService{getReservation: res}
+	rr := getReservation(t, resID.String(), svc)
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rr.Code)
+	}
+	var resp map[string]any
+	json.NewDecoder(rr.Body).Decode(&resp)
+	if resp["id"] != resID.String() {
+		t.Errorf("unexpected id: %v", resp["id"])
+	}
+	if resp["status"] != "active" {
+		t.Errorf("unexpected status: %v", resp["status"])
+	}
+}
+
+func TestGetReservation_InvalidUUID(t *testing.T) {
+	rr := getReservation(t, "not-a-uuid", &mockReservationService{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestGetReservation_NotFound(t *testing.T) {
+	svc := &mockReservationService{getErr: appErr.ErrReservationNotFound}
+	rr := getReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rr.Code)
+	}
+}
+
+func TestGetReservation_Forbidden(t *testing.T) {
+	svc := &mockReservationService{getErr: appErr.ErrForbidden}
+	rr := getReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rr.Code)
+	}
+}
+
+func TestGetReservation_InternalError(t *testing.T) {
+	svc := &mockReservationService{getErr: appErr.ErrActiveReservationsDrift}
+	rr := getReservation(t, uuid.New().String(), svc)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
 	}
