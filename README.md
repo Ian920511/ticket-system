@@ -1,61 +1,484 @@
 # Ticket Ordering System
 
-This project explores the design and trade-offs of a high-concurrency
-ticket ordering system, focusing on correctness, performance, and
-system stability under extreme load.
+A high-concurrency ticket reservation system built to explore correctness, performance, and system stability under extreme load. Built iteratively using a failure-driven approach — starting from a broken naive implementation and evolving toward a production-grade design.
 
 ---
 
-## Problem
+## Table of Contents
 
-Naive order processing under concurrent requests can lead to ticket
-overselling and unpredictable latency.
+- [System Architecture](#system-architecture)
+- [Tech Stack](#tech-stack)
+- [Quick Start](#quick-start)
+- [API Overview](#api-overview)
+- [Testing](#testing)
+- [Observability](#observability)
+- [Configuration Reference](#configuration-reference)
+- [Engineering Approach](#engineering-approach)
 
 ---
 
-## Approach
+## System Architecture
+
+### Request Flow
+
+```
+Client Request
+     │
+     ▼
+┌─────────────────────────────────────────────────────────┐
+│  Chi Router                                              │
+│                                                         │
+│  Middleware Chain (in order):                           │
+│  1. OTel (trace context)                                │
+│  2. CORS                                                │
+│  3. Request ID                                          │
+│  4. Max Body Size (1 MB)                                │
+│  5. Prometheus Metrics                                  │
+│  6. Structured Logger                                   │
+│  7. RequireAuth → RequireActive → RequireAdmin (route)  │
+└───────────────────┬─────────────────────────────────────┘
+                    │
+                    ▼
+           ┌────────────────┐
+           │  HTTP Handler  │
+           └───────┬────────┘
+                   │
+                   ▼
+           ┌────────────────┐
+           │    Service     │
+           │  (business     │
+           │   logic +      │
+           │   retry)       │
+           └───────┬────────┘
+          ┌────────┴────────┐
+          ▼                 ▼
+  ┌──────────────┐  ┌──────────────┐
+  │ Redis Queue  │  │  Repository  │
+  │  (FIFO gate) │  │   (DB layer) │
+  └──────┬───────┘  └──────┬───────┘
+         │                 │
+         ▼                 ▼
+     ┌───────┐       ┌──────────┐
+     │ Redis │       │ Postgres │
+     └───────┘       └──────────┘
+```
+
+### Reservation Lifecycle
+
+```
+POST /v1/reservations
+        │
+        ▼
+ Enqueue(userID) ──► Redis FIFO list (LPUSH)
+        │                     │
+        │              Dispatcher pops from tail
+        │              (BLMOVE → processing slot)
+        ▼
+ WaitTurn(token) ◄── ready signal (Go channel)
+        │
+        ▼
+ CreateReservation (DB)
+  ├── Lock activity row (FOR UPDATE)
+  ├── Check: total_tickets - confirmed - active > 0
+  ├── Increment active_reservations
+  └── Insert reservation (status=pending, TTL=30s)
+        │
+        ▼
+ 201 {"reservation_id": "uuid"}
+        │
+        │  (user has 30s to confirm)
+        │
+        ▼
+POST /v1/reservations/{id}/confirm
+        │
+        ▼
+ ConfirmReservation (DB transaction)
+  ├── Check status=pending AND expires_at > now()
+  ├── Decrement active_reservations
+  ├── Increment confirmed_tickets
+  ├── Create order record
+  └── Set reservation status=confirmed
+        │
+        ▼
+ 200 {} (ticket secured)
+
+
+Background cleanup (every 5s):
+  expired pending reservations ──► status=expired
+                                   active_reservations decremented
+```
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+|-------|-----------|
+| Language | Go 1.24 |
+| Database | PostgreSQL 16 (goose migrations) |
+| Cache / Queue | Redis 7 |
+| HTTP Router | chi v5 |
+| Auth | JWT (golang-jwt/jwt/v5), bcrypt |
+| Metrics | Prometheus (client_golang) |
+| Tracing | OpenTelemetry v1.40 → Jaeger |
+| API Docs | Swagger / swaggo |
+| Load Testing | k6 (Grafana) |
+| Containerization | Docker + Docker Compose |
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- Docker + Docker Compose
+
+### Start All Services
+
+```bash
+docker compose up -d
+```
+
+This starts: `api` (8080), `postgres` (5432), `redis` (6379), `jaeger` (16686).
+
+### Verify
+
+```bash
+# Liveness
+curl http://localhost:8080/healthz
+
+# Readiness (checks DB + Redis)
+curl http://localhost:8080/readyz
+
+# Metrics
+curl http://localhost:9090/metrics
+```
+
+### Explore the API
+
+Open the Swagger UI in your browser:
+
+```
+http://localhost:8080/swagger/index.html
+```
+
+### Typical Flow
+
+```bash
+# 1. Register
+curl -X POST http://localhost:8080/v1/register \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"user@example.com","password":"secret123"}'
+
+# 2. Login → get JWT token
+TOKEN=$(curl -s -X POST http://localhost:8080/v1/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"user@example.com","password":"secret123"}' | jq -r .token)
+
+# 3. List activities
+curl http://localhost:8080/v1/activities
+
+# 4. Reserve a ticket (activity_id from step 3)
+RES_ID=$(curl -s -X POST http://localhost:8080/v1/reservations \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"activity_id": 1}' | jq -r .reservation_id)
+
+# 5. Confirm within 30s (default TTL)
+curl -X POST http://localhost:8080/v1/reservations/$RES_ID/confirm \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+---
+
+## API Overview
+
+Base path: `/v1`
+Authentication: `Authorization: Bearer <jwt>`
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET | `/healthz` | — | Liveness probe |
+| GET | `/readyz` | — | Readiness probe (DB + Redis) |
+| GET | `/swagger/*` | — | Interactive API docs |
+| POST | `/v1/register` | — | Register new user |
+| POST | `/v1/login` | — | Login, returns JWT |
+| GET | `/v1/activities` | — | List activities (paginated) |
+| GET | `/v1/activities/{id}` | — | Get activity details |
+| POST | `/v1/reservations` | User | Create pending reservation |
+| POST | `/v1/reservations/{id}/confirm` | User | Confirm pending reservation |
+| GET | `/v1/users/me` | User | My profile + reservations + orders |
+| POST | `/v1/activities` | Admin | Create activity |
+| GET | `/v1/admin/users` | Admin | List all users (paginated) |
+| POST | `/v1/users/{id}/ban` | Admin | Ban a user |
+| DELETE | `/v1/users/{id}/ban` | Admin | Unban a user |
+
+### Notable Status Codes
+
+| Code | Meaning |
+|------|---------|
+| 201 | Reservation created successfully |
+| 408 | Queue timeout — try again |
+| 409 | Sold out / duplicate reservation / already purchased |
+| 410 | Reservation expired (confirm window missed) |
+| 429 | Queue full / rate limited |
+
+---
+
+## Testing
+
+### Unit Tests (no database required)
+
+```bash
+# Queue, validator, retry logic
+go test -race ./internal/queue/... ./internal/validator/... ./internal/retry/...
+
+# HTTP handlers (mocked service layer)
+go test -race ./internal/http/...
+```
+
+### Integration Tests (requires PostgreSQL)
+
+Uses the `postgres-test` container (port 5433, in-memory tmpfs for speed):
+
+```bash
+docker compose up -d postgres-test
+
+TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb?sslmode=disable \
+  go test -race ./internal/repository/... ./internal/service/...
+```
+
+### All Tests
+
+```bash
+TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb?sslmode=disable \
+  go test -race ./...
+```
+
+### E2E Tests
+
+Full reservation flow against a running database (register → login → reserve → confirm):
+
+```bash
+TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb?sslmode=disable \
+  go test -race ./e2e/...
+```
+
+### k6 Load Tests
+
+#### Smoke Test — quick sanity check (1 VU, 30s)
+
+Exercises all endpoints: health, activities, register, login, reserve, confirm.
+
+```bash
+docker compose --profile loadtest run --rm k6 run /loadtest/smoke.js
+```
+
+Thresholds: p95 < 500ms, error rate < 1%
+
+#### Load Test — sustained concurrent load (up to 1,333 VUs, 5 min)
+
+Two concurrent scenarios:
+
+| Scenario | VUs | Pattern | Thresholds |
+|----------|-----|---------|------------|
+| `browse` | 1,000 constant | GET /activities + detail | p95 < 300ms |
+| `reservation_flow` | 0→333→0 (ramp) | register → login → reserve → confirm | p95 < 1,000ms |
+
+```bash
+docker compose --profile loadtest run --rm k6 run /loadtest/load.js
+```
+
+Overall error rate threshold: < 5% (409 sold-out responses are excluded).
+
+#### Against a custom host
+
+```bash
+BASE_URL=http://localhost:8080 \
+ADMIN_EMAIL=admin@example.com \
+ADMIN_PASSWORD=adminpass \
+  k6 run loadtest/smoke.js
+```
+
+---
+
+## Observability
+
+### Prometheus Metrics (`http://localhost:9090/metrics`)
+
+Metrics are served on a separate port from the API to prevent scraping from skewing measurements.
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `http_requests_total` | Counter | Total requests by method/path/status |
+| `http_request_duration_seconds` | Histogram | Request latency (buckets: 1ms–5s) |
+| `http_requests_in_flight` | Gauge | Current concurrent requests |
+| `http_rate_limited_requests_total` | Counter | Rate-limited rejections by path |
+| `queue_depth` | Gauge | Tokens currently waiting in queue |
+| `queue_enqueue_total` | Counter | Enqueue results: success/queue_full/closed |
+| `queue_wait_duration_seconds` | Histogram | Time from enqueue to WaitTurn |
+| `reservation_create_total` | Counter | Create outcomes: success/sold_out/timeout/error |
+| `reservation_confirm_total` | Counter | Confirm outcomes: success/expired/sold_out/error |
+| `reservation_expired_total` | Counter | Cumulative expirations from cleanup |
+| `db_connections_open` | Gauge | Open DB connections (polled every 15s) |
+| `db_connections_in_use` | Gauge | In-use DB connections |
+
+Example PromQL queries:
+
+```promql
+# Error rate over last 5 minutes
+rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m])
+
+# p95 reservation latency
+histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{path="/v1/reservations"}[5m]))
+
+# Queue depth trend
+queue_depth
+
+# Sold-out rate
+rate(reservation_create_total{result="sold_out"}[1m])
+```
+
+### Distributed Tracing (Jaeger)
+
+Enable tracing by setting `TRACING_ENABLED=true` in docker-compose or your environment. Jaeger UI is available at `http://localhost:16686`.
+
+Traces cover the full request path: HTTP handler → queue enqueue/wait → repository operations. Log lines include `trace_id` and `span_id` fields for cross-signal correlation.
+
+The queue decorator chain (`RedisQueue → MetricsQueue → TracedQueue`) wraps each queue operation with spans.
+
+### Structured Logging
+
+Logs are JSON by default (`LOG_FORMAT=json`). Each request log includes:
+
+```json
+{
+  "time": "2025-01-01T00:00:00Z",
+  "level": "INFO",
+  "method": "POST",
+  "path": "/v1/reservations",
+  "status": 201,
+  "latency_ms": 12,
+  "user_id": "uuid",
+  "trace_id": "abc123",
+  "span_id": "def456",
+  "request_id": "req-xyz"
+}
+```
+
+Set `LOG_FORMAT=text` for human-readable output during local development.
+
+---
+
+## Configuration Reference
+
+All configuration is via environment variables. Required variables must be set; optional ones fall back to defaults.
+
+### Required
+
+| Variable | Description |
+|----------|-------------|
+| `DATABASE_URL` | PostgreSQL connection string |
+| `REDIS_URL` | Redis `host:port` |
+| `JWT_SECRET` | Secret key for JWT signing |
+
+### Server
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SERVER_ADDR` | `:8080` | API listen address |
+| `SERVER_READ_TIMEOUT` | `30s` | HTTP read timeout |
+| `SERVER_WRITE_TIMEOUT` | `60s` | HTTP write timeout |
+| `SERVER_IDLE_TIMEOUT` | `120s` | HTTP idle timeout |
+| `MAX_BODY_BYTES` | `1048576` | Max request body size (bytes) |
+| `SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown wait |
+
+### Database
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DB_MAX_OPEN_CONNS` | `25` | Max open connections in pool |
+| `DB_MAX_IDLE_CONNS` | `10` | Max idle connections in pool |
+| `DB_CONN_MAX_LIFETIME` | `30m` | Connection max lifetime |
+
+### Queue
+
+The queue is a Redis-backed FIFO gate that serializes concurrent reservation requests. Tune these to control how aggressively traffic is shaped.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `QUEUE_SIZE` | `1000` | Max tokens waiting (returns 429 when full) |
+| `QUEUE_TIMEOUT` | `500ms` | Max time a token waits before 408 timeout |
+
+**Effect of `QUEUE_TIMEOUT`:** Setting this lower reduces tail latency but increases 408 errors under load. Setting it higher allows more requests through but increases P99 latency. See `docs/experiments.md` for measurements.
+
+### Reservation
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RESERVATION_TTL` | `30s` | Time window to confirm a pending reservation |
+| `CLEANUP_INTERVAL` | `5s` | How often expired reservations are cleaned up |
+| `CLEANUP_BATCH_SIZE` | `100` | Rows processed per cleanup tick |
+
+### Rate Limiting
+
+Applied to `POST /v1/register` and `POST /v1/login` per IP. Backed by Redis with Lua-script atomicity.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RATE_LIMIT_ENABLED` | `false` | Enable rate limiting |
+| `RATE_LIMIT_REQUESTS` | `10` | Requests allowed per window |
+| `RATE_LIMIT_WINDOW` | `1m` | Fixed window duration |
+| `RATE_LIMIT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers |
+
+### Auth (JWT)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `JWT_EXPIRY` | `24h` | JWT token lifetime |
+
+### Observability
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `METRICS_ADDR` | `:9090` | Prometheus metrics listen address |
+| `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error` |
+| `LOG_FORMAT` | `json` | Log format: `json` or `text` |
+| `TRACING_ENABLED` | `false` | Enable OpenTelemetry tracing |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `localhost:4317` | Jaeger OTLP/gRPC endpoint |
+| `OTEL_SERVICE_NAME` | `ticket-system` | Service name in traces |
+| `OTEL_SAMPLING_RATIO` | `1.0` | Trace sampling rate (0.0–1.0) |
+
+### CORS
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated allowed origins |
+| `CORS_ALLOWED_METHODS` | `GET,POST,PUT,DELETE,OPTIONS,HEAD,PATCH` | Allowed methods |
+| `CORS_ALLOWED_HEADERS` | `Authorization,Content-Type,X-Request-ID` | Allowed headers |
+| `CORS_MAX_AGE` | `300` | Preflight cache duration (seconds) |
+| `CORS_ALLOW_CREDENTIALS` | `false` | Allow cookies/credentials |
+
+---
+
+## Engineering Approach
 
 The system was built iteratively using a failure-driven approach:
 
-1. **Reproduce Oversell**
-   - Demonstrated overselling under concurrent requests
+1. **Reproduce Oversell** — Demonstrated overselling under concurrent requests with a naive implementation
+2. **Correctness at Database Level** — Pessimistic locking, then optimistic concurrency control using conditional updates
+3. **Performance Measurement** — Benchmarked pessimistic vs optimistic locking; measured throughput and tail latency
+4. **System Boundary: Queue** — Introduced a Redis-backed FIFO gate to regulate traffic; demonstrated significant tail latency reduction
+5. **Final Safety Net** — Enforced a database-level CHECK constraint to guarantee inventory invariants
 
-2. **Correctness at Database Level**
-   - Pessimistic locking to serialize access
-   - Optimistic concurrency control using conditional updates
-
-3. **Performance Measurement**
-   - Benchmarked pessimistic vs optimistic locking
-   - Compared throughput and tail latency
-
-4. **System Boundary: Queue**
-   - Introduced a minimal queue gate to regulate traffic
-   - Demonstrated significant tail latency reduction under high load
-
-5. **Final Safety Net**
-   - Enforced database-level constraint to guarantee inventory invariants
-
----
-
-## Key Learnings
+### Key Learnings
 
 - Correctness must be established before performance optimization
 - Optimistic concurrency scales better under contention
 - Queueing improves system stability by shaping traffic, not increasing capacity
 - Database constraints are essential as a final line of defense
 
----
+### Further Reading
 
-## Tech Stack
-
-- Go
-- PostgreSQL
-- Docker
-- hey (load testing)
-
----
-
-## Documentation
-
-- `docs/decisions.md` — engineering decisions and trade-offs
-- `docs/experiments.md` — reproducible performance experiments
+- [`docs/decisions.md`](docs/decisions.md) — 19 engineering decisions and trade-offs (why each design choice was made)
+- [`docs/experiments.md`](docs/experiments.md) — Reproducible performance experiments with measured results
