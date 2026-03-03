@@ -385,6 +385,133 @@ func TestRedisQueue_CrashRecovery(t *testing.T) {
 	}
 }
 
+// TestRedisQueue_CrashRecovery_MultipleOrphans verifies that all orphaned tokens
+// (not just the first) are cleaned up when multiple are left in the processing list.
+func TestRedisQueue_CrashRecovery_MultipleOrphans(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	ctx := context.Background()
+
+	type orphan struct {
+		token  string
+		userID string
+	}
+	orphans := []orphan{
+		{"orphan-token-1", "user-crash-1"},
+		{"orphan-token-2", "user-crash-2"},
+		{"orphan-token-3", "user-crash-3"},
+	}
+	for _, o := range orphans {
+		rdb.LPush(ctx, "ticket:queue:processing", o.token)
+		rdb.Set(ctx, fmt.Sprintf("ticket:queue:token:%s", o.token), o.userID, 5*time.Minute)
+		rdb.Set(ctx, fmt.Sprintf("ticket:queue:user:%s", o.userID), o.token, 5*time.Minute)
+	}
+
+	q := NewRedisQueue(rdb, 10, 5*time.Second)
+	defer q.Close()
+
+	if n, _ := rdb.LLen(ctx, "ticket:queue:processing").Result(); n != 0 {
+		t.Fatalf("expected processing list empty after recovery, got %d", n)
+	}
+	for _, o := range orphans {
+		if _, err := rdb.Get(ctx, fmt.Sprintf("ticket:queue:token:%s", o.token)).Result(); err != redis.Nil {
+			t.Errorf("expected token key %s deleted, got err=%v", o.token, err)
+		}
+		if _, err := rdb.Get(ctx, fmt.Sprintf("ticket:queue:user:%s", o.userID)).Result(); err != redis.Nil {
+			t.Errorf("expected user key %s deleted, got err=%v", o.userID, err)
+		}
+	}
+}
+
+// TestRedisQueue_CrashRecovery_UserCanReenqueue verifies that after crash recovery
+// frees the dedup slot, the affected user can successfully enqueue and use the queue.
+func TestRedisQueue_CrashRecovery_UserCanReenqueue(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	ctx := context.Background()
+
+	orphanToken := "orphan-token-requeue"
+	orphanUserID := "user-requeue"
+	rdb.LPush(ctx, "ticket:queue:processing", orphanToken)
+	rdb.Set(ctx, fmt.Sprintf("ticket:queue:token:%s", orphanToken), orphanUserID, 5*time.Minute)
+	rdb.Set(ctx, fmt.Sprintf("ticket:queue:user:%s", orphanUserID), orphanToken, 5*time.Minute)
+
+	q := NewRedisQueue(rdb, 10, 5*time.Second)
+	defer q.Close()
+
+	// Dedup slot must be freed: same user can enqueue again without ErrAlreadyInQueue.
+	token, err := q.Enqueue(ctx, orphanUserID)
+	if err != nil {
+		t.Fatalf("expected re-enqueue to succeed, got %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- q.WaitTurn(ctx, token) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitTurn: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitTurn did not return within timeout")
+	}
+	q.Leave(token)
+}
+
+// TestRedisQueue_CrashRecovery_PartialKeys verifies graceful handling when the
+// token reverse-lookup key is missing (crash before Set completed).
+func TestRedisQueue_CrashRecovery_PartialKeys(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	ctx := context.Background()
+
+	// Only inject the processing list entry; omit the token→userID reverse-lookup key.
+	orphanToken := "orphan-token-partial"
+	rdb.LPush(ctx, "ticket:queue:processing", orphanToken)
+
+	// Must not panic.
+	q := NewRedisQueue(rdb, 10, 5*time.Second)
+	defer q.Close()
+
+	if n, _ := rdb.LLen(ctx, "ticket:queue:processing").Result(); n != 0 {
+		t.Fatalf("expected processing list empty after recovery, got %d", n)
+	}
+}
+
+// TestRedisQueue_CrashRecovery_OrphansDoNotBlockCapacity verifies that orphaned
+// tokens in the processing list do not count against maxSize after recovery.
+func TestRedisQueue_CrashRecovery_OrphansDoNotBlockCapacity(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	ctx := context.Background()
+	const maxSize = 2
+
+	// Fill the processing list with orphans equal to maxSize.
+	for i := 0; i < maxSize; i++ {
+		rdb.LPush(ctx, "ticket:queue:processing", fmt.Sprintf("orphan-cap-%d", i))
+	}
+
+	q := NewRedisQueue(rdb, maxSize, 5*time.Second)
+	defer q.Close()
+
+	// After recovery both slots must be available.
+	for i := 0; i < maxSize; i++ {
+		_, err := q.Enqueue(ctx, fmt.Sprintf("user-cap-%d", i))
+		if err != nil {
+			t.Fatalf("enqueue[%d] after recovery: %v (capacity blocked by orphans?)", i, err)
+		}
+	}
+}
+
 // TestRedisQueue_Dedup_ReleasedAfterLeave verifies the dedup slot is freed after Leave,
 // allowing the same user to re-enqueue.
 func TestRedisQueue_Dedup_ReleasedAfterLeave(t *testing.T) {
