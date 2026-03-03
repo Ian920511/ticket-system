@@ -2,12 +2,15 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+
+	appErr "ticket-system/internal/errors"
 )
 
 // writeJSONError writes a JSON error response with the correct Content-Type.
@@ -97,7 +100,11 @@ func RequireActive(checker UserStatusChecker) func(http.Handler) http.Handler {
 			}
 			status, err := checker.GetUserStatus(r.Context(), user.ID)
 			if err != nil {
-				writeJSONError(w, "unauthorized", http.StatusUnauthorized)
+				if errors.Is(err, appErr.ErrUserNotFound) {
+					writeJSONError(w, "unauthorized", http.StatusUnauthorized)
+				} else {
+					writeJSONError(w, "internal server error", http.StatusInternalServerError)
+				}
 				return
 			}
 			if status != "active" {

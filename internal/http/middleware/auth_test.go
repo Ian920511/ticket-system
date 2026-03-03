@@ -12,6 +12,8 @@ import (
 	"github.com/google/uuid"
 
 	"ticket-system/internal/http/middleware"
+
+	appErr "ticket-system/internal/errors"
 )
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -180,13 +182,24 @@ func TestRequireActive_BannedUser(t *testing.T) {
 	}
 }
 
+func TestRequireActive_UserNotFound(t *testing.T) {
+	checker := &mockStatusChecker{err: appErr.ErrUserNotFound}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req = injectUser(req, middleware.AuthenticatedUser{ID: uuid.New(), Email: "gone@example.com", Role: "user"})
+	rr := httptest.NewRecorder()
+	middleware.RequireActive(checker)(okHandler).ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401, got %d", rr.Code)
+	}
+}
+
 func TestRequireActive_DBError(t *testing.T) {
 	checker := &mockStatusChecker{err: errors.New("db down")}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req = injectUser(req, middleware.AuthenticatedUser{ID: uuid.New(), Email: "user@example.com", Role: "user"})
 	rr := httptest.NewRecorder()
 	middleware.RequireActive(checker)(okHandler).ServeHTTP(rr, req)
-	if rr.Code != http.StatusUnauthorized {
-		t.Errorf("expected 401, got %d", rr.Code)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
 	}
 }

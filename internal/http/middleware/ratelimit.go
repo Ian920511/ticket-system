@@ -15,11 +15,11 @@ import (
 )
 
 // atomicIncr atomically increments the request counter for KEYS[1] and sets its
-// TTL (ARGV[1] seconds) on the first call. Returns the post-increment count.
+// TTL (ARGV[1] milliseconds) on the first call. Returns the post-increment count.
 var atomicIncr = redis.NewScript(`
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then
-  redis.call('EXPIRE', KEYS[1], ARGV[1])
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
 end
 return count
 `)
@@ -82,7 +82,7 @@ func (rl *RedisRateLimiter) Allow(ctx context.Context, r *http.Request) (bool, t
 	ip := extractIP(rl.trustProxy, r)
 	key := "ticket:ratelimit:" + ip
 
-	count, err := atomicIncr.Run(ctx, rl.rdb, []string{key}, max(1, int(rl.window.Seconds()))).Int64()
+	count, err := atomicIncr.Run(ctx, rl.rdb, []string{key}, max(int64(1), rl.window.Milliseconds())).Int64()
 	if err != nil {
 		// Redis unavailable: fall back to in-memory limiter for per-instance protection.
 		return rl.fallback.Allow(r)
@@ -95,6 +95,13 @@ func (rl *RedisRateLimiter) Allow(ctx context.Context, r *http.Request) (bool, t
 		return false, ttl
 	}
 	return true, 0
+}
+
+// StartCleanup launches a background goroutine that periodically evicts expired
+// entries from the in-memory fallback map. The goroutine exits when ctx is cancelled.
+// Call this once after constructing a RedisRateLimiter.
+func (rl *RedisRateLimiter) StartCleanup(ctx context.Context, interval time.Duration) {
+	rl.fallback.StartCleanup(ctx, interval)
 }
 
 // Middleware returns a chi-compatible middleware that enforces the rate limit.

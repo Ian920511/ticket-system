@@ -69,7 +69,7 @@ func Load() Config {
 		os.Exit(1)
 	}
 
-	return Config{
+	cfg := Config{
 		DatabaseURL:       dbURL,
 		ServerAddr:        getEnv("SERVER_ADDR", ":8080"),
 		DBMaxOpenConns:    getEnvInt("DB_MAX_OPEN_CONNS", 25),
@@ -110,6 +110,19 @@ func Load() Config {
 		CORSMaxAge:           getEnvInt("CORS_MAX_AGE", 300),
 		CORSAllowCredentials: getEnvBool("CORS_ALLOW_CREDENTIALS", false),
 	}
+
+	if cfg.RateLimitEnabled {
+		if cfg.RateLimitRequests <= 0 {
+			slog.Error("RATE_LIMIT_REQUESTS must be > 0 when rate limiting is enabled", "value", cfg.RateLimitRequests)
+			os.Exit(1)
+		}
+		if cfg.RateLimitWindow <= 0 {
+			slog.Error("RATE_LIMIT_WINDOW must be > 0 when rate limiting is enabled", "value", cfg.RateLimitWindow)
+			os.Exit(1)
+		}
+	}
+
+	return cfg
 }
 
 func getEnv(key, fallback string) string {

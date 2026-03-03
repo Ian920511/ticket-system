@@ -172,6 +172,7 @@ func main() {
 			cfg.RateLimitTrustProxy,
 		)
 		rlMiddleware = rateLimiter.Middleware()
+		rateLimiter.StartCleanup(ctx, 5*time.Minute)
 	}
 
 	// --- Router ---
