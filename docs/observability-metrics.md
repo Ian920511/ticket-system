@@ -49,6 +49,9 @@ curl -s http://localhost:9090/metrics | grep 'http_response_size_bytes'
 
 # 當下正在處理的請求數量（簡單 gauge，無 label）
 curl -s http://localhost:9090/metrics | grep 'http_requests_in_flight'
+
+# 被 rate limiter 拒絕的請求數（按 path 分）
+curl -s http://localhost:9090/metrics | grep 'http_rate_limited_requests_total'
 ```
 
 > **注意**：`path` label 使用 chi 路由 pattern（例如 `/reservations/{id}/confirm`），
@@ -109,6 +112,9 @@ reservation_expired_total 2
 ```bash
 # Cleanup service 每 tick 過期的數量分布
 curl -s http://localhost:9090/metrics | grep 'cleanup_expired_per_run'
+
+# CleanupService 修正 counter drift 的次數
+curl -s http://localhost:9090/metrics | grep 'counter_drift_reconcile_total'
 ```
 
 | Metric | 說明 |
@@ -121,6 +127,7 @@ curl -s http://localhost:9090/metrics | grep 'cleanup_expired_per_run'
 | `reservation_confirm_total{result="expired"}` | 預約已過期（410） |
 | `reservation_expired_total` | Cleanup service 累計過期總數 |
 | `cleanup_expired_per_run` | 每次 cleanup tick 的過期數量分布 |
+| `counter_drift_reconcile_total` | CleanupService 偵測到 counter drift 後自動修正的次數 |
 
 ---
 

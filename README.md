@@ -207,6 +207,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/v1/activities/{id}` | — | Get activity details |
 | POST | `/v1/reservations` | User | Create pending reservation |
 | POST | `/v1/reservations/{id}/confirm` | User | Confirm pending reservation |
+| GET | `/v1/reservations/{id}` | User | Get reservation details |
 | GET | `/v1/users/me` | User | My profile + reservations + orders |
 | POST | `/v1/activities` | Admin | Create activity |
 | GET | `/v1/admin/users` | Admin | List all users (paginated) |
@@ -244,14 +245,14 @@ Uses the `postgres-test` container (port 5433, in-memory tmpfs for speed):
 ```bash
 docker compose up -d postgres-test
 
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb?sslmode=disable \
+TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable \
   go test -race ./internal/repository/... ./internal/service/...
 ```
 
 ### All Tests
 
 ```bash
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb?sslmode=disable \
+TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable \
   go test -race ./...
 ```
 
@@ -260,7 +261,7 @@ TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb?sslmode=disab
 Full reservation flow against a running database (register → login → reserve → confirm):
 
 ```bash
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb?sslmode=disable \
+TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable \
   go test -race ./e2e/...
 ```
 
@@ -320,6 +321,7 @@ Metrics are served on a separate port from the API to prevent scraping from skew
 | `reservation_create_total` | Counter | Create outcomes: success/sold_out/timeout/error |
 | `reservation_confirm_total` | Counter | Confirm outcomes: success/expired/sold_out/error |
 | `reservation_expired_total` | Counter | Cumulative expirations from cleanup |
+| `counter_drift_reconcile_total` | Counter | Activity counter corrections by cleanup service |
 | `db_connections_open` | Gauge | Open DB connections (polled every 15s) |
 | `db_connections_in_use` | Gauge | In-use DB connections |
 
@@ -393,6 +395,12 @@ All configuration is via environment variables. Required variables must be set; 
 | `MAX_BODY_BYTES` | `1048576` | Max request body size (bytes) |
 | `SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown wait |
 
+### Seeding
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SEED_ENABLED` | `false` | Auto-seed demo data on startup (enabled by default in docker-compose) |
+
 ### Database
 
 | Variable | Default | Description |
@@ -422,7 +430,7 @@ The queue is a Redis-backed FIFO gate that serializes concurrent reservation req
 
 ### Rate Limiting
 
-Applied to `POST /v1/register` and `POST /v1/login` per IP. Backed by Redis with Lua-script atomicity.
+Applied per IP to `POST /v1/register`, `POST /v1/login`, `POST /v1/reservations`, and `GET /v1/users/me`. Backed by Redis with Lua-script atomicity.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
