@@ -1,0 +1,300 @@
+package service
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	_ "github.com/lib/pq"
+	"ticket-system/internal/repository"
+)
+
+// testDB is nil when TEST_DATABASE_URL is not set; integration tests skip in that case.
+var testDB *sql.DB
+
+func TestMain(m *testing.M) {
+	if dsn := os.Getenv("TEST_DATABASE_URL"); dsn != "" {
+		db, err := sql.Open("postgres", dsn)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "open DB: %v\n", err)
+			os.Exit(1)
+		}
+		if err = db.Ping(); err != nil {
+			fmt.Fprintf(os.Stderr, "ping DB: %v\n", err)
+			os.Exit(1)
+		}
+		testDB = db
+	}
+	code := m.Run()
+	if testDB != nil {
+		testDB.Close()
+	}
+	os.Exit(code)
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+func skipIfNoDB(t *testing.T) {
+	t.Helper()
+	if testDB == nil {
+		t.Skip("TEST_DATABASE_URL not set — skipping integration test")
+	}
+}
+
+func truncateAllSvc(t *testing.T) {
+	t.Helper()
+	_, err := testDB.Exec("TRUNCATE orders, reservations, activities, users RESTART IDENTITY CASCADE")
+	if err != nil {
+		t.Fatalf("truncateAll: %v", err)
+	}
+}
+
+func insertActivitySvc(t *testing.T, totalTickets int) int64 {
+	t.Helper()
+	var id int64
+	err := testDB.QueryRow(
+		`INSERT INTO activities (name, total_tickets) VALUES ($1, $2) RETURNING id`,
+		fmt.Sprintf("act-%d", time.Now().UnixNano()), totalTickets,
+	).Scan(&id)
+	if err != nil {
+		t.Fatalf("insertActivity: %v", err)
+	}
+	return id
+}
+
+func insertUserSvc(t *testing.T) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	_, err := testDB.Exec(
+		`INSERT INTO users (id, email, password) VALUES ($1, $2, 'hashed')`,
+		id, fmt.Sprintf("user-%s@test.com", id.String()),
+	)
+	if err != nil {
+		t.Fatalf("insertUser: %v", err)
+	}
+	return id
+}
+
+func getReservationStatus(t *testing.T, id uuid.UUID) string {
+	t.Helper()
+	var status string
+	err := testDB.QueryRow(`SELECT status FROM reservations WHERE id = $1`, id).Scan(&status)
+	if err != nil {
+		t.Fatalf("getReservationStatus(%s): %v", id, err)
+	}
+	return status
+}
+
+func getActiveCount(t *testing.T, actID int64) int {
+	t.Helper()
+	var count int
+	err := testDB.QueryRow(`SELECT active_reservations FROM activities WHERE id = $1`, actID).Scan(&count)
+	if err != nil {
+		t.Fatalf("getActiveCount(%d): %v", actID, err)
+	}
+	return count
+}
+
+func newCleanupSvcDB(repo *repository.ReservationRepo, batchSize int) *CleanupService {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return NewCleanupService(repo, time.Hour, batchSize, logger)
+}
+
+// ── Integration tests ─────────────────────────────────────────────────────────
+
+// TestCleanupServiceRealDB_NothingToExpire verifies runOnce is a no-op when
+// there are no expired reservations.
+func TestCleanupServiceRealDB_NothingToExpire(t *testing.T) {
+	skipIfNoDB(t)
+	truncateAllSvc(t)
+	ctx := context.Background()
+	repo := repository.NewReservationRepo(testDB)
+	svc := newCleanupSvcDB(repo, 10)
+
+	actID := insertActivitySvc(t, 5)
+	userID := insertUserSvc(t)
+	resID, err := repo.CreateReservation(ctx, actID, userID, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	svc.runOnce(ctx)
+
+	if got := getReservationStatus(t, resID); got != "active" {
+		t.Errorf("reservation status = %q, want %q", got, "active")
+	}
+	if got := getActiveCount(t, actID); got != 1 {
+		t.Errorf("active_reservations = %d, want 1", got)
+	}
+}
+
+// TestCleanupServiceRealDB_ExpiresActiveReservations verifies that expired
+// active reservations are transitioned to "expired" and the counter is
+// decremented, while non-expired reservations are left untouched.
+func TestCleanupServiceRealDB_ExpiresActiveReservations(t *testing.T) {
+	skipIfNoDB(t)
+	truncateAllSvc(t)
+	ctx := context.Background()
+	repo := repository.NewReservationRepo(testDB)
+	svc := newCleanupSvcDB(repo, 10)
+
+	actID := insertActivitySvc(t, 5)
+
+	// 3 reservations that are already expired (negative TTL).
+	var expiredIDs [3]uuid.UUID
+	for i := range expiredIDs {
+		id, err := repo.CreateReservation(ctx, actID, insertUserSvc(t), -1*time.Second)
+		if err != nil {
+			t.Fatalf("CreateReservation expired[%d]: %v", i, err)
+		}
+		expiredIDs[i] = id
+	}
+
+	// 1 non-expired reservation that must survive the cleanup.
+	activeID, err := repo.CreateReservation(ctx, actID, insertUserSvc(t), 24*time.Hour)
+	if err != nil {
+		t.Fatalf("CreateReservation active: %v", err)
+	}
+
+	svc.runOnce(ctx)
+
+	for i, id := range expiredIDs {
+		if got := getReservationStatus(t, id); got != "expired" {
+			t.Errorf("expired[%d] status = %q, want %q", i, got, "expired")
+		}
+	}
+	if got := getReservationStatus(t, activeID); got != "active" {
+		t.Errorf("active reservation status = %q, want %q", got, "active")
+	}
+	if got := getActiveCount(t, actID); got != 1 {
+		t.Errorf("active_reservations = %d, want 1", got)
+	}
+}
+
+// TestCleanupServiceRealDB_SkipsConfirmedReservations verifies that confirmed
+// reservations are never touched, even when their expires_at is in the past.
+func TestCleanupServiceRealDB_SkipsConfirmedReservations(t *testing.T) {
+	skipIfNoDB(t)
+	truncateAllSvc(t)
+	ctx := context.Background()
+	repo := repository.NewReservationRepo(testDB)
+	svc := newCleanupSvcDB(repo, 10)
+
+	actID := insertActivitySvc(t, 5)
+
+	// Insert a confirmed reservation directly via SQL (bypasses business logic).
+	confirmedID := uuid.New()
+	_, err := testDB.Exec(`
+		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, 'confirmed', now() - interval '1 hour')
+	`, confirmedID, actID, insertUserSvc(t))
+	if err != nil {
+		t.Fatalf("insert confirmed reservation: %v", err)
+	}
+
+	// 1 expired active reservation — this one should be cleaned up.
+	expiredID, err := repo.CreateReservation(ctx, actID, insertUserSvc(t), -1*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation expired: %v", err)
+	}
+
+	svc.runOnce(ctx)
+
+	if got := getReservationStatus(t, confirmedID); got != "confirmed" {
+		t.Errorf("confirmed reservation status = %q, want %q", got, "confirmed")
+	}
+	if got := getReservationStatus(t, expiredID); got != "expired" {
+		t.Errorf("expired reservation status = %q, want %q", got, "expired")
+	}
+}
+
+// TestCleanupServiceRealDB_MultipleActivities verifies that counters are
+// decremented independently for each activity.
+func TestCleanupServiceRealDB_MultipleActivities(t *testing.T) {
+	skipIfNoDB(t)
+	truncateAllSvc(t)
+	ctx := context.Background()
+	repo := repository.NewReservationRepo(testDB)
+	svc := newCleanupSvcDB(repo, 10)
+
+	act1 := insertActivitySvc(t, 3)
+	act2 := insertActivitySvc(t, 3)
+
+	var act1IDs [2]uuid.UUID
+	for i := range act1IDs {
+		id, err := repo.CreateReservation(ctx, act1, insertUserSvc(t), -1*time.Second)
+		if err != nil {
+			t.Fatalf("CreateReservation act1[%d]: %v", i, err)
+		}
+		act1IDs[i] = id
+	}
+
+	act2ID, err := repo.CreateReservation(ctx, act2, insertUserSvc(t), -1*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation act2: %v", err)
+	}
+
+	svc.runOnce(ctx)
+
+	for i, id := range act1IDs {
+		if got := getReservationStatus(t, id); got != "expired" {
+			t.Errorf("act1[%d] status = %q, want %q", i, got, "expired")
+		}
+	}
+	if got := getReservationStatus(t, act2ID); got != "expired" {
+		t.Errorf("act2 reservation status = %q, want %q", got, "expired")
+	}
+	if got := getActiveCount(t, act1); got != 0 {
+		t.Errorf("act1 active_reservations = %d, want 0", got)
+	}
+	if got := getActiveCount(t, act2); got != 0 {
+		t.Errorf("act2 active_reservations = %d, want 0", got)
+	}
+}
+
+// TestCleanupServiceRealDB_DriftReconcile verifies that when the
+// active_reservations counter is lower than expected, runOnce detects the drift,
+// calls ReconcileCounters, and successfully expires the reservations on retry.
+func TestCleanupServiceRealDB_DriftReconcile(t *testing.T) {
+	skipIfNoDB(t)
+	truncateAllSvc(t)
+	ctx := context.Background()
+	repo := repository.NewReservationRepo(testDB)
+	svc := newCleanupSvcDB(repo, 10)
+
+	actID := insertActivitySvc(t, 5)
+
+	// Create 2 expired reservations → active_reservations = 2.
+	var resIDs [2]uuid.UUID
+	for i := range resIDs {
+		id, err := repo.CreateReservation(ctx, actID, insertUserSvc(t), -1*time.Second)
+		if err != nil {
+			t.Fatalf("CreateReservation[%d]: %v", i, err)
+		}
+		resIDs[i] = id
+	}
+
+	// Corrupt the counter to 1 (actual is 2) to force drift detection.
+	// ExpireReservationsBatch will try to decrement by 2, fail (1 < 2),
+	// return ErrActiveReservationsDrift, and trigger ReconcileCounters.
+	if _, err := testDB.Exec(`UPDATE activities SET active_reservations = 1 WHERE id = $1`, actID); err != nil {
+		t.Fatalf("corrupt counter: %v", err)
+	}
+
+	svc.runOnce(ctx)
+
+	for i, id := range resIDs {
+		if got := getReservationStatus(t, id); got != "expired" {
+			t.Errorf("res[%d] status = %q, want %q", i, got, "expired")
+		}
+	}
+	if got := getActiveCount(t, actID); got != 0 {
+		t.Errorf("active_reservations = %d, want 0", got)
+	}
+}
