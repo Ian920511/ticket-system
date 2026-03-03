@@ -217,10 +217,15 @@ func main() {
 		r.Group(func(r chi.Router) {
 			r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
 			r.Use(appmiddleware.RequireActive(userRepo))
-			r.Post("/reservations", reservationHandler.CreateReservation)
+			if rlMiddleware != nil {
+				r.With(rlMiddleware).Post("/reservations", reservationHandler.CreateReservation)
+				r.With(rlMiddleware).Get("/users/me", userHandler.GetMe)
+			} else {
+				r.Post("/reservations", reservationHandler.CreateReservation)
+				r.Get("/users/me", userHandler.GetMe)
+			}
 			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 			r.Get("/reservations/{id}", reservationHandler.GetReservation)
-			r.Get("/users/me", userHandler.GetMe)
 		})
 
 		// Admin-only routes
