@@ -1,0 +1,96 @@
+// seed inserts development seed data into the ticket-system database.
+// It is idempotent: re-running is safe (ON CONFLICT / WHERE NOT EXISTS).
+//
+// Required env var:
+//
+//	DATABASE_URL - PostgreSQL connection URL
+package main
+
+import (
+	"context"
+	"database/sql"
+	"log"
+	"os"
+
+	"github.com/google/uuid"
+	_ "github.com/lib/pq"
+	"golang.org/x/crypto/bcrypt"
+)
+
+type seedUser struct {
+	email    string
+	password string
+	role     string
+	status   string
+}
+
+type seedActivity struct {
+	name         string
+	totalTickets int
+}
+
+func main() {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		log.Fatal("DATABASE_URL env var is required")
+	}
+
+	db, err := sql.Open("postgres", dbURL)
+	if err != nil {
+		log.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+
+	if err := db.Ping(); err != nil {
+		log.Fatalf("db.Ping: %v", err)
+	}
+
+	ctx := context.Background()
+
+	users := []seedUser{
+		{"admin@ticket.test", "Admin123!", "admin", "active"},
+		{"user1@ticket.test", "User123!", "user", "active"},
+		{"user2@ticket.test", "User123!", "user", "active"},
+		{"user3@ticket.test", "User123!", "user", "active"},
+		{"banned@ticket.test", "User123!", "user", "banned"},
+	}
+
+	for _, u := range users {
+		hash, err := bcrypt.GenerateFromPassword([]byte(u.password), bcrypt.DefaultCost)
+		if err != nil {
+			log.Fatalf("bcrypt for %s: %v", u.email, err)
+		}
+		_, err = db.ExecContext(ctx,
+			`INSERT INTO users (id, email, password, role, status)
+			 VALUES ($1, $2, $3, $4, $5)
+			 ON CONFLICT (email) DO NOTHING`,
+			uuid.New(), u.email, string(hash), u.role, u.status,
+		)
+		if err != nil {
+			log.Fatalf("insert user %s: %v", u.email, err)
+		}
+		log.Printf("user ready: %s (%s)", u.email, u.role)
+	}
+
+	activities := []seedActivity{
+		{"Taylor Swift 演唱會", 200},
+		{"跨年煙火秀", 500},
+		{"限量試玩展", 50},
+		{"小型音樂會", 10},
+	}
+
+	for _, a := range activities {
+		_, err = db.ExecContext(ctx,
+			`INSERT INTO activities (name, total_tickets)
+			 SELECT $1, $2
+			 WHERE NOT EXISTS (SELECT 1 FROM activities WHERE name = $1)`,
+			a.name, a.totalTickets,
+		)
+		if err != nil {
+			log.Fatalf("insert activity %q: %v", a.name, err)
+		}
+		log.Printf("activity ready: %s (%d tickets)", a.name, a.totalTickets)
+	}
+
+	log.Println("seed completed")
+}

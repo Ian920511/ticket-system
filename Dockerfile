@@ -10,6 +10,8 @@ RUN go mod download
 COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/server ./cmd/api
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/seed ./cmd/seed
+RUN go install github.com/pressly/goose/v3/cmd/goose@latest && cp $GOPATH/bin/goose /app/goose
 
 # ---- Run stage ----
 FROM alpine:3.21
@@ -21,7 +23,12 @@ RUN apk --no-cache add ca-certificates tzdata
 WORKDIR /app
 
 COPY --from=builder /app/server .
+COPY --from=builder /app/seed .
+COPY --from=builder /app/goose .
+COPY --from=builder /app/migrations ./migrations
+COPY scripts/docker-entrypoint.sh ./entrypoint.sh
+RUN chmod +x ./entrypoint.sh
 
 EXPOSE 8080
 
-ENTRYPOINT ["./server"]
+ENTRYPOINT ["./entrypoint.sh"]

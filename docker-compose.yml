@@ -19,6 +19,7 @@ services:
       JWT_SECRET: "${JWT_SECRET}"
       JWT_EXPIRY: "${JWT_EXPIRY:-24h}"
       RATE_LIMIT_ENABLED: "${RATE_LIMIT_ENABLED:-true}"
+      SEED_ENABLED: "${SEED_ENABLED:-true}"
     ports:
       - "8080:8080"
     restart: unless-stopped
@@ -45,6 +46,18 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+
+  migrate-test:
+    build: .
+    container_name: ticket-migrate-test
+    entrypoint: ["/app/goose", "-dir", "/app/migrations", "up"]
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: "postgres://${POSTGRES_USER:-ticket}:${POSTGRES_PASSWORD}@postgres-test:5432/ticketdb_test?sslmode=disable"
+    restart: "no"
 
   postgres-test:
     image: postgres:16
