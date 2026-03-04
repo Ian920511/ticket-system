@@ -19,6 +19,7 @@ type Config struct {
 	ReservationTTL    time.Duration
 	CleanupInterval   time.Duration
 	CleanupBatchSize  int
+	CleanupRunTimeout time.Duration
 	ShutdownTimeout   time.Duration
 	LogLevel          string
 	LogFormat         string
@@ -80,6 +81,7 @@ func Load() Config {
 		ReservationTTL:    getEnvDuration("RESERVATION_TTL", 30*time.Second),
 		CleanupInterval:   getEnvDuration("CLEANUP_INTERVAL", 5*time.Second),
 		CleanupBatchSize:  getEnvInt("CLEANUP_BATCH_SIZE", 100),
+		CleanupRunTimeout: getEnvDuration("CLEANUP_RUN_TIMEOUT", 4*time.Second),
 		ShutdownTimeout:   getEnvDuration("SHUTDOWN_TIMEOUT", 10*time.Second),
 		LogLevel:          getEnv("LOG_LEVEL", "info"),
 		LogFormat:         getEnv("LOG_FORMAT", "json"),

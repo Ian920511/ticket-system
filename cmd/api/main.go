@@ -149,6 +149,7 @@ func main() {
 		reservationRepo,
 		cfg.CleanupInterval,
 		cfg.CleanupBatchSize,
+		cfg.CleanupRunTimeout,
 		logger,
 	)
 	go cleanupService.Run(ctx)

@@ -21,6 +21,7 @@ type CleanupService struct {
 	interval          time.Duration
 	batchSize         int
 	maxBatchesPerTick int
+	runTimeout        time.Duration
 	logger            *slog.Logger
 }
 
@@ -28,6 +29,7 @@ func NewCleanupService(
 	repo cleanupRepository,
 	interval time.Duration,
 	batchSize int,
+	runTimeout time.Duration,
 	logger *slog.Logger,
 ) *CleanupService {
 	return &CleanupService{
@@ -35,6 +37,7 @@ func NewCleanupService(
 		interval:          interval,
 		batchSize:         batchSize,
 		maxBatchesPerTick: 10,
+		runTimeout:        runTimeout,
 		logger:            logger.With("component", "cleanup"),
 	}
 }
@@ -52,7 +55,12 @@ func (s *CleanupService) Run(ctx context.Context) {
 			return
 
 		case <-ticker.C:
-			s.runOnce(ctx)
+			tickCtx, cancel := context.WithTimeout(ctx, s.runTimeout)
+			s.runOnce(tickCtx)
+			if errors.Is(tickCtx.Err(), context.DeadlineExceeded) {
+				s.logger.WarnContext(ctx, "cleanup tick timed out", "timeout", s.runTimeout)
+			}
+			cancel()
 		}
 	}
 }

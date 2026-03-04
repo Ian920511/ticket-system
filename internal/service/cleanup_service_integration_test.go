@@ -103,7 +103,7 @@ func getActiveCount(t *testing.T, actID int64) int {
 
 func newCleanupSvcDB(repo *repository.ReservationRepo, batchSize int) *CleanupService {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewCleanupService(repo, time.Hour, batchSize, logger)
+	return NewCleanupService(repo, time.Hour, batchSize, 30*time.Second, logger)
 }
 
 // ── Integration tests ─────────────────────────────────────────────────────────

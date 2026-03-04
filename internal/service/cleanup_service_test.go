@@ -46,7 +46,7 @@ func (m *mockCleanupRepo) ReconcileCounters(_ context.Context) (int64, error) {
 
 func newCleanupSvc(repo *mockCleanupRepo, batchSize int) *CleanupService {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewCleanupService(repo, time.Hour, batchSize, logger)
+	return NewCleanupService(repo, time.Hour, batchSize, 30*time.Second, logger)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -151,5 +151,35 @@ func TestCleanupRunOnce_DriftReconcileOnlyOnce(t *testing.T) {
 	}
 	if repo.callCount != 2 {
 		t.Errorf("expected 2 ExpireReservationsBatch calls, got %d", repo.callCount)
+	}
+}
+
+// blockingRepo blocks ExpireReservationsBatch until ctx is cancelled.
+type blockingRepo struct{}
+
+func (b *blockingRepo) ExpireReservationsBatch(ctx context.Context, _ int) (int64, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (b *blockingRepo) ReconcileCounters(_ context.Context) (int64, error) {
+	return 0, nil
+}
+
+func TestCleanupRunOnce_RespectsContextTimeout(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := NewCleanupService(&blockingRepo{}, time.Hour, 10, 50*time.Millisecond, logger)
+
+	tickCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	svc.runOnce(tickCtx)
+
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Errorf("runOnce blocked for %v, expected to return within ~50ms", elapsed)
+	}
+	if !errors.Is(tickCtx.Err(), context.DeadlineExceeded) {
+		t.Errorf("expected DeadlineExceeded, got %v", tickCtx.Err())
 	}
 }
