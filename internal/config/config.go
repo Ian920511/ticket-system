@@ -69,6 +69,10 @@ func Load() Config {
 		slog.Error("JWT_SECRET is not set")
 		os.Exit(1)
 	}
+	if len(jwtSecret) < 32 {
+		slog.Error("JWT_SECRET must be at least 32 characters", "length", len(jwtSecret))
+		os.Exit(1)
+	}
 
 	cfg := Config{
 		DatabaseURL:       dbURL,
