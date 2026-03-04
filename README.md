@@ -249,6 +249,12 @@ go test -race ./internal/queue/... ./internal/validator/... ./internal/retry/...
 go test -race ./internal/http/...
 ```
 
+### Queue Integration Tests (requires running Redis)
+
+```bash
+TEST_REDIS_URL=localhost:6379 go test -race ./internal/queue/...
+```
+
 ### Integration Tests (requires PostgreSQL)
 
 Uses the `postgres-test` container (port 5433, in-memory tmpfs for speed):
@@ -334,8 +340,13 @@ Metrics are served on a separate port from the API to prevent scraping from skew
 | `reservation_cancel_total` | Counter | Cancel outcomes: success/already_confirmed/expired/error |
 | `reservation_expired_total` | Counter | Cumulative expirations from cleanup |
 | `counter_drift_reconcile_total` | Counter | Activity counter corrections by cleanup service |
+| `http_response_size_bytes` | Histogram | HTTP response body size in bytes |
+| `cleanup_expired_per_run` | Histogram | Reservations expired per cleanup tick |
 | `db_connections_open` | Gauge | Open DB connections (polled every 15s) |
 | `db_connections_in_use` | Gauge | In-use DB connections |
+| `db_connections_idle` | Gauge | Idle DB connections |
+| `db_connections_waited_total` | Counter | Times a connection was waited for |
+| `db_connection_wait_duration_seconds_total` | Gauge | Cumulative wait time for DB connections (seconds) |
 
 Example PromQL queries:
 
@@ -409,9 +420,14 @@ All configuration is via environment variables. Required variables must be set; 
 
 ### Seeding
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `SEED_ENABLED` | `false` | Auto-seed demo data on startup (enabled by default in docker-compose) |
+Run the seed binary manually to insert demo users and activities (idempotent):
+
+```bash
+DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable \
+  go run ./cmd/seed/
+```
+
+This creates: `admin@ticket.test` (admin), `user1-3@ticket.test` (users), `banned@ticket.test` (banned), and 4 sample activities.
 
 ### Database
 
@@ -439,6 +455,7 @@ The queue is a Redis-backed FIFO gate that serializes concurrent reservation req
 | `RESERVATION_TTL` | `30s` | Time window to confirm a pending reservation |
 | `CLEANUP_INTERVAL` | `5s` | How often expired reservations are cleaned up |
 | `CLEANUP_BATCH_SIZE` | `100` | Rows processed per cleanup tick |
+| `CLEANUP_RUN_TIMEOUT` | `4s` | Per-tick context timeout for the cleanup loop |
 
 ### Rate Limiting
 
