@@ -238,6 +238,7 @@ func main() {
 			r.Use(appmiddleware.RequireActive(userRepo))
 			r.Use(appmiddleware.RequireAdmin)
 			r.Post("/activities", activityHandler.CreateActivity)
+			r.Put("/activities/{id}", activityHandler.UpdateActivity)
 			r.Get("/admin/users", userHandler.ListUsers)
 			r.Post("/users/{id}/ban", userHandler.BanUser)
 			r.Delete("/users/{id}/ban", userHandler.UnbanUser)

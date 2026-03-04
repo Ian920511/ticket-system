@@ -219,6 +219,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/v1/users/me` | User | My profile + reservations + orders |
 | GET | `/v1/orders` | User | My orders (paginated) |
 | POST | `/v1/activities` | Admin | Create activity |
+| PUT | `/v1/activities/{id}` | Admin | Update activity (name, total_tickets) |
 | GET | `/v1/admin/users` | Admin | List all users (paginated) |
 | POST | `/v1/users/{id}/ban` | Admin | Ban a user |
 | DELETE | `/v1/users/{id}/ban` | Admin | Unban a user |

@@ -13,7 +13,8 @@ var (
 	ErrReservationAlreadyConfirmed = errors.New("reservation already confirmed")
 	ErrReservationCancelled        = errors.New("reservation already cancelled")
 	ErrActiveReservationsDrift = errors.New("active reservations drift detected during batch expire")
-	ErrActivityNotFound        = errors.New("activity not found")
+	ErrActivityNotFound             = errors.New("activity not found")
+	ErrActivityCapacityViolation    = errors.New("total_tickets cannot be less than confirmed + active reservations")
 
 	ErrEmailTaken         = errors.New("email already taken")
 	ErrInvalidCredentials = errors.New("invalid credentials")

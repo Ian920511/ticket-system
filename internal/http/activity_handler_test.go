@@ -27,6 +27,8 @@ type mockActivityRepository struct {
 	listErr        error
 	listActivities []*repository.Activity
 	listTotal      int
+	updateErr      error
+	updateActivity *repository.Activity
 }
 
 func (m *mockActivityRepository) CreateActivity(_ context.Context, _ string, _ int) (*repository.Activity, error) {
@@ -42,6 +44,10 @@ func (m *mockActivityRepository) ListActivities(_ context.Context, _, _ int) ([]
 		return nil, 0, m.listErr
 	}
 	return m.listActivities, m.listTotal, nil
+}
+
+func (m *mockActivityRepository) UpdateActivity(_ context.Context, _ int64, _ string, _ int) (*repository.Activity, error) {
+	return m.updateActivity, m.updateErr
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -289,6 +295,99 @@ func TestListActivities_EmptyList(t *testing.T) {
 func TestListActivities_InternalError(t *testing.T) {
 	repo := &mockActivityRepository{listErr: errors.New("db error")}
 	rr := listActivities(t, "", repo)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// ── UpdateActivity ────────────────────────────────────────────────────────────
+
+func putUpdateActivity(t *testing.T, id string, body string, repo *mockActivityRepository) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewActivityHandler(repo, noopLogger())
+	r := chi.NewRouter()
+	r.Put("/activities/{id}", handler.UpdateActivity)
+	req := httptest.NewRequest(http.MethodPut, "/activities/"+id, bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestUpdateActivity_Success(t *testing.T) {
+	activity := &repository.Activity{
+		ID:               1,
+		Name:             "Updated Concert",
+		TotalTickets:     200,
+		AvailableTickets: 200,
+	}
+	repo := &mockActivityRepository{updateActivity: activity}
+
+	rr := putUpdateActivity(t, "1", `{"name":"Updated Concert","total_tickets":200}`, repo)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rr.Code)
+	}
+
+	var resp repository.Activity
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Name != activity.Name {
+		t.Errorf("expected name %q, got %q", activity.Name, resp.Name)
+	}
+	if resp.TotalTickets != activity.TotalTickets {
+		t.Errorf("expected total_tickets %d, got %d", activity.TotalTickets, resp.TotalTickets)
+	}
+}
+
+func TestUpdateActivity_InvalidID(t *testing.T) {
+	rr := putUpdateActivity(t, "abc", `{"name":"Concert","total_tickets":100}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUpdateActivity_ZeroID(t *testing.T) {
+	rr := putUpdateActivity(t, "0", `{"name":"Concert","total_tickets":100}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUpdateActivity_EmptyName(t *testing.T) {
+	rr := putUpdateActivity(t, "1", `{"name":"","total_tickets":100}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUpdateActivity_ZeroTotalTickets(t *testing.T) {
+	rr := putUpdateActivity(t, "1", `{"name":"Concert","total_tickets":0}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUpdateActivity_NotFound(t *testing.T) {
+	repo := &mockActivityRepository{updateErr: appErr.ErrActivityNotFound}
+	rr := putUpdateActivity(t, "99", `{"name":"Concert","total_tickets":100}`, repo)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rr.Code)
+	}
+}
+
+func TestUpdateActivity_CapacityViolation(t *testing.T) {
+	repo := &mockActivityRepository{updateErr: appErr.ErrActivityCapacityViolation}
+	rr := putUpdateActivity(t, "1", `{"name":"Concert","total_tickets":1}`, repo)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("expected 409, got %d", rr.Code)
+	}
+}
+
+func TestUpdateActivity_InternalError(t *testing.T) {
+	repo := &mockActivityRepository{updateErr: errors.New("db error")}
+	rr := putUpdateActivity(t, "1", `{"name":"Concert","total_tickets":100}`, repo)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
 	}

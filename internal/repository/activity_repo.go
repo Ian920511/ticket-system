@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 
+	"github.com/lib/pq"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
@@ -46,6 +47,42 @@ func (r *ActivityRepo) CreateActivity(ctx context.Context, name string, totalTic
 		RETURNING id, name, total_tickets, confirmed_tickets, active_reservations
 	`, name, totalTickets).Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations)
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	a.AvailableTickets = a.TotalTickets - a.ConfirmedTickets - a.ActiveReservations
+	return &a, nil
+}
+
+func (r *ActivityRepo) UpdateActivity(ctx context.Context, id int64, name string, totalTickets int) (*Activity, error) {
+	ctx, span := activityTracer.Start(ctx, "ActivityRepo.UpdateActivity",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.Int64("activity.id", id),
+		),
+	)
+	defer span.End()
+
+	var a Activity
+	err := r.db.QueryRowContext(ctx, `
+		UPDATE activities
+		SET name = $2, total_tickets = $3
+		WHERE id = $1
+		RETURNING id, name, total_tickets, confirmed_tickets, active_reservations
+	`, id, name, totalTickets).Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			span.RecordError(appErr.ErrActivityNotFound)
+			span.SetStatus(codes.Error, appErr.ErrActivityNotFound.Error())
+			return nil, appErr.ErrActivityNotFound
+		}
+		if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23514" {
+			span.RecordError(appErr.ErrActivityCapacityViolation)
+			span.SetStatus(codes.Error, appErr.ErrActivityCapacityViolation.Error())
+			return nil, appErr.ErrActivityCapacityViolation
+		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err

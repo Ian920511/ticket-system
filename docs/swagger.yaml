@@ -160,6 +160,16 @@ definitions:
         example: 550e8400-e29b-41d4-a716-446655440000
         type: string
     type: object
+  http.UpdateActivityRequest:
+    properties:
+      name:
+        example: Concert Night
+        maxLength: 255
+        type: string
+      total_tickets:
+        example: 100
+        type: integer
+    type: object
   repository.Activity:
     properties:
       active_reservations:
@@ -294,6 +304,63 @@ paths:
           schema:
             $ref: '#/definitions/http.ErrorResponse'
       summary: Get activity
+      tags:
+      - activities
+    put:
+      consumes:
+      - application/json
+      description: Update an activity's name and total_tickets. Admin only.
+      parameters:
+      - description: Activity ID
+        example: 1
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: Updated activity details
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.UpdateActivityRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/repository.Activity'
+        "400":
+          description: Invalid request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden - admin only
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Activity not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: total_tickets below current capacity
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update activity
       tags:
       - activities
   /admin/users:
