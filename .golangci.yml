@@ -1,0 +1,18 @@
+version: "2"
+
+linters:
+  enable:
+    - errcheck      # unchecked errors
+    - govet         # suspicious constructs
+    - staticcheck   # advanced static analysis
+    - gosimple      # simplification opportunities
+    - unused        # unused code
+    - gosec         # security issues
+    - gofmt         # formatting check
+    - misspell      # common spelling mistakes
+    - bodyclose     # HTTP response body close check
+
+linters-settings:
+  gosec:
+    excludes:
+      - G404  # math/rand is acceptable for non-crypto use

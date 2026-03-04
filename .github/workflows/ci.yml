@@ -12,6 +12,19 @@ env:
 
 jobs:
 
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8
+
   test-unit:
     name: Unit Tests
     runs-on: ubuntu-latest
@@ -21,7 +34,14 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - run: go test -race ./internal/queue/... ./internal/http/... ./internal/metrics/...
+      - name: Run unit tests
+        run: |
+          go test -race -coverprofile=coverage-unit.out -covermode=atomic ./internal/queue/... ./internal/http/... ./internal/metrics/...
+          go tool cover -func=coverage-unit.out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-unit
+          path: coverage-unit.out
 
   test-integration:
     name: Integration Tests
@@ -49,12 +69,52 @@ jobs:
       - name: Run integration tests
         env:
           TEST_DATABASE_URL: postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable
-        run: go test -race ./internal/repository/...
+        run: |
+          go test -race -coverprofile=coverage-integration.out -covermode=atomic ./internal/repository/...
+          go tool cover -func=coverage-integration.out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-integration
+          path: coverage-integration.out
+
+  test-e2e:
+    name: E2E Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ticket
+          POSTGRES_PASSWORD: ticket
+          POSTGRES_DB: ticketdb_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ticket -d ticketdb_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run E2E tests
+        env:
+          TEST_DATABASE_URL: postgres://ticket:ticket@localhost:5432/ticketdb_test?sslmode=disable
+        run: |
+          go test -race -timeout 120s -coverprofile=coverage-e2e.out -covermode=atomic ./e2e/...
+          go tool cover -func=coverage-e2e.out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-e2e
+          path: coverage-e2e.out
 
   build:
     name: Build & Push Docker Image
     runs-on: ubuntu-latest
-    needs: [test-unit, test-integration]
+    needs: [lint, test-unit, test-integration, test-e2e]
     permissions:
       contents: read
       packages: write
