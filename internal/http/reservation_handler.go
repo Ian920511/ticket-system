@@ -20,6 +20,7 @@ type reservationService interface {
 	CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID) (uuid.UUID, error)
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 	GetReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
+	CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 }
 
 type ReservationHandler struct {
@@ -240,4 +241,69 @@ func (h *ReservationHandler) GetReservation(w http.ResponseWriter, r *http.Reque
 		ExpiresAt:  res.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
 		CreatedAt:  res.CreatedAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
 	})
+}
+
+// CancelReservation cancels an active reservation.
+//
+//	@Summary		Cancel reservation
+//	@Description	Cancels an active (pending) reservation. Confirmed reservations cannot be cancelled.
+//	@Tags			reservations
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			id	path	string	true	"Reservation UUID"	example("550e8400-e29b-41d4-a716-446655440000")
+//	@Success		204	"No Content"
+//	@Failure		400	{object}	ErrorResponse	"Invalid reservation id"
+//	@Failure		401	{object}	ErrorResponse	"Unauthorized"
+//	@Failure		403	{object}	ErrorResponse	"Reservation belongs to a different user"
+//	@Failure		404	{object}	ErrorResponse	"Reservation not found"
+//	@Failure		409	{object}	ErrorResponse	"Reservation already confirmed"
+//	@Failure		410	{object}	ErrorResponse	"Reservation already expired or cancelled"
+//	@Failure		500	{object}	ErrorResponse	"Internal error"
+//	@Router			/reservations/{id} [delete]
+func (h *ReservationHandler) CancelReservation(w http.ResponseWriter, r *http.Request) {
+	idStr := chi.URLParam(r, "id")
+	reservationID, err := uuid.Parse(idStr)
+	if err != nil {
+		writeError(w, "invalid reservation id", http.StatusBadRequest)
+		return
+	}
+
+	user, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	if !ok {
+		writeError(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	err = h.svc.CancelReservation(r.Context(), reservationID, user.ID)
+
+	reqID := chimiddleware.GetReqID(r.Context())
+
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+
+	case errors.Is(err, appErr.ErrReservationNotFound):
+		h.logger.WarnContext(r.Context(), "reservation not found", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation not found", http.StatusNotFound)
+
+	case errors.Is(err, appErr.ErrForbidden):
+		h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "forbidden", http.StatusForbidden)
+
+	case errors.Is(err, appErr.ErrReservationAlreadyConfirmed):
+		h.logger.WarnContext(r.Context(), "cannot cancel confirmed reservation", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation already confirmed", http.StatusConflict)
+
+	case errors.Is(err, appErr.ErrReservationExpired):
+		h.logger.WarnContext(r.Context(), "reservation expired", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation expired", http.StatusGone)
+
+	case errors.Is(err, appErr.ErrReservationCancelled):
+		h.logger.WarnContext(r.Context(), "reservation already cancelled", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation already cancelled", http.StatusGone)
+
+	default:
+		h.logger.ErrorContext(r.Context(), "cancel reservation failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
+		writeError(w, "internal error", http.StatusInternalServerError)
+	}
 }

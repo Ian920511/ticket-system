@@ -106,6 +106,11 @@ reservation_confirm_total{result="error"} 0
 reservation_confirm_total{result="expired"} 1
 reservation_confirm_total{result="sold_out"} 0
 reservation_confirm_total{result="success"} 3
+reservation_cancel_total{result="already_cancelled"} 0
+reservation_cancel_total{result="already_confirmed"} 0
+reservation_cancel_total{result="error"} 0
+reservation_cancel_total{result="expired"} 0
+reservation_cancel_total{result="success"} 1
 reservation_expired_total 2
 ```
 
@@ -125,6 +130,10 @@ curl -s http://localhost:9090/metrics | grep 'counter_drift_reconcile_total'
 | `reservation_create_total{result="queue_timeout"}` | 等待逾時（408） |
 | `reservation_confirm_total{result="success"}` | 成功確認預約 |
 | `reservation_confirm_total{result="expired"}` | 預約已過期（410） |
+| `reservation_cancel_total{result="success"}` | 成功取消預約（204） |
+| `reservation_cancel_total{result="already_confirmed"}` | 嘗試取消已確認的預約（409） |
+| `reservation_cancel_total{result="expired"}` | 嘗試取消已過期的預約（410） |
+| `reservation_cancel_total{result="already_cancelled"}` | 重複取消（410） |
 | `reservation_expired_total` | Cleanup service 累計過期總數 |
 | `cleanup_expired_per_run` | 每次 cleanup tick 的過期數量分布 |
 | `counter_drift_reconcile_total` | CleanupService 偵測到 counter drift 後自動修正的次數 |
@@ -170,7 +179,7 @@ curl -s http://localhost:9090/metrics | grep 'go_gc_duration_seconds_count'
 
 ```bash
 curl -s http://localhost:9090/metrics | grep -E \
-  'http_requests_total|http_requests_in_flight|queue_depth|queue_enqueue_total|reservation_create_total|reservation_confirm_total|reservation_expired_total|cleanup_expired_per_run|db_connections_open|db_connections_in_use'
+  'http_requests_total|http_requests_in_flight|queue_depth|queue_enqueue_total|reservation_create_total|reservation_confirm_total|reservation_cancel_total|reservation_expired_total|cleanup_expired_per_run|db_connections_open|db_connections_in_use'
 ```
 
 ---
@@ -184,6 +193,7 @@ curl -s http://localhost:9090/metrics | grep -E \
 | Path label 使用 pattern | 同上 | `/reservations/{id}/confirm`，不是 UUID |
 | Queue 有被使用 | `grep queue_enqueue_total` | `result="success"` > 0 |
 | Reservation 建立成功 | `grep reservation_create_total` | `result="success"` > 0 |
+| Reservation 取消 metric 存在 | `grep reservation_cancel_total` | 有 label 列出 |
 | DB 連線存在 | `grep db_connections_open` | 值 >= 1 |
 | Go runtime 有收集 | `grep go_goroutines` | 值 > 0 |
 

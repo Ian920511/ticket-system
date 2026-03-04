@@ -226,6 +226,7 @@ func main() {
 			}
 			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 			r.Get("/reservations/{id}", reservationHandler.GetReservation)
+			r.Delete("/reservations/{id}", reservationHandler.CancelReservation)
 		})
 
 		// Admin-only routes

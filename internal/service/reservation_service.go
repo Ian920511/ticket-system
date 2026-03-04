@@ -25,6 +25,7 @@ type reservationRepository interface {
 	CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID, ttl time.Duration) (uuid.UUID, error)
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 	GetReservationByID(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
+	CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 }
 
 type ReservationService struct {
@@ -156,6 +157,44 @@ func (s *ReservationService) GetReservation(
 		return nil, err
 	}
 	return res, nil
+}
+
+func (s *ReservationService) CancelReservation(
+	ctx context.Context,
+	reservationID uuid.UUID,
+	userID uuid.UUID,
+) error {
+	ctx, span := serviceTracer.Start(ctx, "ReservationService.CancelReservation",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(
+			attribute.String("reservation.id", reservationID.String()),
+			attribute.String("user.id", userID.String()),
+		),
+	)
+	defer span.End()
+
+	err := s.reservationRepo.CancelReservation(ctx, reservationID, userID)
+	switch {
+	case err == nil:
+		metrics.ReservationCancelTotal.WithLabelValues("success").Inc()
+	case errors.Is(err, appErr.ErrReservationAlreadyConfirmed):
+		metrics.ReservationCancelTotal.WithLabelValues("already_confirmed").Inc()
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	case errors.Is(err, appErr.ErrReservationExpired):
+		metrics.ReservationCancelTotal.WithLabelValues("expired").Inc()
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	case errors.Is(err, appErr.ErrReservationCancelled):
+		metrics.ReservationCancelTotal.WithLabelValues("already_cancelled").Inc()
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	default:
+		metrics.ReservationCancelTotal.WithLabelValues("error").Inc()
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return err
 }
 
 // ConfirmReservation consumes a reservation lease and creates an order atomically.

@@ -81,22 +81,23 @@ POST /v1/reservations
   ├── Lock activity row (FOR UPDATE)
   ├── Check: total_tickets - confirmed - active > 0
   ├── Increment active_reservations
-  └── Insert reservation (status=pending, TTL=30s)
+  └── Insert reservation (status=active, TTL=30s)
         │
         ▼
  201 {"reservation_id": "uuid"}
         │
-        │  (user has 30s to confirm)
-        │
-        ▼
-POST /v1/reservations/{id}/confirm
-        │
-        ▼
- ConfirmReservation (DB transaction)
-  ├── Check status=pending AND expires_at > now()
-  ├── Decrement active_reservations
+        ├──────────────────────────────────┐
+        │  (user has 30s to confirm)       │  (user cancels early)
+        ▼                                  ▼
+POST /v1/reservations/{id}/confirm    DELETE /v1/reservations/{id}
+        │                                  │
+        ▼                                  ▼
+ ConfirmReservation (DB transaction)  CancelReservation (DB transaction)
+  ├── Check status=active AND          ├── Check status=active AND owner
+  │   expires_at > now()               ├── Set reservation status=cancelled
+  ├── Decrement active_reservations    └── Decrement active_reservations
   ├── Increment confirmed_tickets
-  ├── Create order record
+  ├── Create order record                  204 (slot released immediately)
   └── Set reservation status=confirmed
         │
         ▼
@@ -104,7 +105,7 @@ POST /v1/reservations/{id}/confirm
 
 
 Background cleanup (every 5s):
-  expired pending reservations ──► status=expired
+  expired active reservations ──► status=expired
                                    active_reservations decremented
 ```
 
@@ -187,6 +188,12 @@ RES_ID=$(curl -s -X POST http://localhost:8080/v1/reservations \
 # 5. Confirm within 30s (default TTL)
 curl -X POST http://localhost:8080/v1/reservations/$RES_ID/confirm \
   -H "Authorization: Bearer $TOKEN"
+
+# --- OR ---
+
+# 5. Cancel the reservation (releases the slot immediately)
+curl -X DELETE http://localhost:8080/v1/reservations/$RES_ID \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 ---
@@ -208,6 +215,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | POST | `/v1/reservations` | User | Create pending reservation |
 | POST | `/v1/reservations/{id}/confirm` | User | Confirm pending reservation |
 | GET | `/v1/reservations/{id}` | User | Get reservation details |
+| DELETE | `/v1/reservations/{id}` | User | Cancel active reservation |
 | GET | `/v1/users/me` | User | My profile + reservations + orders |
 | POST | `/v1/activities` | Admin | Create activity |
 | GET | `/v1/admin/users` | Admin | List all users (paginated) |
@@ -219,9 +227,10 @@ Authentication: `Authorization: Bearer <jwt>`
 | Code | Meaning |
 |------|---------|
 | 201 | Reservation created successfully |
+| 204 | Reservation cancelled successfully |
 | 408 | Queue timeout — try again |
-| 409 | Sold out / duplicate reservation / already purchased |
-| 410 | Reservation expired (confirm window missed) |
+| 409 | Sold out / duplicate reservation / already purchased / already confirmed |
+| 410 | Reservation expired or already cancelled |
 | 429 | Queue full / rate limited |
 
 ---
@@ -320,6 +329,7 @@ Metrics are served on a separate port from the API to prevent scraping from skew
 | `queue_wait_duration_seconds` | Histogram | Time from enqueue to WaitTurn |
 | `reservation_create_total` | Counter | Create outcomes: success/sold_out/timeout/error |
 | `reservation_confirm_total` | Counter | Confirm outcomes: success/expired/sold_out/error |
+| `reservation_cancel_total` | Counter | Cancel outcomes: success/already_confirmed/expired/error |
 | `reservation_expired_total` | Counter | Cumulative expirations from cleanup |
 | `counter_drift_reconcile_total` | Counter | Activity counter corrections by cleanup service |
 | `db_connections_open` | Gauge | Open DB connections (polled every 15s) |

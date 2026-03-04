@@ -82,8 +82,8 @@ func main() {
 	for _, a := range activities {
 		_, err = db.ExecContext(ctx,
 			`INSERT INTO activities (name, total_tickets)
-			 SELECT $1, $2
-			 WHERE NOT EXISTS (SELECT 1 FROM activities WHERE name = $1)`,
+			 SELECT $1::text, $2
+			 WHERE NOT EXISTS (SELECT 1 FROM activities WHERE name = $1::text)`,
 			a.name, a.totalTickets,
 		)
 		if err != nil {

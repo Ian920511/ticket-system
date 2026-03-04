@@ -18,11 +18,12 @@ import (
 // ── Mock types ────────────────────────────────────────────────────────────────
 
 type mockReservationRepo struct {
-	createID      uuid.UUID
-	createErr     error
-	confirmErr    error
+	createID       uuid.UUID
+	createErr      error
+	confirmErr     error
 	getReservation *repository.Reservation
-	getErr        error
+	getErr         error
+	cancelErr      error
 }
 
 func (m *mockReservationRepo) CreateReservation(_ context.Context, _ int64, _ uuid.UUID, _ time.Duration) (uuid.UUID, error) {
@@ -35,6 +36,10 @@ func (m *mockReservationRepo) ConfirmReservation(_ context.Context, _ uuid.UUID,
 
 func (m *mockReservationRepo) GetReservationByID(_ context.Context, _ uuid.UUID, _ uuid.UUID) (*repository.Reservation, error) {
 	return m.getReservation, m.getErr
+}
+
+func (m *mockReservationRepo) CancelReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) error {
+	return m.cancelErr
 }
 
 type mockQueue struct {

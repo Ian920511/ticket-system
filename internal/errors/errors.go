@@ -8,8 +8,10 @@ var (
 	ErrRetryExceed             = errors.New("retry attempts exceeded")
 	ErrQueueClosed             = errors.New("queue closed")
 	ErrQueueTimeout            = errors.New("queue wait timeout")
-	ErrReservationExpired      = errors.New("reservation expired")
-	ErrReservationNotFound     = errors.New("reservation not found")
+	ErrReservationExpired          = errors.New("reservation expired")
+	ErrReservationNotFound         = errors.New("reservation not found")
+	ErrReservationAlreadyConfirmed = errors.New("reservation already confirmed")
+	ErrReservationCancelled        = errors.New("reservation already cancelled")
 	ErrActiveReservationsDrift = errors.New("active reservations drift detected during batch expire")
 	ErrActivityNotFound        = errors.New("activity not found")
 

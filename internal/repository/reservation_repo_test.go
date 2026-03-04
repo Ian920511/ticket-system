@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS reservations (
     id          UUID        PRIMARY KEY,
     activity_id BIGINT      NOT NULL REFERENCES activities(id),
     user_id     UUID        NOT NULL REFERENCES users(id),
-    status      TEXT        NOT NULL CHECK (status IN ('active', 'confirmed', 'expired')),
+    status      TEXT        NOT NULL CHECK (status IN ('active', 'confirmed', 'expired', 'cancelled')),
     expires_at  TIMESTAMPTZ NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -664,5 +664,133 @@ func TestReconcileCounters_InSyncActivitiesNotUpdated(t *testing.T) {
 	}
 	if n != 0 {
 		t.Errorf("expected 0 corrected (already in sync), got %d", n)
+	}
+}
+
+// ── CancelReservation ─────────────────────────────────────────────────────────
+
+func TestCancelReservation_Basic(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	if err := repo.CancelReservation(ctx, resID, userID); err != nil {
+		t.Fatalf("CancelReservation: %v", err)
+	}
+
+	var status string
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = $1", resID).Scan(&status)
+	if status != "cancelled" {
+		t.Errorf("expected status='cancelled', got %q", status)
+	}
+
+	var active int
+	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&active)
+	if active != 0 {
+		t.Errorf("expected active_reservations=0, got %d", active)
+	}
+}
+
+func TestCancelReservation_NotFound(t *testing.T) {
+	truncateAll(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	err := repo.CancelReservation(ctx, uuid.New(), uuid.New())
+	if !errors.Is(err, appErr.ErrReservationNotFound) {
+		t.Errorf("expected ErrReservationNotFound, got %v", err)
+	}
+}
+
+func TestCancelReservation_WrongUser(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	owner := insertUser(t)
+	other := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, owner, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	err = repo.CancelReservation(ctx, resID, other)
+	if !errors.Is(err, appErr.ErrForbidden) {
+		t.Errorf("expected ErrForbidden, got %v", err)
+	}
+}
+
+func TestCancelReservation_AlreadyConfirmed(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	if err := repo.ConfirmReservation(ctx, resID, userID); err != nil {
+		t.Fatalf("ConfirmReservation: %v", err)
+	}
+
+	err = repo.CancelReservation(ctx, resID, userID)
+	if !errors.Is(err, appErr.ErrReservationAlreadyConfirmed) {
+		t.Errorf("expected ErrReservationAlreadyConfirmed, got %v", err)
+	}
+}
+
+func TestCancelReservation_AlreadyExpired(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Create with negative TTL so expires_at is in the past.
+	resID, err := repo.CreateReservation(ctx, activityID, userID, -1*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	// Run cleanup to transition the row to 'expired'.
+	if _, err := repo.ExpireReservationsBatch(ctx, 100); err != nil {
+		t.Fatalf("ExpireReservationsBatch: %v", err)
+	}
+
+	err = repo.CancelReservation(ctx, resID, userID)
+	if !errors.Is(err, appErr.ErrReservationExpired) {
+		t.Errorf("expected ErrReservationExpired, got %v", err)
+	}
+}
+
+func TestCancelReservation_AlreadyCancelled(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	if err := repo.CancelReservation(ctx, resID, userID); err != nil {
+		t.Fatalf("first CancelReservation: %v", err)
+	}
+
+	err = repo.CancelReservation(ctx, resID, userID)
+	if !errors.Is(err, appErr.ErrReservationCancelled) {
+		t.Errorf("expected ErrReservationCancelled, got %v", err)
 	}
 }

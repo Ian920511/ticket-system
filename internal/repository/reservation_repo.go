@@ -367,6 +367,106 @@ func (r *ReservationRepo) GetReservationByID(ctx context.Context, reservationID 
 	return &res, nil
 }
 
+func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error {
+	ctx, span := repoTracer.Start(ctx, "ReservationRepo.CancelReservation",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.String("reservation.id", reservationID.String()),
+			attribute.String("user.id", userID.String()),
+		),
+	)
+	defer span.End()
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Atomically transition active → cancelled for the owning user.
+	var activityID int64
+	err = tx.QueryRowContext(ctx, `
+		UPDATE reservations
+		SET status = 'cancelled'
+		WHERE id = $1
+		  AND user_id = $2
+		  AND status = 'active'
+		RETURNING activity_id
+	`, reservationID, userID).Scan(&activityID)
+
+	if err != nil {
+		if err == sql.ErrNoRows {
+			// Diagnose why: not found, wrong owner, or terminal state.
+			var ownerID uuid.UUID
+			var status string
+			diagErr := tx.QueryRowContext(ctx,
+				`SELECT user_id, status FROM reservations WHERE id = $1`,
+				reservationID,
+			).Scan(&ownerID, &status)
+
+			if diagErr == sql.ErrNoRows {
+				span.RecordError(appErr.ErrReservationNotFound)
+				span.SetStatus(codes.Error, appErr.ErrReservationNotFound.Error())
+				return appErr.ErrReservationNotFound
+			}
+			if diagErr != nil {
+				span.RecordError(diagErr)
+				span.SetStatus(codes.Error, diagErr.Error())
+				return diagErr
+			}
+			if ownerID != userID {
+				span.RecordError(appErr.ErrForbidden)
+				span.SetStatus(codes.Error, appErr.ErrForbidden.Error())
+				return appErr.ErrForbidden
+			}
+			switch status {
+			case "confirmed":
+				span.RecordError(appErr.ErrReservationAlreadyConfirmed)
+				span.SetStatus(codes.Error, appErr.ErrReservationAlreadyConfirmed.Error())
+				return appErr.ErrReservationAlreadyConfirmed
+			case "cancelled":
+				span.RecordError(appErr.ErrReservationCancelled)
+				span.SetStatus(codes.Error, appErr.ErrReservationCancelled.Error())
+				return appErr.ErrReservationCancelled
+			default: // expired
+				span.RecordError(appErr.ErrReservationExpired)
+				span.SetStatus(codes.Error, appErr.ErrReservationExpired.Error())
+				return appErr.ErrReservationExpired
+			}
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+
+	// Decrement active_reservations for the activity.
+	res, err := tx.ExecContext(ctx, `
+		UPDATE activities
+		SET active_reservations = active_reservations - 1
+		WHERE id = $1
+		  AND active_reservations > 0
+	`, activityID)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	rows, _ := res.RowsAffected()
+	if rows == 0 {
+		span.RecordError(appErr.ErrActiveReservationsDrift)
+		span.SetStatus(codes.Error, appErr.ErrActiveReservationsDrift.Error())
+		return appErr.ErrActiveReservationsDrift
+	}
+
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	return nil
+}
+
 // ReconcileCounters corrects active_reservations for any activity where the
 // counter has drifted from the actual count of active reservations.
 // Returns the number of activities corrected.

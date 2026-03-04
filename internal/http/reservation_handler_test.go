@@ -33,6 +33,7 @@ type mockReservationService struct {
 	confirmErr     error
 	getReservation *repository.Reservation
 	getErr         error
+	cancelErr      error
 }
 
 func (m *mockReservationService) CreateReservation(_ context.Context, _ int64, _ uuid.UUID) (uuid.UUID, error) {
@@ -45,6 +46,10 @@ func (m *mockReservationService) ConfirmReservation(_ context.Context, _ uuid.UU
 
 func (m *mockReservationService) GetReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) (*repository.Reservation, error) {
 	return m.getReservation, m.getErr
+}
+
+func (m *mockReservationService) CancelReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) error {
+	return m.cancelErr
 }
 
 // withAuthUser injects a dummy AuthenticatedUser into the request context.
@@ -313,6 +318,87 @@ func TestGetReservation_Forbidden(t *testing.T) {
 func TestGetReservation_InternalError(t *testing.T) {
 	svc := &mockReservationService{getErr: appErr.ErrActiveReservationsDrift}
 	rr := getReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// ── CancelReservation ─────────────────────────────────────────────────────────
+
+func deleteReservation(t *testing.T, id string, svc *mockReservationService) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewReservationHandler(svc, noopLogger())
+
+	r := chi.NewRouter()
+	r.Delete("/reservations/{id}", handler.CancelReservation)
+
+	req := httptest.NewRequest(http.MethodDelete, "/reservations/"+id, nil)
+	req = withAuthUser(req)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestCancelReservation_Success(t *testing.T) {
+	rr := deleteReservation(t, uuid.New().String(), &mockReservationService{})
+	if rr.Code != http.StatusNoContent {
+		t.Errorf("expected 204, got %d", rr.Code)
+	}
+	if rr.Body.Len() != 0 {
+		t.Errorf("expected empty body, got %q", rr.Body.String())
+	}
+}
+
+func TestCancelReservation_InvalidUUID(t *testing.T) {
+	rr := deleteReservation(t, "not-a-uuid", &mockReservationService{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCancelReservation_NotFound(t *testing.T) {
+	svc := &mockReservationService{cancelErr: appErr.ErrReservationNotFound}
+	rr := deleteReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rr.Code)
+	}
+}
+
+func TestCancelReservation_Forbidden(t *testing.T) {
+	svc := &mockReservationService{cancelErr: appErr.ErrForbidden}
+	rr := deleteReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rr.Code)
+	}
+}
+
+func TestCancelReservation_AlreadyConfirmed(t *testing.T) {
+	svc := &mockReservationService{cancelErr: appErr.ErrReservationAlreadyConfirmed}
+	rr := deleteReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("expected 409, got %d", rr.Code)
+	}
+}
+
+func TestCancelReservation_Expired(t *testing.T) {
+	svc := &mockReservationService{cancelErr: appErr.ErrReservationExpired}
+	rr := deleteReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusGone {
+		t.Errorf("expected 410, got %d", rr.Code)
+	}
+}
+
+func TestCancelReservation_AlreadyCancelled(t *testing.T) {
+	svc := &mockReservationService{cancelErr: appErr.ErrReservationCancelled}
+	rr := deleteReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusGone {
+		t.Errorf("expected 410, got %d", rr.Code)
+	}
+}
+
+func TestCancelReservation_InternalError(t *testing.T) {
+	svc := &mockReservationService{cancelErr: appErr.ErrActiveReservationsDrift}
+	rr := deleteReservation(t, uuid.New().String(), svc)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
 	}

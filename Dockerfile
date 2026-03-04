@@ -11,7 +11,7 @@ COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/server ./cmd/api
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /app/seed ./cmd/seed
-RUN go install github.com/pressly/goose/v3/cmd/goose@latest && cp $GOPATH/bin/goose /app/goose
+RUN go install github.com/pressly/goose/v3/cmd/goose@v3.24.2 && cp $GOPATH/bin/goose /app/goose
 
 # ---- Run stage ----
 FROM alpine:3.21

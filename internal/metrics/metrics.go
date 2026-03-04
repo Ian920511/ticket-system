@@ -100,6 +100,14 @@ var (
 		},
 		[]string{"result"},
 	)
+
+	ReservationCancelTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "reservation_cancel_total",
+			Help: "Total CancelReservation calls by result.",
+		},
+		[]string{"result"},
+	)
 )
 
 // Cleanup metrics
@@ -176,6 +184,7 @@ func init() {
 		// Reservation lifecycle
 		ReservationCreateTotal,
 		ReservationConfirmTotal,
+		ReservationCancelTotal,
 
 		// Cleanup
 		ReservationExpiredTotal,

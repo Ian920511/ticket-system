@@ -478,6 +478,53 @@ paths:
       tags:
       - reservations
   /reservations/{id}:
+    delete:
+      description: Cancels an active (pending) reservation. Confirmed reservations cannot be cancelled.
+      parameters:
+      - description: Reservation UUID
+        example: '"550e8400-e29b-41d4-a716-446655440000"'
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Invalid reservation id
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Reservation belongs to a different user
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Reservation not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Reservation already confirmed
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "410":
+          description: Reservation already expired or cancelled
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Cancel reservation
+      tags:
+      - reservations
     get:
       description: Returns details of a reservation. Only the owning user may access it.
       parameters:
