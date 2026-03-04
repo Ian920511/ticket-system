@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,6 +125,9 @@ func TestRequireAuth_ExpiredToken(t *testing.T) {
 	middleware.RequireAuth(authTestSecret)(okHandler).ServeHTTP(rr, req)
 	if rr.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401, got %d", rr.Code)
+	}
+	if got := strings.TrimSpace(rr.Body.String()); got != `{"error":"unauthorized"}` {
+		t.Errorf("expected body {\"error\":\"unauthorized\"}, got %q", got)
 	}
 }
 

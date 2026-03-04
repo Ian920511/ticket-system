@@ -29,6 +29,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
@@ -537,5 +538,33 @@ func TestE2E_BannedUser(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("banned user reservation: expected 403, got %d", resp.StatusCode)
+	}
+}
+
+// makeExpiredToken creates a JWT signed with the given secret that is already expired.
+func makeExpiredToken(secret string) string {
+	claims := jwt.MapClaims{
+		"user_id": uuid.New().String(),
+		"email":   "expired@e2e.test",
+		"role":    "user",
+		"exp":     time.Now().Add(-time.Second).Unix(),
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	signed, err := token.SignedString([]byte(secret))
+	if err != nil {
+		panic("makeExpiredToken: " + err.Error())
+	}
+	return signed
+}
+
+// TestE2E_ExpiredJWT verifies that a request carrying an expired JWT is rejected with 401.
+func TestE2E_ExpiredJWT(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	token := makeExpiredToken(e2eJWTSecret)
+	resp := srv.get(t, "/v1/users/me", token)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("expired JWT: expected 401, got %d", resp.StatusCode)
 	}
 }
