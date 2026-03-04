@@ -120,6 +120,7 @@ func main() {
 	reservationRepo := repository.NewReservationRepo(db)
 	activityRepo := repository.NewActivityRepo(db)
 	userRepo := repository.NewUserRepo(db)
+	orderRepo := repository.NewOrderRepo(db)
 
 	// --- Redis client ---
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
@@ -161,6 +162,7 @@ func main() {
 	healthHandler := httpHandler.NewHealthHandler(db, &redisPingAdapter{rdb})
 	authHandler := httpHandler.NewAuthHandler(userRepo, cfg.JWTSecret, cfg.JWTExpiry, logger)
 	userHandler := httpHandler.NewUserHandler(userRepo, logger)
+	orderHandler := httpHandler.NewOrderHandler(orderRepo, logger)
 
 	// --- Rate limiter (applied per-route to /login and /register) ---
 	var rlMiddleware func(http.Handler) http.Handler
@@ -227,6 +229,7 @@ func main() {
 			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 			r.Get("/reservations/{id}", reservationHandler.GetReservation)
 			r.Delete("/reservations/{id}", reservationHandler.CancelReservation)
+			r.Get("/orders", orderHandler.GetOrders)
 		})
 
 		// Admin-only routes

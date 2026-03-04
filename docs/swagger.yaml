@@ -49,17 +49,14 @@ definitions:
   http.GetReservationResponse:
     properties:
       activity_id:
-        example: 1
         type: integer
       created_at:
         type: string
       expires_at:
         type: string
       id:
-        example: 550e8400-e29b-41d4-a716-446655440000
         type: string
       status:
-        example: active
         type: string
     type: object
   http.ListActivitiesResponse:
@@ -67,6 +64,15 @@ definitions:
       activities:
         items:
           $ref: '#/definitions/repository.Activity'
+        type: array
+      total:
+        type: integer
+    type: object
+  http.ListOrdersResponse:
+    properties:
+      orders:
+        items:
+          $ref: '#/definitions/repository.Order'
         type: array
       total:
         type: integer
@@ -169,15 +175,23 @@ definitions:
       total_tickets:
         type: integer
     type: object
+  repository.Order:
+    properties:
+      activity_id:
+        type: integer
+      created_at:
+        type: string
+      id:
+        type: integer
+      reservation_id:
+        type: string
+      status:
+        type: string
+    type: object
 host: localhost:8080
 info:
   contact: {}
-  description: |-
-    A ticket reservation system API.
-
-    Note: Health endpoints (/healthz, /readyz) are served at the root path (not under /v1).
-    In the Swagger UI below they appear under basePath /v1 but their actual URLs are
-    http://localhost:8080/healthz and http://localhost:8080/readyz.
+  description: A ticket reservation system API.
   title: Ticket System API
   version: "1.0"
 paths:
@@ -369,6 +383,38 @@ paths:
       summary: Login
       tags:
       - auth
+  /orders:
+    get:
+      description: Returns all orders for the authenticated user with pagination support
+      parameters:
+      - description: Page size (1-100, default 20)
+        in: query
+        name: limit
+        type: integer
+      - description: Offset (default 0)
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.ListOrdersResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List orders
+      tags:
+      - orders
   /readyz:
     get:
       description: Returns 200 if the server is ready to accept traffic (database
@@ -479,7 +525,8 @@ paths:
       - reservations
   /reservations/{id}:
     delete:
-      description: Cancels an active (pending) reservation. Confirmed reservations cannot be cancelled.
+      description: Cancels an active (pending) reservation. Confirmed reservations
+        cannot be cancelled.
       parameters:
       - description: Reservation UUID
         example: '"550e8400-e29b-41d4-a716-446655440000"'
@@ -526,7 +573,8 @@ paths:
       tags:
       - reservations
     get:
-      description: Returns details of a reservation. Only the owning user may access it.
+      description: Returns details of a reservation. Only the owning user may access
+        it.
       parameters:
       - description: Reservation UUID
         example: '"550e8400-e29b-41d4-a716-446655440000"'
