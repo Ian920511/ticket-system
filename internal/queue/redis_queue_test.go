@@ -512,6 +512,198 @@ func TestRedisQueue_CrashRecovery_OrphansDoNotBlockCapacity(t *testing.T) {
 	}
 }
 
+// TestRedisQueue_Enqueue_FailsWhenRedisDown verifies Enqueue returns a wrapped
+// (non-sentinel) error immediately when Redis is unavailable.
+func TestRedisQueue_Enqueue_FailsWhenRedisDown(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	q := NewRedisQueue(rdb, 10, 5*time.Second)
+	defer func() {
+		mr.SetError("") // ensure Redis is accessible before Close
+		q.Close()
+		rdb.Close()
+	}()
+
+	mr.SetError("ERR connection refused")
+
+	_, err := q.Enqueue(context.Background(), "user-down")
+	if err == nil {
+		t.Fatal("expected error when Redis is down, got nil")
+	}
+	if errors.Is(err, appErr.ErrQueueFull) ||
+		errors.Is(err, appErr.ErrQueueClosed) ||
+		errors.Is(err, appErr.ErrQueueTimeout) ||
+		errors.Is(err, appErr.ErrAlreadyInQueue) {
+		t.Fatalf("expected a raw Redis error, got sentinel: %v", err)
+	}
+}
+
+// TestRedisQueue_WaitTurn_TimesOutWhenRedisDown verifies that when Redis goes down
+// after a successful enqueue, WaitTurn returns ErrQueueTimeout when the caller's
+// context deadline fires (not a raw context error).
+func TestRedisQueue_WaitTurn_TimesOutWhenRedisDown(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	q := NewRedisQueue(rdb, 10, 10*time.Second)
+	defer func() {
+		mr.SetError("")
+		q.Close()
+		rdb.Close()
+	}()
+
+	ctx := context.Background()
+
+	// Blocker holds the dispatcher in its entry.done select.
+	blockerToken, err := q.Enqueue(ctx, "blocker")
+	if err != nil {
+		t.Fatalf("blocker enqueue: %v", err)
+	}
+	blockerTurn := make(chan error, 1)
+	go func() { blockerTurn <- q.WaitTurn(ctx, blockerToken) }()
+	select {
+	case err := <-blockerTurn:
+		if err != nil {
+			t.Fatalf("blocker WaitTurn: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocker WaitTurn timed out")
+	}
+	// Dispatcher is now blocking on blocker's entry.done; victim token queued.
+	victimToken, err := q.Enqueue(ctx, "victim-timeout")
+	if err != nil {
+		t.Fatalf("victim enqueue: %v", err)
+	}
+
+	mr.SetError("ERR connection refused")
+
+	shortCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+
+	err = q.WaitTurn(shortCtx, victimToken)
+	if !errors.Is(err, appErr.ErrQueueTimeout) {
+		t.Fatalf("expected ErrQueueTimeout, got %v", err)
+	}
+}
+
+// TestRedisQueue_DispatcherRecoversAfterRedisOutage verifies that the dispatcher
+// automatically resumes after a transient Redis outage without requiring a restart.
+func TestRedisQueue_DispatcherRecoversAfterRedisOutage(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	q := NewRedisQueue(rdb, 10, 10*time.Second)
+	defer func() {
+		mr.SetError("")
+		q.Close()
+		rdb.Close()
+	}()
+
+	ctx := context.Background()
+
+	// Blocker holds the dispatcher.
+	blockerToken, err := q.Enqueue(ctx, "blocker-recover")
+	if err != nil {
+		t.Fatalf("blocker enqueue: %v", err)
+	}
+	blockerTurn := make(chan error, 1)
+	go func() { blockerTurn <- q.WaitTurn(ctx, blockerToken) }()
+	select {
+	case err := <-blockerTurn:
+		if err != nil {
+			t.Fatalf("blocker WaitTurn: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocker WaitTurn timed out")
+	}
+
+	victimToken, err := q.Enqueue(ctx, "victim-recover")
+	if err != nil {
+		t.Fatalf("victim enqueue: %v", err)
+	}
+
+	mr.SetError("ERR connection refused")
+
+	// WaitTurn with a long deadline — must NOT time out during the test.
+	victimDone := make(chan error, 1)
+	go func() { victimDone <- q.WaitTurn(ctx, victimToken) }()
+
+	// Confirm victim is still blocked after 100ms.
+	select {
+	case err := <-victimDone:
+		t.Fatalf("victim should still be blocked, but got: %v", err)
+	case <-time.After(100 * time.Millisecond):
+		// expected
+	}
+
+	// Restore Redis, then release the blocker.
+	mr.SetError("")
+	q.Leave(blockerToken)
+
+	// Dispatcher should recover within one BLMOVE timeout (~1s) + 50ms backoff.
+	select {
+	case err := <-victimDone:
+		if err != nil {
+			t.Fatalf("expected nil after Redis recovery, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("victim WaitTurn did not unblock after Redis recovery")
+	}
+	q.Leave(victimToken)
+}
+
+// TestRedisQueue_LeaveCleanupFailure_UserUnblockedAfterTTL verifies that when
+// Leave's Redis cleanup fails (keys not deleted), the dedup key eventually expires
+// via its TTL, allowing the user to re-enqueue.
+func TestRedisQueue_LeaveCleanupFailure_UserUnblockedAfterTTL(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	// 5s timeout → dedup key TTL is 5s. Auto-expiry goroutine fires after 5s real
+	// time, which is well beyond this test's execution window.
+	q := NewRedisQueue(rdb, 10, 5*time.Second)
+	defer func() {
+		mr.SetError("")
+		q.Close()
+		rdb.Close()
+	}()
+
+	ctx := context.Background()
+
+	token, err := q.Enqueue(ctx, "user-sticky")
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	turnDone := make(chan error, 1)
+	go func() { turnDone <- q.WaitTurn(ctx, token) }()
+	select {
+	case err := <-turnDone:
+		if err != nil {
+			t.Fatalf("WaitTurn: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitTurn timed out")
+	}
+
+	// Inject failure so Leave cannot clean up Redis keys.
+	mr.SetError("ERR connection refused")
+	q.Leave(token)
+	mr.SetError("")
+
+	// Dedup key still exists; same user must be rejected.
+	_, err = q.Enqueue(ctx, "user-sticky")
+	if !errors.Is(err, appErr.ErrAlreadyInQueue) {
+		t.Fatalf("expected ErrAlreadyInQueue while dedup key exists, got %v", err)
+	}
+
+	// Fast-forward past the TTL to expire the dedup key.
+	mr.FastForward(6 * time.Second)
+
+	// User can now re-enqueue successfully.
+	_, err = q.Enqueue(ctx, "user-sticky")
+	if err != nil {
+		t.Fatalf("expected re-enqueue to succeed after TTL expiry, got %v", err)
+	}
+}
+
 // TestRedisQueue_Dedup_ReleasedAfterLeave verifies the dedup slot is freed after Leave,
 // allowing the same user to re-enqueue.
 func TestRedisQueue_Dedup_ReleasedAfterLeave(t *testing.T) {

@@ -231,7 +231,7 @@ func (q *RedisQueue) WaitTurn(ctx context.Context, token Token) error {
 		// Use Background context because caller's ctx is already cancelled.
 		q.rdb.LRem(context.Background(), q.listKey, 0, string(token))
 		q.cleanupRedisKeys(token)
-		return ctx.Err()
+		return appErr.ErrQueueTimeout
 	}
 }
 
