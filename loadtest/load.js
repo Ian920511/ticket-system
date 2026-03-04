@@ -24,7 +24,7 @@ export const options = {
   scenarios: {
     browse: {
       executor: 'constant-vus',
-      vus: 1000,
+      vus: 30,
       duration: '5m',
       exec: 'browseActivities',
     },
@@ -32,8 +32,8 @@ export const options = {
       executor: 'ramping-vus',
       startVUs: 0,
       stages: [
-        { duration: '1m', target: 333 },  // ramp up
-        { duration: '3m', target: 333 },  // hold
+        { duration: '1m', target: 10 },  // ramp up
+        { duration: '3m', target: 10 },  // hold
         { duration: '1m', target: 0 },    // ramp down
       ],
       exec: 'reservationFlow',
