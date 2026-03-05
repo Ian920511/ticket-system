@@ -485,7 +485,7 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
-                    "200": {
+                    "201": {
                         "description": "Empty JSON object on success",
                         "schema": {
                             "type": "object"
