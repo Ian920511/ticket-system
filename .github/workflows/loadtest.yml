@@ -11,10 +11,10 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      JWT_SECRET: loadtest-ci-secret
-      POSTGRES_PASSWORD: ticket
+      JWT_SECRET: ${{ secrets.LOADTEST_JWT_SECRET }}
+      POSTGRES_PASSWORD: ${{ secrets.LOADTEST_POSTGRES_PASSWORD }}
       ADMIN_EMAIL: admin@loadtest.test
-      ADMIN_PASSWORD: AdminLoad123!
+      ADMIN_PASSWORD: ${{ secrets.LOADTEST_ADMIN_PASSWORD }}
       RATE_LIMIT_ENABLED: "false"
 
     steps:
@@ -39,7 +39,7 @@ jobs:
       - name: Seed admin user
         run: |
           go run ./loadtest/seed/main.go \
-            --db-url "postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable" \
+            --db-url "postgres://ticket:${POSTGRES_PASSWORD}@localhost:5432/ticketdb?sslmode=disable" \
             --email "$ADMIN_EMAIL" \
             --password "$ADMIN_PASSWORD"
 
