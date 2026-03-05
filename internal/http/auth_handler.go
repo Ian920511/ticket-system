@@ -55,7 +55,7 @@ type RegisterRequest struct {
 //	@Accept			json
 //	@Produce		json
 //	@Param			body	body		RegisterRequest		true	"Registration details"
-//	@Success		200		{object}	object				"Empty JSON object on success"
+//	@Success		201		{object}	object				"Empty JSON object on success"
 //	@Failure		400		{object}	ErrorResponse	"Invalid request"
 //	@Failure		409		{object}	ErrorResponse	"Email already taken"
 //	@Failure		413		{object}	ErrorResponse	"Request body too large"
@@ -104,7 +104,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, struct{}{})
+	writeJSON(w, http.StatusCreated, struct{}{})
 }
 
 // LoginRequest is the request body for POST /login.

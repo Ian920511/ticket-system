@@ -279,8 +279,8 @@ func (s *testServer) mustRegister(t *testing.T, email, password string) {
 	body := fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)
 	resp := s.post(t, "/v1/register", body, "")
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("register %s: expected 200, got %d", email, resp.StatusCode)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register %s: expected 201, got %d", email, resp.StatusCode)
 	}
 }
 

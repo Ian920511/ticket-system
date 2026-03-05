@@ -94,8 +94,8 @@ func bcryptHash(t *testing.T, password string) string {
 
 func TestRegister_Success(t *testing.T) {
 	rr := postRegister(t, `{"email":"user@example.com","password":"secret123"}`, &mockUserRepo{})
-	if rr.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", rr.Code)
+	if rr.Code != http.StatusCreated {
+		t.Errorf("expected 201, got %d", rr.Code)
 	}
 	// body should be empty JSON object
 	var body map[string]any
@@ -177,8 +177,8 @@ func TestRegister_AlwaysAssignsUserRole(t *testing.T) {
 	}
 	// Role field is not accepted in the request body; system always assigns "user".
 	rr := postRegister(t, `{"email":"u@e.com","password":"secret123"}`, repo)
-	if rr.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", rr.Code)
+	if rr.Code != http.StatusCreated {
+		t.Errorf("expected 201, got %d", rr.Code)
 	}
 	if receivedRole != "user" {
 		t.Errorf("expected role %q, got %q", "user", receivedRole)
