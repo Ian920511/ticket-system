@@ -20,6 +20,8 @@ FROM alpine:3.21
 # tzdata: needed if time-zone-aware timestamps are required
 RUN apk --no-cache add ca-certificates tzdata
 
+RUN addgroup -g 1000 app && adduser -D -u 1000 -G app app
+
 WORKDIR /app
 
 COPY --from=builder /app/server .
@@ -27,7 +29,9 @@ COPY --from=builder /app/seed .
 COPY --from=builder /app/goose .
 COPY --from=builder /app/migrations ./migrations
 COPY scripts/docker-entrypoint.sh ./entrypoint.sh
-RUN chmod +x ./entrypoint.sh
+RUN chmod +x ./entrypoint.sh && chown -R app:app /app
+
+USER app
 
 EXPOSE 8080
 
