@@ -341,6 +341,6 @@ func (q *RedisQueue) cleanupRedisKeys(token Token) {
 
 // safeClose closes a channel exactly once; a second call is a no-op.
 func safeClose(ch chan struct{}) {
-	defer func() { recover() }() //nolint:errcheck
+	defer func() { recover() }()
 	close(ch)
 }
