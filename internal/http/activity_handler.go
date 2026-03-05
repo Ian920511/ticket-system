@@ -114,10 +114,6 @@ func (h *ActivityHandler) ListActivities(w http.ResponseWriter, r *http.Request)
 		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	if activities == nil {
-		activities = []*repository.Activity{}
-	}
-
 	writeJSON(w, http.StatusOK, ListActivitiesResponse{Total: total, Activities: activities})
 }
 

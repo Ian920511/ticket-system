@@ -112,7 +112,7 @@ func (r *ActivityRepo) ListActivities(ctx context.Context, limit, offset int) ([
 	defer rows.Close()
 
 	var total int
-	var activities []*Activity
+	activities := []*Activity{}
 	for rows.Next() {
 		var a Activity
 		if err := rows.Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations, &total); err != nil {

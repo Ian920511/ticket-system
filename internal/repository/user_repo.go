@@ -273,7 +273,7 @@ func (r *UserRepo) ListUsers(ctx context.Context, limit, offset int) ([]*User, i
 	defer rows.Close()
 
 	var total int
-	var users []*User
+	users := []*User{}
 	for rows.Next() {
 		var u User
 		if err := rows.Scan(&u.ID, &u.Email, &u.Role, &u.Status, &u.CreatedAt, &total); err != nil {
