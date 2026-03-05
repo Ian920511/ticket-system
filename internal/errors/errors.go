@@ -23,4 +23,5 @@ var (
 	ErrAlreadyInQueue     = errors.New("user already in queue")
 	ErrForbidden          = errors.New("forbidden")
 	ErrUserNotFound       = errors.New("user not found")
+	ErrInternalError      = errors.New("internal error")
 )

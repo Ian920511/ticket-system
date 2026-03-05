@@ -173,7 +173,7 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 			if diagErr != nil {
 				span.RecordError(diagErr)
 				span.SetStatus(codes.Error, diagErr.Error())
-				return diagErr
+				return appErr.ErrInternalError
 			}
 			if ownerID != userID {
 				span.RecordError(appErr.ErrForbidden)
@@ -413,7 +413,7 @@ func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID u
 			if diagErr != nil {
 				span.RecordError(diagErr)
 				span.SetStatus(codes.Error, diagErr.Error())
-				return diagErr
+				return appErr.ErrInternalError
 			}
 			if ownerID != userID {
 				span.RecordError(appErr.ErrForbidden)
