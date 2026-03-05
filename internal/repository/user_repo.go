@@ -169,6 +169,8 @@ func (r *UserRepo) GetUserStatus(ctx context.Context, id uuid.UUID) (string, err
 	err := r.db.QueryRowContext(ctx, `SELECT status FROM users WHERE id = $1`, id).Scan(&status)
 	if err != nil {
 		if err == sql.ErrNoRows {
+			span.RecordError(appErr.ErrUserNotFound)
+			span.SetStatus(codes.Error, appErr.ErrUserNotFound.Error())
 			return "", appErr.ErrUserNotFound
 		}
 		span.RecordError(err)
