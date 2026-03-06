@@ -33,6 +33,7 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/goleak"
 	"golang.org/x/crypto/bcrypt"
 
 	apphttp "ticket-system/internal/http"
@@ -112,6 +113,13 @@ func TestMain(m *testing.M) {
 	testDB = db
 	code := m.Run()
 	db.Close()
+	// Check for goroutine leaks after all cleanup is done.
+	if err := goleak.Find(); err != nil {
+		fmt.Fprintf(os.Stderr, "goroutine leak detected: %v\n", err)
+		if code == 0 {
+			code = 1
+		}
+	}
 	os.Exit(code)
 }
 
