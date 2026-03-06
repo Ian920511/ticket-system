@@ -191,6 +191,23 @@ func TestUserHandler_BanUser_InvalidID(t *testing.T) {
 	}
 }
 
+func TestUserHandler_BanUser_SelfBan(t *testing.T) {
+	adminID := uuid.New()
+
+	req := httptest.NewRequest(http.MethodPost, "/users/"+adminID.String()+"/ban", nil)
+	req = withChiID(req, adminID.String())
+	ctx := context.WithValue(req.Context(), httpmw.UserContextKey,
+		httpmw.AuthenticatedUser{ID: adminID, Email: "admin@example.com", Role: "admin"})
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	newUserHandler(&mockUserProfileRepository{}).BanUser(rr, req)
+
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rr.Code)
+	}
+}
+
 func TestUserHandler_BanUser_NotFound(t *testing.T) {
 	repo := &mockUserProfileRepository{
 		updateUserStatus: func(_ context.Context, _ uuid.UUID, _ string) error {

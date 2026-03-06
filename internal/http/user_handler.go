@@ -187,7 +187,7 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 //	@Success		200	"OK"
 //	@Failure		400	{object}	ErrorResponse	"Invalid user id"
 //	@Failure		401	{object}	ErrorResponse	"Unauthorized"
-//	@Failure		403	{object}	ErrorResponse	"Forbidden - admin only"
+//	@Failure		403	{object}	ErrorResponse	"Forbidden - admin only or self-ban"
 //	@Failure		404	{object}	ErrorResponse	"User not found"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/users/{id}/ban [post]
@@ -195,6 +195,11 @@ func (h *UserHandler) BanUser(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
 		writeError(w, "invalid user id", http.StatusBadRequest)
+		return
+	}
+
+	if caller, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser); ok && caller.ID == id {
+		writeError(w, "cannot ban yourself", http.StatusForbidden)
 		return
 	}
 
