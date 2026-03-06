@@ -879,8 +879,8 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
-                    "200": {
-                        "description": "OK"
+                    "204": {
+                        "description": "No Content"
                     },
                     "400": {
                         "description": "Invalid user id",
@@ -895,7 +895,7 @@ const docTemplate = `{
                         }
                     },
                     "403": {
-                        "description": "Forbidden - admin only",
+                        "description": "Forbidden - admin only or self-ban",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -939,8 +939,8 @@ const docTemplate = `{
                     }
                 ],
                 "responses": {
-                    "200": {
-                        "description": "OK"
+                    "204": {
+                        "description": "No Content"
                     },
                     "400": {
                         "description": "Invalid user id",

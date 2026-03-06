@@ -184,7 +184,7 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path	string	true	"User UUID"	example("550e8400-e29b-41d4-a716-446655440000")
-//	@Success		200	"OK"
+//	@Success		204	"No Content"
 //	@Failure		400	{object}	ErrorResponse	"Invalid user id"
 //	@Failure		401	{object}	ErrorResponse	"Unauthorized"
 //	@Failure		403	{object}	ErrorResponse	"Forbidden - admin only or self-ban"
@@ -213,7 +213,7 @@ func (h *UserHandler) BanUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // UnbanUser sets a user's status back to 'active' (admin only).
@@ -224,7 +224,7 @@ func (h *UserHandler) BanUser(w http.ResponseWriter, r *http.Request) {
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path	string	true	"User UUID"	example("550e8400-e29b-41d4-a716-446655440000")
-//	@Success		200	"OK"
+//	@Success		204	"No Content"
 //	@Failure		400	{object}	ErrorResponse	"Invalid user id"
 //	@Failure		401	{object}	ErrorResponse	"Unauthorized"
 //	@Failure		403	{object}	ErrorResponse	"Forbidden - admin only"
@@ -248,5 +248,5 @@ func (h *UserHandler) UnbanUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(http.StatusNoContent)
 }

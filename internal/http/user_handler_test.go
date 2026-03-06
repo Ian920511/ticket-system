@@ -172,8 +172,8 @@ func TestUserHandler_BanUser_Success(t *testing.T) {
 	rr := httptest.NewRecorder()
 	newUserHandler(repo).BanUser(rr, req)
 
-	if rr.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", rr.Code)
+	if rr.Code != http.StatusNoContent {
+		t.Errorf("expected 204, got %d", rr.Code)
 	}
 	if bannedID != targetID {
 		t.Errorf("expected ban call with id %v, got %v", targetID, bannedID)
@@ -262,8 +262,8 @@ func TestUserHandler_UnbanUser_Success(t *testing.T) {
 	rr := httptest.NewRecorder()
 	newUserHandler(repo).UnbanUser(rr, req)
 
-	if rr.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", rr.Code)
+	if rr.Code != http.StatusNoContent {
+		t.Errorf("expected 204, got %d", rr.Code)
 	}
 	if unbannedID != targetID {
 		t.Errorf("expected unban call with id %v, got %v", targetID, unbannedID)

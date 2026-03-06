@@ -528,8 +528,8 @@ func TestE2E_BannedUser(t *testing.T) {
 	// Admin bans the user.
 	banResp := srv.post(t, "/v1/users/"+me.ID+"/ban", "", adminToken)
 	defer banResp.Body.Close()
-	if banResp.StatusCode != http.StatusOK {
-		t.Fatalf("ban user: expected 200, got %d", banResp.StatusCode)
+	if banResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("ban user: expected 204, got %d", banResp.StatusCode)
 	}
 
 	// Banned user's request to create a reservation should now be rejected.
