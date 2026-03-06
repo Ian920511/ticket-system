@@ -323,6 +323,29 @@ func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
 	}
 }
 
+func TestConfirmReservation_BannedUser(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t) // starts active
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	// Simulate admin banning the user after reservation but before confirm.
+	if _, err := testDB.Exec(`UPDATE users SET status = 'banned' WHERE id = $1`, userID); err != nil {
+		t.Fatalf("ban user: %v", err)
+	}
+
+	err = repo.ConfirmReservation(ctx, resID, userID)
+	if !errors.Is(err, appErr.ErrUserBanned) {
+		t.Errorf("expected ErrUserBanned, got %v", err)
+	}
+}
+
 // TestConfirmReservation_OrderIdempotent verifies ON CONFLICT DO NOTHING.
 func TestConfirmReservation_OrderIdempotent(t *testing.T) {
 	truncateAll(t)

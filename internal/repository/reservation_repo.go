@@ -143,6 +143,29 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 	}
 	defer tx.Rollback()
 
+	// Ban check: re-verify user status inside the tx to close the TOCTOU window
+	// between RequireActive middleware and the actual DB write.
+	var userStatus string
+	err = tx.QueryRowContext(ctx,
+		`SELECT status FROM users WHERE id = $1`,
+		userID,
+	).Scan(&userStatus)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			span.RecordError(appErr.ErrForbidden)
+			span.SetStatus(codes.Error, appErr.ErrForbidden.Error())
+			return appErr.ErrForbidden
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	if userStatus != "active" {
+		span.RecordError(appErr.ErrUserBanned)
+		span.SetStatus(codes.Error, appErr.ErrUserBanned.Error())
+		return appErr.ErrUserBanned
+	}
+
 	//reservation：active -> confirmed (must belong to user)
 	var activityID int64
 	err = tx.QueryRowContext(ctx, `

@@ -257,6 +257,14 @@ func TestConfirmReservation_Forbidden(t *testing.T) {
 	}
 }
 
+func TestConfirmReservation_UserBanned(t *testing.T) {
+	svc := &mockReservationService{confirmErr: appErr.ErrUserBanned}
+	rr := postConfirmReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rr.Code)
+	}
+}
+
 func TestConfirmReservation_InternalError(t *testing.T) {
 	svc := &mockReservationService{confirmErr: appErr.ErrActiveReservationsDrift}
 	rr := postConfirmReservation(t, uuid.New().String(), svc)

@@ -165,6 +165,10 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 		h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
 		writeError(w, "forbidden", http.StatusForbidden)
 
+	case appErr.ErrUserBanned:
+		h.logger.WarnContext(r.Context(), "banned user attempted confirm", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "forbidden", http.StatusForbidden)
+
 	case appErr.ErrReservationExpired:
 		h.logger.WarnContext(r.Context(), "reservation expired", "reservation_id", reservationID, "request_id", reqID)
 		writeError(w, "reservation expired", http.StatusGone)
