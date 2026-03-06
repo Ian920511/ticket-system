@@ -19,6 +19,9 @@ type queue struct {
 	maxSize     int
 	userIDs     map[string]bool  // userID → in queue
 	tokenUsers  map[Token]string // token → userID (for reverse lookup on Leave)
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
 }
 
 type queueEntry struct {
@@ -27,11 +30,14 @@ type queueEntry struct {
 }
 
 func NewFIFOQueue(maxSize int, timeout time.Duration) Queue {
+	ctx, cancel := context.WithCancel(context.Background())
 	q := &queue{
 		maxSize:    maxSize,
 		timeout:    timeout,
 		userIDs:    make(map[string]bool),
 		tokenUsers: make(map[Token]string),
+		ctx:        ctx,
+		cancel:     cancel,
 	}
 	q.cond = sync.NewCond(&q.mu)
 	return q
@@ -66,12 +72,16 @@ func (q *queue) Enqueue(ctx context.Context, userID string) (Token, error) {
 	}
 	q.cond.Broadcast()
 
+	// Auto-expiry: use queue lifecycle context so caller context cancellation
+	// (e.g. HTTP request done) does not evict the user prematurely.
+	q.wg.Add(1)
 	go func() {
+		defer q.wg.Done()
 		timer := time.NewTimer(q.timeout)
 		defer timer.Stop()
 		select {
-		case <-ctx.Done():
-			q.Leave(token)
+		case <-q.ctx.Done():
+			return // queue shutting down; Close() already broadcasts
 		case <-timer.C:
 			q.Leave(token)
 		}
@@ -83,6 +93,18 @@ func (q *queue) Enqueue(ctx context.Context, userID string) (Token, error) {
 func (q *queue) WaitTurn(ctx context.Context, token Token) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+
+	// Broadcast on ctx cancellation so cond.Wait() can unblock.
+	// The goroutine exits when WaitTurn returns (stop is closed).
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			q.cond.Broadcast()
+		case <-stop:
+		}
+	}()
+	defer close(stop)
 
 	for {
 
@@ -108,7 +130,7 @@ func (q *queue) WaitTurn(ctx context.Context, token Token) error {
 
 		select {
 		case <-ctx.Done():
-			q.Leave(token)
+			q.leave(token) // caller holds q.mu; use lock-free internal method
 			return ctx.Err()
 		default:
 			q.cond.Wait()
@@ -117,20 +139,22 @@ func (q *queue) WaitTurn(ctx context.Context, token Token) error {
 }
 
 func (q *queue) Close() {
+	q.cancel()
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	q.closed = true
 	q.cond.Broadcast()
+	q.mu.Unlock()
+	q.wg.Wait()
 }
 
 func (q *queue) Leave(token Token) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.leave(token)
+}
 
-	if len(q.queue) == 0 {
-		return
-	}
-
+// leave removes token from the queue. Caller must hold q.mu.
+func (q *queue) leave(token Token) {
 	for i, e := range q.queue {
 		if e.token == token {
 			q.queue = append(q.queue[:i], q.queue[i+1:]...)

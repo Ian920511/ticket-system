@@ -181,13 +181,16 @@ func (q *RedisQueue) Enqueue(ctx context.Context, userID string) (Token, error) 
 		return "", appErr.ErrQueueFull
 	}
 
-	// Auto-expiry: mirrors the in-memory FIFOQueue behaviour.
+	// Auto-expiry: use queue lifecycle context so caller context cancellation
+	// (e.g. HTTP request done) does not evict the user prematurely.
+	q.wg.Add(1)
 	go func() {
+		defer q.wg.Done()
 		timer := time.NewTimer(q.timeout)
 		defer timer.Stop()
 		select {
-		case <-ctx.Done():
-			q.Leave(token)
+		case <-q.ctx.Done():
+			return // queue shutting down; listKey tokens recovered by recoverOrphans
 		case <-timer.C:
 			q.Leave(token)
 		}

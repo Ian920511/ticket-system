@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/goleak"
 )
 
 // realRDB holds a connection to the real Redis instance (DB 1) used by integration
@@ -28,6 +29,13 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	if realRDB != nil {
 		realRDB.Close()
+	}
+	// Check for goroutine leaks after all cleanup is done.
+	if err := goleak.Find(); err != nil {
+		fmt.Fprintf(os.Stderr, "goroutine leak detected: %v\n", err)
+		if code == 0 {
+			code = 1
+		}
 	}
 	os.Exit(code)
 }
