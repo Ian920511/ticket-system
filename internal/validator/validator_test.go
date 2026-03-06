@@ -48,6 +48,10 @@ func TestPassword(t *testing.T) {
 		{"empty", "", validator.ErrTooShort},
 		{"exactly 72 bytes", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil},
 		{"73 bytes too long", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", validator.ErrTooLong},
+		{"2 emojis 8 bytes too short", "😀😀", validator.ErrTooShort},
+		{"8 emojis 32 bytes valid", "😀😀😀😀😀😀😀😀", nil},
+		{"18 emojis 72 bytes exactly max", "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", nil},
+		{"19 emojis 76 bytes too long", "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", validator.ErrTooLong},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
