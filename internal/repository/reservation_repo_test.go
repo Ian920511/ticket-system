@@ -554,6 +554,116 @@ func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
 	t.Logf("tickets=%d  confirmOK=%d  confirmed_in_db=%d", total, confirmOK, confirmed)
 }
 
+// TestConcurrentConfirm_SameReservation fires N goroutines all trying to
+// confirm the same reservation; exactly one should succeed and DB state must
+// reflect confirmed_tickets == 1.
+func TestConcurrentConfirm_SameReservation(t *testing.T) {
+	truncateAll(t)
+
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	const goroutines = 10
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var successCount int
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := repo.ConfirmReservation(ctx, reservationID, userID); err == nil {
+				mu.Lock()
+				successCount++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if successCount != 1 {
+		t.Errorf("expected exactly 1 success, got %d", successCount)
+	}
+
+	var confirmed int
+	testDB.QueryRow(
+		"SELECT confirmed_tickets FROM activities WHERE id = $1", activityID,
+	).Scan(&confirmed)
+	if confirmed != 1 {
+		t.Errorf("expected confirmed_tickets=1, got %d", confirmed)
+	}
+}
+
+// TestConcurrentCancelAndConfirm_SameReservation races cancel and confirm
+// goroutines on the same reservation; exactly one must win and the reservation
+// must end in a terminal state ('confirmed' or 'cancelled').
+func TestConcurrentCancelAndConfirm_SameReservation(t *testing.T) {
+	truncateAll(t)
+
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	const goroutinesPerSide = 10
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var successCount int
+
+	for i := 0; i < goroutinesPerSide; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := repo.ConfirmReservation(ctx, reservationID, userID); err == nil {
+				mu.Lock()
+				successCount++
+				mu.Unlock()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := repo.CancelReservation(ctx, reservationID, userID); err == nil {
+				mu.Lock()
+				successCount++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if successCount != 1 {
+		t.Errorf("expected exactly 1 success, got %d", successCount)
+	}
+
+	var status string
+	testDB.QueryRow(
+		"SELECT status FROM reservations WHERE id = $1", reservationID,
+	).Scan(&status)
+	if status != "confirmed" && status != "cancelled" {
+		t.Errorf("expected terminal status, got %q", status)
+	}
+
+	var confirmed, active, total int
+	testDB.QueryRow(
+		"SELECT confirmed_tickets, active_reservations, total_tickets FROM activities WHERE id = $1", activityID,
+	).Scan(&confirmed, &active, &total)
+	if confirmed+active > total {
+		t.Errorf("counter overflow: confirmed=%d active=%d total=%d", confirmed, active, total)
+	}
+}
+
 // TestCreateReservation_NoOversellWithDriftedCounter verifies that the
 // availability check uses the real reservation row count rather than the
 // denormalized active_reservations counter.
