@@ -87,7 +87,7 @@ jobs:
           TEST_DATABASE_URL: postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable
           TEST_REDIS_URL: localhost:6379
         run: |
-          go test -race -p 1 -coverprofile=coverage-integration.out -covermode=atomic ./internal/repository/... ./internal/queue/...
+          go test -race -p 1 -timeout 120s -coverprofile=coverage-integration.out -covermode=atomic ./internal/repository/... ./internal/queue/...
           go tool cover -func=coverage-integration.out
           COVERAGE=$(go tool cover -func=coverage-integration.out | grep ^total | awk '{print $3}' | tr -d '%')
           echo "Integration test coverage: ${COVERAGE}%"
