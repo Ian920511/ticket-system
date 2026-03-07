@@ -151,8 +151,8 @@ curl http://localhost:8080/healthz
 # Readiness (checks DB + Redis)
 curl http://localhost:8080/readyz
 
-# Metrics
-curl http://localhost:9090/metrics
+# Metrics (only accessible inside the Docker network; scrape from Prometheus or exec into the container)
+docker exec ticket-api wget -qO- http://localhost:9090/metrics | head -5
 ```
 
 ### Explore the API
@@ -270,8 +270,10 @@ TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=
 
 ```bash
 TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable \
-  go test -race ./...
+  go test -race -p 1 -timeout 120s ./...
 ```
+
+> `-p 1` is required to prevent parallel `TRUNCATE` conflicts between packages that share the test database.
 
 ### E2E Tests
 
@@ -313,8 +315,8 @@ Overall error rate threshold: < 5% (409 sold-out responses are excluded).
 
 ```bash
 BASE_URL=http://localhost:8080 \
-ADMIN_EMAIL=admin@example.com \
-ADMIN_PASSWORD=adminpass \
+ADMIN_EMAIL=admin@loadtest.test \
+ADMIN_PASSWORD=AdminLoad123! \
   k6 run loadtest/smoke.js
 ```
 
@@ -322,7 +324,13 @@ ADMIN_PASSWORD=adminpass \
 
 ## Observability
 
-### Prometheus Metrics (`http://localhost:9090/metrics`)
+### Prometheus Metrics (internal only, `:9090`)
+
+The metrics port is not exposed to the host. Prometheus should scrape from inside the Docker network (`http://api:9090/metrics`). To inspect metrics manually:
+
+```bash
+docker exec ticket-api wget -qO- http://localhost:9090/metrics | head -20
+```
 
 Metrics are served on a separate port from the API to prevent scraping from skewing measurements.
 
@@ -427,7 +435,7 @@ DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable \
   go run ./cmd/seed/
 ```
 
-This creates: `admin@ticket.test` (admin), `user1-3@ticket.test` (users), `banned@ticket.test` (banned), and 4 sample activities.
+This creates: `admin@ticket.test` / `Admin123!` (admin), `user1-3@ticket.test` / `User123!` (users), `banned@ticket.test` / `User123!` (banned), and 4 sample activities.
 
 ### Database
 
