@@ -133,6 +133,22 @@ var (
 			Help: "Total activity counter corrections made by the cleanup service.",
 		},
 	)
+
+	CleanupTickDuration = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "cleanup_tick_duration_seconds",
+			Help:    "Wall-clock time spent in each cleanup tick.",
+			Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0},
+		},
+	)
+
+	CleanupTickTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "cleanup_tick_total",
+			Help: "Total cleanup ticks by result (ok, timeout).",
+		},
+		[]string{"result"},
+	)
 )
 
 // DB connection pool metrics
@@ -190,6 +206,8 @@ func init() {
 		ReservationExpiredTotal,
 		CleanupExpiredPerRun,
 		CounterDriftReconcileTotal,
+		CleanupTickDuration,
+		CleanupTickTotal,
 
 		// DB pool
 		DBConnectionsOpen,
