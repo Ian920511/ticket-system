@@ -5,7 +5,6 @@ import (
 	"net/mail"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 var (
@@ -33,10 +32,10 @@ func Email(s string) (string, error) {
 	return addr.Address, nil
 }
 
-// Password validates that a password is at least 8 characters and at most 72 bytes.
+// Password validates that a password is at least 8 bytes and at most 72 bytes.
 // The byte limit matches bcrypt's maximum input length.
 func Password(s string) error {
-	if utf8.RuneCountInString(s) < 8 {
+	if len(s) < 8 {
 		return ErrTooShort
 	}
 	if len(s) > 72 {

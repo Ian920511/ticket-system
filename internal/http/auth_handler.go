@@ -81,7 +81,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, validator.ErrTooLong) {
 			writeError(w, "password must be at most 72 bytes", http.StatusBadRequest)
 		} else {
-			writeError(w, "password must be at least 8 characters", http.StatusBadRequest)
+			writeError(w, "password must be at least 8 bytes", http.StatusBadRequest)
 		}
 		return
 	}

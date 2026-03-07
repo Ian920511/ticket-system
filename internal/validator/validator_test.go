@@ -42,13 +42,13 @@ func TestPassword(t *testing.T) {
 		wantErr error
 	}{
 		{"valid", "secret12", nil},
-		{"exactly 8 chars", "12345678", nil},
-		{"too short 7 chars", "1234567", validator.ErrTooShort},
-		{"too short 6 chars", "123456", validator.ErrTooShort},
+		{"exactly 8 bytes", "12345678", nil},
+		{"too short 7 bytes", "1234567", validator.ErrTooShort},
+		{"too short 6 bytes", "123456", validator.ErrTooShort},
 		{"empty", "", validator.ErrTooShort},
 		{"exactly 72 bytes", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil},
 		{"73 bytes too long", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", validator.ErrTooLong},
-		{"2 emojis 8 bytes too short", "😀😀", validator.ErrTooShort},
+		{"2 emojis 8 bytes valid", "😀😀", nil},
 		{"8 emojis 32 bytes valid", "😀😀😀😀😀😀😀😀", nil},
 		{"18 emojis 72 bytes exactly max", "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", nil},
 		{"19 emojis 76 bytes too long", "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", validator.ErrTooLong},
