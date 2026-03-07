@@ -35,7 +35,7 @@ var testDB *sql.DB
 const schema = `
 CREATE TABLE IF NOT EXISTS users (
     id           UUID        PRIMARY KEY,
-    email        TEXT        UNIQUE NOT NULL,
+    email        VARCHAR(255) UNIQUE NOT NULL,
     password     TEXT        NOT NULL,
     role         TEXT        NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
     status       TEXT        NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned')),
@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS users (
 
 CREATE TABLE IF NOT EXISTS activities (
     id                   BIGSERIAL PRIMARY KEY,
-    name                 TEXT NOT NULL,
+    name                 VARCHAR(255) NOT NULL,
     total_tickets        INT  NOT NULL,
     confirmed_tickets    INT  NOT NULL DEFAULT 0,
     active_reservations  INT  NOT NULL DEFAULT 0,
@@ -70,6 +70,9 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at     TIMESTAMP NOT NULL DEFAULT NOW(),
     reservation_id UUID      UNIQUE REFERENCES reservations(id)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reservations_user_activity_confirmed
+  ON reservations (user_id, activity_id) WHERE status = 'confirmed';
 `
 
 func TestMain(m *testing.M) {
