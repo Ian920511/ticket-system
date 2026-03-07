@@ -32,9 +32,11 @@ return redis.call('LPUSH', KEYS[1], ARGV[2])
 // waitEntry holds in-process channels for a single queued token.
 //   - ready: dispatcher → WaitTurn (buffered 1). nil = your turn.
 //   - done:  WaitTurn/Leave → dispatcher (closed to unblock after processing).
+//   - doneOnce: ensures done is closed exactly once (race: Leave vs WaitTurn.closeCh).
 type waitEntry struct {
-	ready chan error
-	done  chan struct{}
+	ready    chan error
+	done     chan struct{}
+	doneOnce sync.Once
 }
 
 // RedisQueue is a Redis-backed FIFO queue.
@@ -221,7 +223,7 @@ func (q *RedisQueue) WaitTurn(ctx context.Context, token Token) error {
 		q.mu.Lock()
 		delete(q.waiters, token)
 		q.mu.Unlock()
-		safeClose(entry.done)
+		entry.doneOnce.Do(func() { close(entry.done) })
 		q.rdb.LRem(context.Background(), q.listKey, 0, string(token))
 		return appErr.ErrQueueClosed
 
@@ -230,7 +232,7 @@ func (q *RedisQueue) WaitTurn(ctx context.Context, token Token) error {
 		q.mu.Lock()
 		delete(q.waiters, token)
 		q.mu.Unlock()
-		safeClose(entry.done)
+		entry.doneOnce.Do(func() { close(entry.done) })
 		// Use Background context because caller's ctx is already cancelled.
 		q.rdb.LRem(context.Background(), q.listKey, 0, string(token))
 		q.cleanupRedisKeys(token)
@@ -248,7 +250,7 @@ func (q *RedisQueue) Leave(token Token) {
 
 	if entry != nil {
 		// Closing done unblocks the dispatcher so it can serve the next token.
-		safeClose(entry.done)
+		entry.doneOnce.Do(func() { close(entry.done) })
 	}
 	q.cleanupRedisKeys(token)
 }
@@ -342,8 +344,3 @@ func (q *RedisQueue) cleanupRedisKeys(token Token) {
 	q.rdb.Del(ctx, fmt.Sprintf(q.tokenFmt, token))
 }
 
-// safeClose closes a channel exactly once; a second call is a no-op.
-func safeClose(ch chan struct{}) {
-	defer func() { recover() }()
-	close(ch)
-}
