@@ -120,6 +120,12 @@ curl -s http://localhost:9090/metrics | grep 'cleanup_expired_per_run'
 
 # CleanupService 修正 counter drift 的次數
 curl -s http://localhost:9090/metrics | grep 'counter_drift_reconcile_total'
+
+# CleanupService 每 tick 耗時分布（OTel 新增）
+curl -s http://localhost:9090/metrics | grep 'cleanup_tick_duration_seconds'
+
+# CleanupService tick 結果計數（ok / timeout）
+curl -s http://localhost:9090/metrics | grep 'cleanup_tick_total'
 ```
 
 | Metric | 說明 |
@@ -136,6 +142,9 @@ curl -s http://localhost:9090/metrics | grep 'counter_drift_reconcile_total'
 | `reservation_cancel_total{result="already_cancelled"}` | 重複取消（410） |
 | `reservation_expired_total` | Cleanup service 累計過期總數 |
 | `cleanup_expired_per_run` | 每次 cleanup tick 的過期數量分布 |
+| `cleanup_tick_duration_seconds` | 每次 cleanup tick 的實際耗時（histogram） |
+| `cleanup_tick_total{result="ok"}` | cleanup tick 正常完成次數 |
+| `cleanup_tick_total{result="timeout"}` | cleanup tick 因 runTimeout 逾時次數 |
 | `counter_drift_reconcile_total` | CleanupService 偵測到 counter drift 後自動修正的次數 |
 
 ---
@@ -179,7 +188,7 @@ curl -s http://localhost:9090/metrics | grep 'go_gc_duration_seconds_count'
 
 ```bash
 curl -s http://localhost:9090/metrics | grep -E \
-  'http_requests_total|http_requests_in_flight|queue_depth|queue_enqueue_total|reservation_create_total|reservation_confirm_total|reservation_cancel_total|reservation_expired_total|cleanup_expired_per_run|db_connections_open|db_connections_in_use'
+  'http_requests_total|http_requests_in_flight|queue_depth|queue_enqueue_total|reservation_create_total|reservation_confirm_total|reservation_cancel_total|reservation_expired_total|cleanup_expired_per_run|cleanup_tick_duration_seconds_count|cleanup_tick_total|db_connections_open|db_connections_in_use'
 ```
 
 ---
@@ -194,6 +203,7 @@ curl -s http://localhost:9090/metrics | grep -E \
 | Queue 有被使用 | `grep queue_enqueue_total` | `result="success"` > 0 |
 | Reservation 建立成功 | `grep reservation_create_total` | `result="success"` > 0 |
 | Reservation 取消 metric 存在 | `grep reservation_cancel_total` | 有 label 列出 |
+| Cleanup tick 有執行 | `grep cleanup_tick_total` | `result="ok"` > 0 |
 | DB 連線存在 | `grep db_connections_open` | 值 >= 1 |
 | Go runtime 有收集 | `grep go_goroutines` | 值 > 0 |
 
