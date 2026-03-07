@@ -196,6 +196,14 @@ func TestCreateReservation_InternalError(t *testing.T) {
 	}
 }
 
+func TestCreateReservation_UserBanned(t *testing.T) {
+	svc := &mockReservationService{createErr: appErr.ErrUserBanned}
+	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rr.Code)
+	}
+}
+
 func TestCreateReservation_RequestBodyTooLarge(t *testing.T) {
 	handler := apphttp.NewReservationHandler(&mockReservationService{}, noopLogger())
 	req := httptest.NewRequest(http.MethodPost, "/reservations", strings.NewReader(`{"activity_id":1}`))

@@ -58,6 +58,23 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 	}
 	defer tx.Rollback()
 
+	// Ban check: re-verify user status inside the tx to close the TOCTOU window
+	// between RequireActive middleware and the actual DB write.
+	var userStatus string
+	err = tx.QueryRowContext(ctx,
+		`SELECT status FROM users WHERE id = $1`,
+		userID,
+	).Scan(&userStatus)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return uuid.Nil, appErr.ErrForbidden
+		}
+		return uuid.Nil, err
+	}
+	if userStatus != "active" {
+		return uuid.Nil, appErr.ErrUserBanned
+	}
+
 	// 檢查 user 是否已對此 activity 有 confirmed 或 active(未過期) 的預約
 	var alreadyPurchased bool
 	err = tx.QueryRowContext(ctx, `

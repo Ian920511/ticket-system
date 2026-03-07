@@ -228,6 +228,31 @@ func TestCreateReservation_DuplicateActiveReservation(t *testing.T) {
 	}
 }
 
+func TestCreateReservation_BannedUser(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t) // starts active
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Simulate admin banning the user before CreateReservation.
+	if _, err := testDB.Exec(`UPDATE users SET status = 'banned' WHERE id = $1`, userID); err != nil {
+		t.Fatalf("ban user: %v", err)
+	}
+
+	_, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if !errors.Is(err, appErr.ErrUserBanned) {
+		t.Errorf("expected ErrUserBanned, got %v", err)
+	}
+
+	// No reservation should have been created.
+	var active int
+	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&active)
+	if active != 0 {
+		t.Errorf("expected active_reservations=0, got %d", active)
+	}
+}
+
 // ── ConfirmReservation ────────────────────────────────────────────────────────
 
 func TestConfirmReservation_Basic(t *testing.T) {

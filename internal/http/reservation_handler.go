@@ -108,6 +108,10 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 			h.logger.WarnContext(r.Context(), "already in queue", "activity_id", req.ActivityID, "request_id", reqID)
 			writeError(w, "already in queue", http.StatusConflict)
 
+		case errors.Is(err, appErr.ErrUserBanned):
+			h.logger.WarnContext(r.Context(), "banned user attempted create reservation", "activity_id", req.ActivityID, "request_id", reqID)
+			writeError(w, "forbidden", http.StatusForbidden)
+
 		default:
 			h.logger.ErrorContext(r.Context(), "create reservation failed", "activity_id", req.ActivityID, "request_id", reqID, "error", err)
 			writeError(w, "internal error", http.StatusInternalServerError)
