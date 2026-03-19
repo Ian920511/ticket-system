@@ -40,19 +40,48 @@ func (r *ActivityRepo) CreateActivity(ctx context.Context, name string, totalTic
 	)
 	defer span.End()
 
-	var a Activity
-	err := r.db.QueryRowContext(ctx, `
-		INSERT INTO activities (name, total_tickets, confirmed_tickets, active_reservations)
-		VALUES ($1, $2, 0, 0)
-		RETURNING id, name, total_tickets, confirmed_tickets, active_reservations
-	`, name, totalTickets).Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations)
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
 	}
-	a.AvailableTickets = a.TotalTickets - a.ConfirmedTickets - a.ActiveReservations
-	return &a, nil
+	defer tx.Rollback()
+
+	var id int64
+	if err := tx.QueryRowContext(ctx,
+		`INSERT INTO activities (name) VALUES ($1) RETURNING id`,
+		name,
+	).Scan(&id); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO ticket_stock (activity_id, total_quantity) VALUES ($1, $2)`,
+		id, totalTickets,
+	); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+
+	a := &Activity{
+		ID:                 id,
+		Name:               name,
+		TotalTickets:       totalTickets,
+		ConfirmedTickets:   0,
+		ActiveReservations: 0,
+		AvailableTickets:   totalTickets,
+	}
+	return a, nil
 }
 
 func (r *ActivityRepo) UpdateActivity(ctx context.Context, id int64, name string, totalTickets int) (*Activity, error) {
@@ -65,19 +94,39 @@ func (r *ActivityRepo) UpdateActivity(ctx context.Context, id int64, name string
 	)
 	defer span.End()
 
-	var a Activity
-	err := r.db.QueryRowContext(ctx, `
-		UPDATE activities
-		SET name = $2, total_tickets = $3
-		WHERE id = $1
-		RETURNING id, name, total_tickets, confirmed_tickets, active_reservations
-	`, id, name, totalTickets).Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations)
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			span.RecordError(appErr.ErrActivityNotFound)
-			span.SetStatus(codes.Error, appErr.ErrActivityNotFound.Error())
-			return nil, appErr.ErrActivityNotFound
-		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE activities SET name = $2 WHERE id = $1`,
+		id, name,
+	)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		span.RecordError(appErr.ErrActivityNotFound)
+		span.SetStatus(codes.Error, appErr.ErrActivityNotFound.Error())
+		return nil, appErr.ErrActivityNotFound
+	}
+
+	var a Activity
+	a.ID = id
+	a.Name = name
+	err = tx.QueryRowContext(ctx, `
+		UPDATE ticket_stock
+		SET total_quantity = $2
+		WHERE activity_id = $1
+		RETURNING total_quantity, confirmed_quantity, active_reservations
+	`, id, totalTickets).Scan(&a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations)
+	if err != nil {
 		if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23514" {
 			span.RecordError(appErr.ErrActivityCapacityViolation)
 			span.SetStatus(codes.Error, appErr.ErrActivityCapacityViolation.Error())
@@ -87,6 +136,13 @@ func (r *ActivityRepo) UpdateActivity(ctx context.Context, id int64, name string
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
 	}
+
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+
 	a.AvailableTickets = a.TotalTickets - a.ConfirmedTickets - a.ActiveReservations
 	return &a, nil
 }
@@ -99,9 +155,12 @@ func (r *ActivityRepo) ListActivities(ctx context.Context, limit, offset int) ([
 	defer span.End()
 
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, name, total_tickets, confirmed_tickets, active_reservations, COUNT(*) OVER() AS total
-		FROM activities
-		ORDER BY id DESC
+		SELECT a.id, a.name,
+		       ts.total_quantity, ts.confirmed_quantity, ts.active_reservations,
+		       COUNT(*) OVER() AS total
+		FROM activities a
+		JOIN ticket_stock ts ON ts.activity_id = a.id
+		ORDER BY a.id DESC
 		LIMIT $1 OFFSET $2
 	`, limit, offset)
 	if err != nil {
@@ -138,9 +197,11 @@ func (r *ActivityRepo) GetActivity(ctx context.Context, id int64) (*Activity, er
 
 	var a Activity
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, name, total_tickets, confirmed_tickets, active_reservations
-		FROM activities
-		WHERE id = $1
+		SELECT a.id, a.name,
+		       ts.total_quantity, ts.confirmed_quantity, ts.active_reservations
+		FROM activities a
+		JOIN ticket_stock ts ON ts.activity_id = a.id
+		WHERE a.id = $1
 	`, id).Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations)
 	if err != nil {
 		if err == sql.ErrNoRows {

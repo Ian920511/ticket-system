@@ -98,11 +98,11 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 	// 檢查 availability：使用實際 reservation 行數而非計數器，避免計數器漂移造成超賣
 	var newActive int
 	err = tx.QueryRowContext(ctx, `
-		UPDATE activities
+		UPDATE ticket_stock
 		SET active_reservations = active_reservations + 1
-		WHERE id = $1
+		WHERE activity_id = $1
 		  AND (
-		    total_tickets - confirmed_tickets - (
+		    total_quantity - confirmed_quantity - (
 		      SELECT COUNT(*) FROM reservations r
 		      WHERE r.activity_id = $1 AND r.status = 'active'
 		    )
@@ -230,13 +230,13 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 		return err
 	}
 
-	// activities：confirmed +1 / active -1
+	// ticket_stock：confirmed +1 / active -1
 	res, err := tx.ExecContext(ctx, `
-		UPDATE activities
-		SET confirmed_tickets = confirmed_tickets + 1,
+		UPDATE ticket_stock
+		SET confirmed_quantity  = confirmed_quantity + 1,
 		    active_reservations = active_reservations - 1
-		WHERE id = $1
-		  AND confirmed_tickets < total_tickets
+		WHERE activity_id = $1
+		  AND confirmed_quantity  < total_quantity
 		  AND active_reservations > 0
 	`, activityID)
 
@@ -347,9 +347,9 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 	//Decrement active_reservations per activity (still in same tx)
 	for _, g := range groups {
 		res, err := tx.ExecContext(ctx, `
-			UPDATE activities
+			UPDATE ticket_stock
 			SET active_reservations = active_reservations - $2
-			WHERE id = $1
+			WHERE activity_id = $1
 			  AND active_reservations >= $2
 		`, g.ActivityID, g.Cnt)
 		if err != nil {
@@ -482,9 +482,9 @@ func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID u
 
 	// Decrement active_reservations for the activity.
 	res, err := tx.ExecContext(ctx, `
-		UPDATE activities
+		UPDATE ticket_stock
 		SET active_reservations = active_reservations - 1
-		WHERE id = $1
+		WHERE activity_id = $1
 		  AND active_reservations > 0
 	`, activityID)
 	if err != nil {
@@ -518,18 +518,18 @@ func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, error) 
 	defer span.End()
 
 	res, err := r.db.ExecContext(ctx, `
-		UPDATE activities a
+		UPDATE ticket_stock ts
 		SET active_reservations = sub.actual_count
 		FROM (
 			SELECT
-				a.id,
+				ts2.activity_id,
 				COUNT(r.id) AS actual_count
-			FROM activities a
-			LEFT JOIN reservations r ON r.activity_id = a.id AND r.status = 'active'
-			GROUP BY a.id
+			FROM ticket_stock ts2
+			LEFT JOIN reservations r ON r.activity_id = ts2.activity_id AND r.status = 'active'
+			GROUP BY ts2.activity_id
 		) sub
-		WHERE a.id = sub.id
-		  AND a.active_reservations != sub.actual_count
+		WHERE ts.activity_id = sub.activity_id
+		  AND ts.active_reservations != sub.actual_count
 	`)
 	if err != nil {
 		span.RecordError(err)
