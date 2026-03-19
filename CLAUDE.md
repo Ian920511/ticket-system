@@ -10,8 +10,13 @@ Think in terms of concurrency, consistency, and performance — this is NOT a CR
 ## Domain Model
 
 ```
+activities ──< ticket_stock
 User → Reservation → Order → Payment
 ```
+
+**Activity** — event metadata only (id, name); does NOT store stock counters.
+
+**ticket_stock** — owns all inventory for an activity (1:1 with Activity); columns: `activity_id` (FK → activities, UNIQUE), `total_quantity`, `confirmed_quantity`, `active_reservations`. All stock reads and writes must target this table.
 
 **Reservation** — temporary seat hold; status: `active | confirmed | expired`; TTL: 5 min; must expire automatically if unpaid.
 
@@ -22,10 +27,12 @@ User → Reservation → Order → Payment
 ## Critical Invariants
 
 ```
-available_stock = total_inventory - confirmed_orders - active_reservations
+available_stock = ticket_stock.total_quantity
+               - ticket_stock.confirmed_quantity
+               - ticket_stock.active_reservations
 ```
 
-All stock checks must use this derived value — never rely on stale counters or cached values.
+All stock checks must use this derived value — never rely on stale counters or cached values. `activities` table holds no stock data; all inventory reads/writes must operate on `ticket_stock`.
 
 The system must ALWAYS satisfy:
 - Sold tickets ≤ total inventory
@@ -39,7 +46,7 @@ Any code that violates these invariants is incorrect.
 
 ## Concurrency & Consistency
 
-- Reservation creation uses a conditional UPDATE (with subquery) to atomically decrement stock — no `SELECT FOR UPDATE` in the main path
+- Reservation creation uses a conditional UPDATE (with subquery) on `ticket_stock` to atomically increment `active_reservations` — no `SELECT FOR UPDATE` in the main path
 - `SELECT ... FOR UPDATE SKIP LOCKED` is used only in batch expiration (`ExpireReservationsBatch`)
 - Reservation + stock update must be atomic (single transaction)
 - Lock order must be consistent across all code paths to avoid deadlocks
@@ -83,6 +90,13 @@ JWT claims: `user_id`, `email`, `role`, `exp` — user status is NOT in JWT; che
 - Isolation level: **Read Committed** (default) — concurrency controlled via conditional UPDATEs and `FOR UPDATE SKIP LOCKED`, not isolation level changes
 - Use `EXPLAIN ANALYZE` for slow queries — look for Seq Scan, missing indexes, lock contention
 - Index all high-frequency columns; no full table scans on hot paths
+
+**ticket_stock constraints** (DB-enforced):
+- `confirmed_quantity >= 0`
+- `confirmed_quantity <= total_quantity`
+- `active_reservations >= 0`
+- `active_reservations + confirmed_quantity <= total_quantity`
+- UNIQUE on `activity_id` — one stock row per activity
 
 ---
 

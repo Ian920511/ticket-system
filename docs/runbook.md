@@ -333,17 +333,19 @@ All routes are prefixed with `/v1`. Authentication uses `Authorization: Bearer <
 
 | Table | Key Columns | Purpose |
 |-------|-------------|---------|
-| `activities` | `id`, `name`, `total_tickets`, `confirmed_tickets`, `active_reservations` | Inventory |
+| `activities`   | `id`, `name` | Event metadata |
+| `ticket_stock` | `activity_id` (FK), `total_quantity`, `confirmed_quantity`, `active_reservations` | Inventory (1:1 with activities) |
 | `users` | `id UUID`, `email`, `password` (bcrypt), `role`, `status` | Accounts |
 | `reservations` | `id UUID`, `activity_id`, `user_id`, `status`, `expires_at` | Booking lease |
 | `orders` | `id`, `activity_id`, `user_id`, `reservation_id` | Confirmed tickets |
 
 **Reservation lifecycle states:** `active` → `confirmed` | `expired` | `cancelled`
 
-**Activity invariants (enforced by CHECK constraints):**
+**ticket_stock invariants (enforced by CHECK constraints):**
 - `active_reservations >= 0`
-- `confirmed_tickets <= total_tickets`
-- `active_reservations + confirmed_tickets <= total_tickets`
+- `confirmed_quantity >= 0`
+- `confirmed_quantity <= total_quantity`
+- `active_reservations + confirmed_quantity <= total_quantity`
 
 ### Run Migrations
 
@@ -365,10 +367,12 @@ goose -dir migrations postgres "$DATABASE_URL" down-to 20260205170922
 
 Check inventory state:
 ```sql
-SELECT id, name, total_tickets, confirmed_tickets, active_reservations,
-       total_tickets - confirmed_tickets - active_reservations AS remaining
-FROM activities
-ORDER BY id;
+SELECT a.id, a.name,
+       ts.total_quantity, ts.confirmed_quantity, ts.active_reservations,
+       ts.total_quantity - ts.confirmed_quantity - ts.active_reservations AS remaining
+FROM activities a
+JOIN ticket_stock ts ON ts.activity_id = a.id
+ORDER BY a.id;
 ```
 
 Check active reservations with expiry:
@@ -383,12 +387,12 @@ ORDER BY r.expires_at;
 
 Manually reconcile counter drift:
 ```sql
-UPDATE activities a
+UPDATE ticket_stock
 SET active_reservations = (
     SELECT COUNT(*) FROM reservations r
-    WHERE r.activity_id = a.id AND r.status = 'active'
+    WHERE r.activity_id = ticket_stock.activity_id AND r.status = 'active'
 )
-WHERE id = <activity_id>;
+WHERE activity_id = <activity_id>;
 ```
 
 Count expired-but-unprocessed reservations (cleanup backlog):
@@ -695,12 +699,12 @@ GitHub Actions runs on every push/PR:
 
 **Symptom:** `reservation_create_total{result="sold_out"}` > 0 or HTTP 409 responses.
 
-**Cause:** `active_reservations + confirmed_tickets >= total_tickets` for the requested activity.
+**Cause:** `active_reservations + confirmed_quantity >= total_quantity` in `ticket_stock` for the requested activity.
 
 **Resolution:**
 - Expected behavior when inventory is exhausted
-- To add tickets: `UPDATE activities SET total_tickets = <new_total> WHERE id = <id>;`
-- Ensure new total is ≥ existing `confirmed_tickets`
+- To add tickets: `UPDATE ticket_stock SET total_quantity = <new_total> WHERE activity_id = <id>;`
+- Ensure new total is ≥ existing `confirmed_quantity`
 
 ---
 
@@ -708,19 +712,19 @@ GitHub Actions runs on every push/PR:
 
 **Symptom:** `counter_drift_reconcile_total` metric is non-zero.
 
-**Cause:** `active_reservations` counter in `activities` table drifted from actual count of active reservation rows. Possible causes: manual DB edits, migration side effects, application bug.
+**Cause:** `active_reservations` counter in `ticket_stock` table drifted from actual count of active reservation rows. Possible causes: manual DB edits, migration side effects, application bug.
 
 **Resolution:**
 1. Auto-reconciliation fires automatically — check if the drift is self-correcting
 2. Investigate root cause in logs around the time of drift
 3. Manual reconciliation if needed:
    ```sql
-   UPDATE activities a
+   UPDATE ticket_stock
    SET active_reservations = (
        SELECT COUNT(*) FROM reservations r
-       WHERE r.activity_id = a.id AND r.status = 'active'
+       WHERE r.activity_id = ticket_stock.activity_id AND r.status = 'active'
    )
-   WHERE id = <activity_id>;
+   WHERE activity_id = <activity_id>;
    ```
 4. If recurring, treat as a bug — file an issue
 

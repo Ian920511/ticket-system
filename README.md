@@ -78,9 +78,9 @@ POST /v1/reservations
         │
         ▼
  CreateReservation (DB)
-  ├── Lock activity row (FOR UPDATE)
-  ├── Check: total_tickets - confirmed - active > 0
-  ├── Increment active_reservations
+  ├── Conditional UPDATE on ticket_stock (atomic availability check)
+  ├── Check: total_quantity - confirmed_quantity - active > 0
+  ├── Increment ticket_stock.active_reservations
   └── Insert reservation (status=active, TTL=30s)
         │
         ▼
@@ -95,9 +95,11 @@ POST /v1/reservations/{id}/confirm    DELETE /v1/reservations/{id}
  ConfirmReservation (DB transaction)  CancelReservation (DB transaction)
   ├── Check status=active AND          ├── Check status=active AND owner
   │   expires_at > now()               ├── Set reservation status=cancelled
-  ├── Decrement active_reservations    └── Decrement active_reservations
-  ├── Increment confirmed_tickets
-  ├── Create order record                  204 (slot released immediately)
+  ├── Decrement ticket_stock            └── Decrement ticket_stock
+  │   .active_reservations                 .active_reservations
+  ├── Increment ticket_stock                204 (slot released immediately)
+  │   .confirmed_quantity
+  ├── Create order record
   └── Set reservation status=confirmed
         │
         ▼
@@ -106,7 +108,7 @@ POST /v1/reservations/{id}/confirm    DELETE /v1/reservations/{id}
 
 Background cleanup (every 5s):
   expired active reservations ──► status=expired
-                                   active_reservations decremented
+                                   ticket_stock.active_reservations decremented
 ```
 
 ---
@@ -219,7 +221,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/v1/users/me` | User | My profile + reservations + orders |
 | GET | `/v1/orders` | User | My orders (paginated) |
 | POST | `/v1/activities` | Admin | Create activity |
-| PUT | `/v1/activities/{id}` | Admin | Update activity (name, total_tickets) |
+| PUT | `/v1/activities/{id}` | Admin | Update activity (name, total_quantity) |
 | GET | `/v1/admin/users` | Admin | List all users (paginated) |
 | POST | `/v1/users/{id}/ban` | Admin | Ban a user |
 | DELETE | `/v1/users/{id}/ban` | Admin | Unban a user |
