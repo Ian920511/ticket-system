@@ -10,7 +10,7 @@ Think in terms of concurrency, consistency, and performance — this is NOT a CR
 ## Domain Model
 
 ```
-activities ──< ticket_stock
+Activity ──< ticket_stock
 User → Reservation → Order → Payment
 ```
 
