@@ -49,7 +49,7 @@ func skipIfNoDB(t *testing.T) {
 
 func truncateAllSvc(t *testing.T) {
 	t.Helper()
-	_, err := testDB.Exec("TRUNCATE orders, reservations, activities, users RESTART IDENTITY CASCADE")
+	_, err := testDB.Exec("TRUNCATE orders, reservations, ticket_stock, activities, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("truncateAll: %v", err)
 	}
@@ -59,11 +59,17 @@ func insertActivitySvc(t *testing.T, totalTickets int) int64 {
 	t.Helper()
 	var id int64
 	err := testDB.QueryRow(
-		`INSERT INTO activities (name, total_tickets) VALUES ($1, $2) RETURNING id`,
-		fmt.Sprintf("act-%d", time.Now().UnixNano()), totalTickets,
+		`INSERT INTO activities (name) VALUES ($1) RETURNING id`,
+		fmt.Sprintf("act-%d", time.Now().UnixNano()),
 	).Scan(&id)
 	if err != nil {
 		t.Fatalf("insertActivity: %v", err)
+	}
+	if _, err := testDB.Exec(
+		`INSERT INTO ticket_stock (activity_id, total_quantity) VALUES ($1, $2)`,
+		id, totalTickets,
+	); err != nil {
+		t.Fatalf("insertActivity ticket_stock: %v", err)
 	}
 	return id
 }
@@ -94,7 +100,7 @@ func getReservationStatus(t *testing.T, id uuid.UUID) string {
 func getActiveCount(t *testing.T, actID int64) int {
 	t.Helper()
 	var count int
-	err := testDB.QueryRow(`SELECT active_reservations FROM activities WHERE id = $1`, actID).Scan(&count)
+	err := testDB.QueryRow(`SELECT active_reservations FROM ticket_stock WHERE activity_id = $1`, actID).Scan(&count)
 	if err != nil {
 		t.Fatalf("getActiveCount(%d): %v", actID, err)
 	}
@@ -283,7 +289,7 @@ func TestCleanupServiceRealDB_DriftReconcile(t *testing.T) {
 	// Corrupt the counter to 1 (actual is 2) to force drift detection.
 	// ExpireReservationsBatch will try to decrement by 2, fail (1 < 2),
 	// return ErrActiveReservationsDrift, and trigger ReconcileCounters.
-	if _, err := testDB.Exec(`UPDATE activities SET active_reservations = 1 WHERE id = $1`, actID); err != nil {
+	if _, err := testDB.Exec(`UPDATE ticket_stock SET active_reservations = 1 WHERE activity_id = $1`, actID); err != nil {
 		t.Fatalf("corrupt counter: %v", err)
 	}
 

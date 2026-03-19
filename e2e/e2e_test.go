@@ -63,14 +63,19 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS activities (
-    id                   BIGSERIAL PRIMARY KEY,
-    name                 VARCHAR(255) NOT NULL,
-    total_tickets        INT  NOT NULL,
-    confirmed_tickets    INT  NOT NULL DEFAULT 0,
-    active_reservations  INT  NOT NULL DEFAULT 0,
-    CONSTRAINT chk_active_reservations_nonneg_t     CHECK (active_reservations >= 0),
-    CONSTRAINT chk_confirmed_le_total_t             CHECK (confirmed_tickets   <= total_tickets),
-    CONSTRAINT chk_active_plus_confirmed_le_total_t CHECK (active_reservations + confirmed_tickets <= total_tickets)
+    id   BIGSERIAL    PRIMARY KEY,
+    name VARCHAR(255) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ticket_stock (
+    activity_id         BIGINT PRIMARY KEY REFERENCES activities(id) ON DELETE CASCADE,
+    total_quantity      INT    NOT NULL CHECK (total_quantity >= 0),
+    confirmed_quantity  INT    NOT NULL DEFAULT 0 CHECK (confirmed_quantity >= 0),
+    active_reservations INT    NOT NULL DEFAULT 0 CHECK (active_reservations >= 0),
+    CONSTRAINT chk_ts_confirmed_le_total_t
+        CHECK (confirmed_quantity <= total_quantity),
+    CONSTRAINT chk_ts_active_plus_confirmed_le_total_t
+        CHECK (active_reservations + confirmed_quantity <= total_quantity)
 );
 
 CREATE TABLE IF NOT EXISTS reservations (
@@ -129,7 +134,7 @@ func TestMain(m *testing.M) {
 // truncateAll removes all rows between test cases.
 func truncateAll(t *testing.T) {
 	t.Helper()
-	_, err := testDB.Exec("TRUNCATE orders, reservations, activities, users RESTART IDENTITY CASCADE")
+	_, err := testDB.Exec("TRUNCATE orders, reservations, ticket_stock, activities, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("truncateAll: %v", err)
 	}

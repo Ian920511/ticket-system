@@ -43,14 +43,19 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS activities (
-    id                   BIGSERIAL PRIMARY KEY,
-    name                 VARCHAR(255) NOT NULL,
-    total_tickets        INT  NOT NULL,
-    confirmed_tickets    INT  NOT NULL DEFAULT 0,
-    active_reservations  INT  NOT NULL DEFAULT 0,
-    CONSTRAINT chk_active_reservations_nonneg_t     CHECK (active_reservations >= 0),
-    CONSTRAINT chk_confirmed_le_total_t             CHECK (confirmed_tickets   <= total_tickets),
-    CONSTRAINT chk_active_plus_confirmed_le_total_t CHECK (active_reservations + confirmed_tickets <= total_tickets)
+    id   BIGSERIAL    PRIMARY KEY,
+    name VARCHAR(255) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ticket_stock (
+    activity_id         BIGINT PRIMARY KEY REFERENCES activities(id) ON DELETE CASCADE,
+    total_quantity      INT    NOT NULL CHECK (total_quantity >= 0),
+    confirmed_quantity  INT    NOT NULL DEFAULT 0 CHECK (confirmed_quantity >= 0),
+    active_reservations INT    NOT NULL DEFAULT 0 CHECK (active_reservations >= 0),
+    CONSTRAINT chk_ts_confirmed_le_total_t
+        CHECK (confirmed_quantity <= total_quantity),
+    CONSTRAINT chk_ts_active_plus_confirmed_le_total_t
+        CHECK (active_reservations + confirmed_quantity <= total_quantity)
 );
 
 CREATE TABLE IF NOT EXISTS reservations (
@@ -102,7 +107,7 @@ func TestMain(m *testing.M) {
 // truncateAll removes all rows between test cases.
 func truncateAll(t *testing.T) {
 	t.Helper()
-	if _, err := testDB.Exec("TRUNCATE orders, reservations, activities, users RESTART IDENTITY CASCADE"); err != nil {
+	if _, err := testDB.Exec("TRUNCATE orders, reservations, ticket_stock, activities, users RESTART IDENTITY CASCADE"); err != nil {
 		t.Fatalf("truncateAll: %v", err)
 	}
 }
@@ -112,11 +117,17 @@ func insertActivity(t *testing.T, totalTickets int) int64 {
 	t.Helper()
 	var id int64
 	err := testDB.QueryRow(
-		`INSERT INTO activities (name, total_tickets) VALUES ($1, $2) RETURNING id`,
-		fmt.Sprintf("test-%d", time.Now().UnixNano()), totalTickets,
+		`INSERT INTO activities (name) VALUES ($1) RETURNING id`,
+		fmt.Sprintf("test-%d", time.Now().UnixNano()),
 	).Scan(&id)
 	if err != nil {
 		t.Fatalf("insertActivity: %v", err)
+	}
+	if _, err := testDB.Exec(
+		`INSERT INTO ticket_stock (activity_id, total_quantity) VALUES ($1, $2)`,
+		id, totalTickets,
+	); err != nil {
+		t.Fatalf("insertActivity ticket_stock: %v", err)
 	}
 	return id
 }
@@ -157,7 +168,7 @@ func TestCreateReservation_Basic(t *testing.T) {
 	}
 
 	var active int
-	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&active)
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&active)
 	if active != 1 {
 		t.Errorf("expected active_reservations=1, got %d", active)
 	}
@@ -250,7 +261,7 @@ func TestCreateReservation_BannedUser(t *testing.T) {
 
 	// No reservation should have been created.
 	var active int
-	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&active)
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&active)
 	if active != 0 {
 		t.Errorf("expected active_reservations=0, got %d", active)
 	}
@@ -276,10 +287,10 @@ func TestConfirmReservation_Basic(t *testing.T) {
 
 	var confirmed, active int
 	testDB.QueryRow(
-		"SELECT confirmed_tickets, active_reservations FROM activities WHERE id = $1", activityID,
+		"SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID,
 	).Scan(&confirmed, &active)
 	if confirmed != 1 {
-		t.Errorf("expected confirmed_tickets=1, got %d", confirmed)
+		t.Errorf("expected confirmed_quantity=1, got %d", confirmed)
 	}
 	if active != 0 {
 		t.Errorf("expected active_reservations=0, got %d", active)
@@ -426,7 +437,7 @@ func TestExpireReservationsBatch_Basic(t *testing.T) {
 	}
 
 	var active int
-	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&active)
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&active)
 	if active != 0 {
 		t.Errorf("expected active_reservations=0, got %d", active)
 	}
@@ -539,7 +550,7 @@ func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
 
 	var active, confirmed, total int
 	testDB.QueryRow(
-		"SELECT total_tickets, confirmed_tickets, active_reservations FROM activities WHERE id = $1",
+		"SELECT total_quantity, confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1",
 		activityID,
 	).Scan(&total, &confirmed, &active)
 
@@ -596,7 +607,7 @@ func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
 
 	var confirmed, total int
 	testDB.QueryRow(
-		"SELECT total_tickets, confirmed_tickets FROM activities WHERE id = $1", activityID,
+		"SELECT total_quantity, confirmed_quantity FROM ticket_stock WHERE activity_id = $1", activityID,
 	).Scan(&total, &confirmed)
 
 	if confirmed > total {
@@ -607,7 +618,7 @@ func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
 
 // TestConcurrentConfirm_SameReservation fires N goroutines all trying to
 // confirm the same reservation; exactly one should succeed and DB state must
-// reflect confirmed_tickets == 1.
+// reflect confirmed_quantity == 1.
 func TestConcurrentConfirm_SameReservation(t *testing.T) {
 	truncateAll(t)
 
@@ -645,10 +656,10 @@ func TestConcurrentConfirm_SameReservation(t *testing.T) {
 
 	var confirmed int
 	testDB.QueryRow(
-		"SELECT confirmed_tickets FROM activities WHERE id = $1", activityID,
+		"SELECT confirmed_quantity FROM ticket_stock WHERE activity_id = $1", activityID,
 	).Scan(&confirmed)
 	if confirmed != 1 {
-		t.Errorf("expected confirmed_tickets=1, got %d", confirmed)
+		t.Errorf("expected confirmed_quantity=1, got %d", confirmed)
 	}
 }
 
@@ -708,7 +719,7 @@ func TestConcurrentCancelAndConfirm_SameReservation(t *testing.T) {
 
 	var confirmed, active, total int
 	testDB.QueryRow(
-		"SELECT confirmed_tickets, active_reservations, total_tickets FROM activities WHERE id = $1", activityID,
+		"SELECT confirmed_quantity, active_reservations, total_quantity FROM ticket_stock WHERE activity_id = $1", activityID,
 	).Scan(&confirmed, &active, &total)
 	if confirmed+active > total {
 		t.Errorf("counter overflow: confirmed=%d active=%d total=%d", confirmed, active, total)
@@ -740,7 +751,7 @@ func TestCreateReservation_NoOversellWithDriftedCounter(t *testing.T) {
 
 	// Simulate counter drift: force active_reservations back to 0.
 	if _, err := testDB.Exec(
-		"UPDATE activities SET active_reservations = 0 WHERE id = $1", activityID,
+		"UPDATE ticket_stock SET active_reservations = 0 WHERE activity_id = $1", activityID,
 	); err != nil {
 		t.Fatalf("manual counter reset: %v", err)
 	}
@@ -783,9 +794,9 @@ func TestReconcileCounters_FixesDrift(t *testing.T) {
 	activityID := insertActivity(t, 100)
 
 	// Artificially set counter to a value > actual active reservations (drift scenario).
-	// Must satisfy: active_reservations + confirmed_tickets <= total_tickets.
+	// Must satisfy: active_reservations + confirmed_quantity <= total_quantity.
 	if _, err := testDB.Exec(
-		"UPDATE activities SET active_reservations = 5 WHERE id = $1", activityID,
+		"UPDATE ticket_stock SET active_reservations = 5 WHERE activity_id = $1", activityID,
 	); err != nil {
 		t.Fatalf("simulate drift: %v", err)
 	}
@@ -800,7 +811,7 @@ func TestReconcileCounters_FixesDrift(t *testing.T) {
 
 	// Counter should now reflect actual active reservation count (0).
 	var counter int
-	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&counter)
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&counter)
 	if counter != 0 {
 		t.Errorf("expected counter corrected to 0, got %d", counter)
 	}
@@ -853,7 +864,7 @@ func TestCancelReservation_Basic(t *testing.T) {
 	}
 
 	var active int
-	testDB.QueryRow("SELECT active_reservations FROM activities WHERE id = $1", activityID).Scan(&active)
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&active)
 	if active != 0 {
 		t.Errorf("expected active_reservations=0, got %d", active)
 	}
