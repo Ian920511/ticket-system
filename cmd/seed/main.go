@@ -80,14 +80,24 @@ func main() {
 	}
 
 	for _, a := range activities {
-		_, err = db.ExecContext(ctx,
-			`INSERT INTO activities (name, total_tickets)
-			 SELECT $1::text, $2
-			 WHERE NOT EXISTS (SELECT 1 FROM activities WHERE name = $1::text)`,
-			a.name, a.totalTickets,
-		)
-		if err != nil {
+		var id int64
+		err = db.QueryRowContext(ctx,
+			`INSERT INTO activities (name)
+			 SELECT $1::text
+			 WHERE NOT EXISTS (SELECT 1 FROM activities WHERE name = $1::text)
+			 RETURNING id`,
+			a.name,
+		).Scan(&id)
+		if err != nil && err != sql.ErrNoRows {
 			log.Fatalf("insert activity %q: %v", a.name, err)
+		}
+		if id > 0 {
+			if _, err = db.ExecContext(ctx,
+				`INSERT INTO ticket_stock (activity_id, total_quantity) VALUES ($1, $2)`,
+				id, a.totalTickets,
+			); err != nil {
+				log.Fatalf("insert ticket_stock %q: %v", a.name, err)
+			}
 		}
 		log.Printf("activity ready: %s (%d tickets)", a.name, a.totalTickets)
 	}
