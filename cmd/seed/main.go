@@ -80,24 +80,35 @@ func main() {
 	}
 
 	for _, a := range activities {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			log.Fatalf("begin tx for activity %q: %v", a.name, err)
+		}
 		var id int64
-		err = db.QueryRowContext(ctx,
+		err = tx.QueryRowContext(ctx,
 			`INSERT INTO activities (name)
 			 SELECT $1::text
 			 WHERE NOT EXISTS (SELECT 1 FROM activities WHERE name = $1::text)
 			 RETURNING id`,
 			a.name,
 		).Scan(&id)
-		if err != nil && err != sql.ErrNoRows {
-			log.Fatalf("insert activity %q: %v", a.name, err)
-		}
-		if id > 0 {
-			if _, err = db.ExecContext(ctx,
+		switch {
+		case err == nil:
+			if _, err = tx.ExecContext(ctx,
 				`INSERT INTO ticket_stock (activity_id, total_quantity) VALUES ($1, $2)`,
 				id, a.totalTickets,
 			); err != nil {
+				tx.Rollback()
 				log.Fatalf("insert ticket_stock %q: %v", a.name, err)
 			}
+		case err == sql.ErrNoRows:
+			// activity already exists; skip
+		default:
+			tx.Rollback()
+			log.Fatalf("insert activity %q: %v", a.name, err)
+		}
+		if err := tx.Commit(); err != nil {
+			log.Fatalf("commit activity %q: %v", a.name, err)
 		}
 		log.Printf("activity ready: %s (%d tickets)", a.name, a.totalTickets)
 	}
