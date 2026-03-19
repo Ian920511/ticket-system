@@ -1029,3 +1029,75 @@ deployments with rolling restarts. Queue state survives process crashes.
 The deduplication invariant is self-healing via TTL. The path to multi-instance
 support is clear: replace in-process channel signaling with Redis Pub/Sub.
 Persistent or recurring drift is still caught by the second-drift fatal-error path.
+
+---
+
+## Decision 20: Extract Inventory Counters to Dedicated ticket_stock Table
+
+### Context
+
+Decision 16 introduced `active_reservations` as a counter column on the `activities`
+table to replace COUNT-based availability checks. Decision 17 added
+`confirmed_quantity` and `total_quantity` to complete the inventory picture.
+
+All three counters were co-located on `activities` alongside event metadata
+(name, description, date, etc.).
+
+### Problem
+
+Mixing inventory counters with activity metadata on a single table creates
+two undesirable coupling effects:
+
+1. **Lock contention across unrelated operations**: Every high-frequency counter
+   update (CreateReservation, ConfirmReservation, ExpireReservationsBatch) locks
+   the same row that metadata reads also touch. Even read-only queries against
+   activity metadata (e.g. listing events) compete for buffer/visibility with
+   concurrent counter writes.
+
+2. **Semantic mismatch**: `activities` represents stable event metadata; inventory
+   counters are volatile, write-heavy operational state. Putting them on the same
+   row couples two very different access patterns and makes each harder to evolve
+   independently.
+
+### Decision
+
+Extract all inventory counters into a dedicated `ticket_stock` table:
+
+- Columns: `activity_id` (FK → activities, UNIQUE), `total_quantity`,
+  `confirmed_quantity`, `active_reservations`
+- 1:1 relationship enforced by UNIQUE on `activity_id`
+- All stock reads and writes target `ticket_stock` exclusively
+- `activities` becomes pure event metadata with no inventory columns
+- DB-level CHECK constraints on `ticket_stock` enforce the invariants:
+  - `confirmed_quantity >= 0`
+  - `confirmed_quantity <= total_quantity`
+  - `active_reservations >= 0`
+  - `active_reservations + confirmed_quantity <= total_quantity`
+
+### Rationale
+
+- **Separation of concerns**: stable metadata and volatile counters evolve
+  independently; their access patterns are isolated
+- **Reduced lock contention**: metadata queries no longer share row locks with
+  hot counter updates
+- **Invariant locality**: all stock constraints live in one place and are
+  enforced by the DB without touching `activities`
+- **Cleaner model**: the domain boundary between "what is this event" and
+  "how much inventory remains" is explicit at the schema level
+
+### Trade-offs
+
+- Every `INSERT INTO activities` must be followed by a corresponding
+  `INSERT INTO ticket_stock`; missing this step leaves the activity with no
+  inventory row and causes stock queries to fail
+- Any join or lookup now requires either a JOIN or a second query; the
+  previous single-row read becomes two rows across two tables
+
+### Outcome
+
+`activities` is now pure metadata. All inventory operations — availability
+checks, counter increments/decrements, drift reconciliation — target
+`ticket_stock` exclusively.
+
+The invariant surface is narrowed: correctness of the stock model can be
+audited and tested without involving the activities schema.
