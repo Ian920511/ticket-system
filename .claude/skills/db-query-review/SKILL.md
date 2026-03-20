@@ -68,7 +68,7 @@ Use this to check index coverage without reading migration files.
 
 ## Review Checklist
 
-Work through each item. For each, state **PASS**, **FAIL**, **WARN**, or **N/A** with a one-line reason.
+Work through each item. For each, state **PASS**, **FAIL**, **WARN**, or **N/A** with a one-line reason. Omit any check that is fully clean with no caveats — only report WARN, FAIL, and N/A items.
 
 ### 1. Index Coverage
 - Do NOT assume every WHERE column requires an index — indexes should only be added when:

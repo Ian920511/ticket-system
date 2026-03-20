@@ -37,7 +37,7 @@ All correctness and optimization rules are most critical in these paths.
 
 ## Audit Checklist
 
-Work through each item. For each finding, state: **PASS**, **FAIL**, or **N/A**, with a one-line reason.
+Work through each item. For each finding, state: **PASS**, **WARN**, **FAIL**, or **N/A**, with a one-line reason. Omit any check that is fully clean with no caveats — only report WARN, FAIL, and N/A items.
 
 ### 1. Conditional UPDATE Pattern (Hot Path)
 - Stock increments/decrements on `ticket_stock` use a **conditional UPDATE with WHERE guard** — not a SELECT then UPDATE
@@ -131,7 +131,7 @@ Work through each item. For each finding, state: **PASS**, **FAIL**, or **N/A**,
 | # | Check | Status | Detail |
 |---|-------|--------|--------|
 | 1 | Conditional UPDATE pattern | ✅ PASS | Uses WHERE guard with inline count |
-| 2 | SELECT FOR UPDATE scope | ✅ PASS | Not present in hot path |
+| 2 | SELECT FOR UPDATE scope | ⚠️ WARN | FOR UPDATE used in non-batch path (line 42) — risky but not immediately overselling |
 | 3 | Transaction atomicity | ❌ FAIL | stock update outside tx (line 87) |
 ...
 

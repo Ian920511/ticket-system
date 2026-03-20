@@ -120,7 +120,7 @@ When reviewing any migration that touches `ticket_stock`:
 
 2. **Altering total_quantity, confirmed_quantity, or active_reservations** — check whether existing data could violate the invariant after the change. Reducing `total_quantity` without first ensuring `confirmed_quantity + active_reservations <= new_total` will fire the CHECK constraint and abort the migration in production.
 
-3. **Data migrations into ticket_stock** (e.g., the `INSERT ... SELECT` pattern in `20260320000001`) — verify the source columns map correctly and the compound constraint will be satisfied immediately after INSERT.
+3. **Data migrations into ticket_stock** (e.g., a migration that backfills stock counters from existing reservation data via `INSERT ... SELECT`) — verify the source columns map correctly and the compound constraint will be satisfied immediately after INSERT.
 
 4. **Down migration** — must fully restore ticket_stock's structure including all CHECK constraints, or correctly restore inventory columns to their previous location.
 
