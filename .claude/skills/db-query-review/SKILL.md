@@ -41,6 +41,7 @@ Use this to check index coverage without reading migration files.
 | `idx_reservations_user_activity_confirmed` | unique partial index on `(user_id, activity_id) WHERE status = 'confirmed'` | Prevents duplicate confirmed reservations per user+activity |
 | `idx_reservations_active_expires_at` | `(expires_at) WHERE status = 'active'` | Batch expiration (WHERE status='active' AND expires_at<=now()) |
 | `idx_reservations_user_active_created` | `(user_id, created_at DESC) WHERE status = 'active'` | GetActiveReservations with ORDER BY |
+| `idx_reservations_activity_status` | `(activity_id, status)` | Covers `CreateReservation` subquery `WHERE activity_id = $1 AND status = 'active'`; leading column is `activity_id` — do NOT flag as missing index |
 
 ### `orders`
 | Index | Definition | Purpose |
@@ -96,7 +97,7 @@ Work through each item. For each, state **PASS**, **FAIL**, **WARN**, or **N/A**
   WHERE r.activity_id = $1 AND r.status = 'active'
   ```
 - This subquery is scoped per-activity (`activity_id = $1`), not a global count — it counts live active reservations for a single activity
-- **Index concern**: the only partial index on reservations with `status = 'active'` has `user_id` as the leading column (`idx_reservations_user_activity_active`). For this subquery filtering only on `activity_id`, PostgreSQL cannot do an efficient Index Scan — it may fall back to a bitmap scan or Seq Scan at high row counts. Consider adding `(activity_id) WHERE status = 'active'` if EXPLAIN ANALYZE shows scan cost.
+- **Index coverage**: `idx_reservations_activity_status ON reservations(activity_id, status)` covers this subquery — `activity_id` is the leading column. PostgreSQL can use an Index Scan. Do NOT flag this as a missing index. If EXPLAIN ANALYZE shows high cost under load, a partial index `(activity_id) WHERE status = 'active'` would be smaller and faster, but is not required.
 - **Flag** any new correlated subquery (runs once per row) in the hot path
 - Suggest: rewrite correlated subqueries as JOINs or CTEs when possible
 - Even with an index, `COUNT(*)` can become a bottleneck under high concurrency — flag if the query shows high execution time in `EXPLAIN ANALYZE`

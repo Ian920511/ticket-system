@@ -228,9 +228,9 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 
 	rows, _ := res.RowsAffected()
 	if rows == 0 {
-		span.RecordError(appErr.ErrSoldOut)
-		span.SetStatus(codes.Error, appErr.ErrSoldOut.Error())
-		return appErr.ErrSoldOut
+		span.RecordError(appErr.ErrActiveReservationsDrift)
+		span.SetStatus(codes.Error, appErr.ErrActiveReservationsDrift.Error())
+		return appErr.ErrActiveReservationsDrift
 	}
 
 	// create order
