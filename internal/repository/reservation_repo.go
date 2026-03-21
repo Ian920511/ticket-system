@@ -197,30 +197,10 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 
 	if err != nil {
 		if err == sql.ErrNoRows {
-			// Diagnose why the update failed: distinguish not-found, wrong owner, and expired.
-			var ownerID uuid.UUID
-			var status string
-			diagErr := tx.QueryRowContext(ctx,
-				`SELECT user_id, status FROM reservations WHERE id = $1`,
-				reservationID,
-			).Scan(&ownerID, &status)
-
-			if diagErr == sql.ErrNoRows {
-				span.RecordError(appErr.ErrReservationNotFound)
-				span.SetStatus(codes.Error, appErr.ErrReservationNotFound.Error())
-				return appErr.ErrReservationNotFound
+			if _, diagErr := diagnoseReservationForCaller(ctx, tx, span, reservationID, userID); diagErr != nil {
+				return diagErr
 			}
-			if diagErr != nil {
-				span.RecordError(diagErr)
-				span.SetStatus(codes.Error, diagErr.Error())
-				return appErr.ErrInternalError
-			}
-			if ownerID != userID {
-				span.RecordError(appErr.ErrForbidden)
-				span.SetStatus(codes.Error, appErr.ErrForbidden.Error())
-				return appErr.ErrForbidden
-			}
-			// Reservation exists and belongs to user but is no longer active (expired or already confirmed).
+			// Reservation belongs to user but is no longer active (expired or already confirmed).
 			span.RecordError(appErr.ErrReservationExpired)
 			span.SetStatus(codes.Error, appErr.ErrReservationExpired.Error())
 			return appErr.ErrReservationExpired
@@ -437,28 +417,9 @@ func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID u
 
 	if err != nil {
 		if err == sql.ErrNoRows {
-			// Diagnose why: not found, wrong owner, or terminal state.
-			var ownerID uuid.UUID
-			var status string
-			diagErr := tx.QueryRowContext(ctx,
-				`SELECT user_id, status FROM reservations WHERE id = $1`,
-				reservationID,
-			).Scan(&ownerID, &status)
-
-			if diagErr == sql.ErrNoRows {
-				span.RecordError(appErr.ErrReservationNotFound)
-				span.SetStatus(codes.Error, appErr.ErrReservationNotFound.Error())
-				return appErr.ErrReservationNotFound
-			}
+			status, diagErr := diagnoseReservationForCaller(ctx, tx, span, reservationID, userID)
 			if diagErr != nil {
-				span.RecordError(diagErr)
-				span.SetStatus(codes.Error, diagErr.Error())
-				return appErr.ErrInternalError
-			}
-			if ownerID != userID {
-				span.RecordError(appErr.ErrForbidden)
-				span.SetStatus(codes.Error, appErr.ErrForbidden.Error())
-				return appErr.ErrForbidden
+				return diagErr
 			}
 			switch status {
 			case "confirmed":
@@ -505,6 +466,43 @@ func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID u
 		return err
 	}
 	return nil
+}
+
+// diagnoseReservationForCaller is called after an UPDATE ... RETURNING on reservations returns no rows.
+// It runs a separate SELECT to classify the failure into one of three categories:
+//   - ErrReservationNotFound  — the row does not exist
+//   - ErrForbidden            — the row exists but belongs to a different user
+//   - (status, nil)           — the row belongs to callerID; caller decides the terminal error from status
+//
+// Note: this SELECT is not atomic with the preceding UPDATE. The status returned reflects the
+// reservation state at query time, which may differ from the state that caused the UPDATE to miss
+// (e.g. a concurrent expiry between the two statements). Use only for error classification.
+func diagnoseReservationForCaller(
+	ctx context.Context, tx *sql.Tx, span trace.Span,
+	resID, callerID uuid.UUID,
+) (string, error) {
+	var ownerID uuid.UUID
+	var status string
+	diagErr := tx.QueryRowContext(ctx,
+		`SELECT user_id, status FROM reservations WHERE id = $1`, resID,
+	).Scan(&ownerID, &status)
+
+	if diagErr == sql.ErrNoRows {
+		span.RecordError(appErr.ErrReservationNotFound)
+		span.SetStatus(codes.Error, appErr.ErrReservationNotFound.Error())
+		return "", appErr.ErrReservationNotFound
+	}
+	if diagErr != nil {
+		span.RecordError(diagErr)
+		span.SetStatus(codes.Error, diagErr.Error())
+		return "", appErr.ErrInternalError
+	}
+	if ownerID != callerID {
+		span.RecordError(appErr.ErrForbidden)
+		span.SetStatus(codes.Error, appErr.ErrForbidden.Error())
+		return "", appErr.ErrForbidden
+	}
+	return status, nil
 }
 
 // ReconcileCounters corrects active_reservations for any activity where the
