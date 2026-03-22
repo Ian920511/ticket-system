@@ -104,7 +104,7 @@ reservation_create_total{result="sold_out"} 1
 reservation_create_total{result="success"} 4
 reservation_confirm_total{result="error"} 0
 reservation_confirm_total{result="expired"} 1
-reservation_confirm_total{result="sold_out"} 0
+reservation_confirm_total{result="drift"} 0
 reservation_confirm_total{result="success"} 3
 reservation_cancel_total{result="already_cancelled"} 0
 reservation_cancel_total{result="already_confirmed"} 0
@@ -136,6 +136,7 @@ curl -s http://localhost:9090/metrics | grep 'cleanup_tick_total'
 | `reservation_create_total{result="queue_timeout"}` | 等待逾時（408） |
 | `reservation_confirm_total{result="success"}` | 成功確認預約 |
 | `reservation_confirm_total{result="expired"}` | 預約已過期（410） |
+| `reservation_confirm_total{result="drift"}` | 確認時偵測到 stock counter drift（500） |
 | `reservation_cancel_total{result="success"}` | 成功取消預約（204） |
 | `reservation_cancel_total{result="already_confirmed"}` | 嘗試取消已確認的預約（409） |
 | `reservation_cancel_total{result="expired"}` | 嘗試取消已過期的預約（410） |

@@ -220,8 +220,8 @@ func (s *ReservationService) ConfirmReservation(
 		metrics.ReservationConfirmTotal.WithLabelValues("expired").Inc()
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-	case errors.Is(err, appErr.ErrSoldOut):
-		metrics.ReservationConfirmTotal.WithLabelValues("sold_out").Inc()
+	case errors.Is(err, appErr.ErrActiveReservationsDrift):
+		metrics.ReservationConfirmTotal.WithLabelValues("drift").Inc()
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 	default:

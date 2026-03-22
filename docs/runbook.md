@@ -492,7 +492,7 @@ queue_wait_duration_seconds                        # enqueue → WaitTurn latenc
 **Reservations**
 ```
 reservation_create_total{result}                   # success | sold_out | queue_full | queue_timeout | queue_closed | already_in_queue | already_purchased | error
-reservation_confirm_total{result}                  # success | expired | sold_out | error
+reservation_confirm_total{result}                  # success | expired | drift | error
 reservation_cancel_total{result}                   # success | already_confirmed | expired | already_cancelled | error
 reservation_expired_total                          # cumulative expirations from cleanup
 counter_drift_reconcile_total                      # auto-reconciliation events (alert if > 0)

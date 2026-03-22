@@ -346,7 +346,7 @@ Metrics are served on a separate port from the API to prevent scraping from skew
 | `queue_enqueue_total` | Counter | Enqueue results: success/queue_full/closed |
 | `queue_wait_duration_seconds` | Histogram | Time from enqueue to WaitTurn |
 | `reservation_create_total` | Counter | Create outcomes: success/sold_out/timeout/error |
-| `reservation_confirm_total` | Counter | Confirm outcomes: success/expired/sold_out/error |
+| `reservation_confirm_total` | Counter | Confirm outcomes: success/expired/drift/error |
 | `reservation_cancel_total` | Counter | Cancel outcomes: success/already_confirmed/expired/error |
 | `reservation_expired_total` | Counter | Cumulative expirations from cleanup |
 | `counter_drift_reconcile_total` | Counter | Activity counter corrections by cleanup service |

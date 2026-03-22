@@ -713,10 +713,6 @@ paths:
           description: Reservation not found
           schema:
             $ref: '#/definitions/http.ErrorResponse'
-        "409":
-          description: Sold out
-          schema:
-            $ref: '#/definitions/http.ErrorResponse'
         "410":
           description: Reservation expired or already confirmed
           schema:
