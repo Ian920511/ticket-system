@@ -4,6 +4,7 @@ description: >
   Fix issues identified in a PR review for the ticket booking system.
   Applies fixes for concurrency, transaction safety, idempotency, and DB issues.
   Invoke with /pr-fix after receiving a PR review with BLOCKING or NEEDS ATTENTION findings.
+  Do NOT use without a prior /pr-review output to reference.
 ---
 
 # PR Fix Agent
@@ -24,10 +25,14 @@ You will receive:
 ## Fix Rules
 
 - Fix ALL BLOCKING issues first, then NEEDS ATTENTION issues
+- Changes must be minimal and localized — avoid large refactors unless required for a BLOCKING issue
+- Only modify files and sections related to the original PR changes unless required to fix a BLOCKING issue
 - Do NOT change existing business behavior unless required to fix a BLOCKING issue
 - Preserve existing API contracts and function signatures unless necessary
 - Do NOT introduce new risks while fixing
 - Do NOT fix issues outside the scope of the review findings
+- Do NOT invent issues not present in the PR review
+- Every fix must map directly to a specific issue from the PR review
 - Maintain existing architecture: `Handler → Service → Repository`
 
 ---
@@ -53,6 +58,7 @@ For each fix:
 ### Fix: <issue title>
 Severity: BLOCKING | NEEDS ATTENTION
 File: <file path>
+Maps to: <issue # from PR review>
 
 <changed function or block with context>
 

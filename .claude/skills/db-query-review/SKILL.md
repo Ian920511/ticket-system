@@ -1,11 +1,26 @@
 ---
 name: db-query-review
 description: >
-  Review SQL queries in this ticket system for performance issues: missing indexes,
-  Seq Scan risk, subqueries in hot paths, N+1 loops, lock scope, and inefficient
-  pagination. Use when writing or modifying SQL queries, adding migrations, or
-  investigating slow endpoints. Trigger on any query touching reservations,
-  ticket_stock, orders, users, or activities.
+  Review SQL queries in this ticket system for performance issues such as missing indexes,
+  Seq Scan risk, N+1 queries, lock scope, and inefficient pagination.
+
+  Use when writing or modifying SQL queries, adding migrations, or investigating slow endpoints.
+
+  Trigger on:
+  - queries in hot paths (reservation, checkout, payment)
+  - queries executed frequently or in loops
+  - queries affecting large datasets
+
+  Assume PostgreSQL. Focus on:
+  - Seq Scan vs Index Scan
+  - lock contention
+  - index usage
+  - query plans (EXPLAIN ANALYZE)
+
+  Do NOT use for:
+  - non-SQL code
+  - business logic review
+  - concurrency correctness (use concurrency-audit)
 ---
 
 # DB Query Review

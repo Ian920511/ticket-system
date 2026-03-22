@@ -6,6 +6,8 @@ description: >
   ticket_stock invariant violations. Use when modifying reservation, stock,
   or payment logic — or any code touching ticket_stock, reservations, or orders.
   Trigger on concurrency-related review, transaction safety, or inventory logic changes.
+  Do NOT use for Auth, Activity CRUD, config changes, or any code unrelated to
+  inventory, reservation, or payment logic.
 ---
 
 # Concurrency Audit

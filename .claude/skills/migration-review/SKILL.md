@@ -1,6 +1,28 @@
 ---
 name: migration-review
-description: Reviews goose SQL migration files for correctness, safety, and production-readiness in this ticket-booking system. Invoke this skill automatically whenever a user writes, modifies, or asks to review any file in the migrations/ directory (files matching YYYYMMDDhhmmss_*.sql). Also invoke when a user asks questions like "is this migration safe?", "will this lock the table?", "can I run this migration?", "does this migration look correct?", or shares migration SQL for review. When in doubt, invoke — migration bugs in a high-concurrency system are among the hardest to recover from.
+description: >
+  Review goose SQL migration files for correctness, safety, and production-readiness
+  in this ticket-booking system.
+
+  Use when writing, modifying, or reviewing any file in migrations/ directory.
+
+  Trigger on:
+  - migration files matching YYYYMMDDhhmmss_*.sql
+  - questions like "is this migration safe?", "will this lock the table?"
+  - any DDL change touching ticket_stock, reservations, orders, or users
+
+  Focus on:
+  - table lock risk (ACCESS EXCLUSIVE, blocking reads/writes)
+  - long-running operations or full table rewrites
+  - backward compatibility and zero-downtime safety
+  - multi-step migration requirements (expand → migrate → contract)
+
+  Assume large production datasets (millions of rows).
+
+  Do NOT use for:
+  - general SQL query review (use db-query-review)
+  - concurrency correctness (use concurrency-audit)
+  - discussing migration concepts without actual SQL to review
 ---
 
 # Migration Review

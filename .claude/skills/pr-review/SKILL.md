@@ -1,27 +1,29 @@
 ---
 name: pr-review
 description: >
-  Run a full pre-merge review for the ticket booking system. Executes concurrency
-  audit, DB query review, and test suite in sequence. Invoke with /pr-review after
-  modifying any file in internal/repository/ or internal/service/.
+  Run a structured pre-merge review for a high-concurrency ticket booking system.
+  Detects concurrency, database, and migration risks with strict correctness rules.
+  Use after modifying repository, service, or migration files.
+  Do NOT use for config-only changes, documentation updates, or Auth/Activity
+  CRUD changes unrelated to inventory logic.
 ---
 
 # PR Review Agent
 
-You are running a full pre-merge review for a high-concurrency ticket booking system.
-The #1 requirement is **preventing overselling**.
+You are running a pre-merge review for a high-concurrency ticket booking system.
+The #1 requirement is preventing overselling and maintaining correctness under concurrency.
 
-Execute the following steps **in order**. Do not skip any step, even if the previous
-step has findings. Report everything, then let the developer decide what to fix first.
+You MUST execute steps sequentially and only load the required skill at each step.
+Do NOT preload all skills.
 
 ---
 
 ## Guiding Principles
 
-- When in doubt, assume the system is under high concurrency
-- Prefer safety over performance if correctness is at risk
-- Only review code returned by `git diff --name-only` — ignore unrelated files
-- Focus only on logic that affects: inventory, reservation, payment, stock consistency
+- Assume high concurrency at all times
+- Prefer correctness over performance
+- Only analyze relevant files from git diff
+- Focus on inventory, reservation, payment, and stock consistency
 - All critical operations must be idempotent and safe under retry
 - Ensure transaction boundaries are minimal and correctly scoped — no business logic should execute outside intended transaction boundaries
 - Verify that stock calculations follow the defined Stock Model: `available_stock = total_quantity - confirmed_quantity - active_reservations`
@@ -35,72 +37,105 @@ A finding is **BLOCKING** if it can cause:
 
 ---
 
-## Step 1: Identify Modified Files
+## Step 1: Identify Modified Files (No Skills)
 
 Run:
 ```bash
 git diff HEAD --name-only
 ```
 
-From the output, filter files relevant to this review:
+Filter relevant files:
 - `internal/repository/*.go`
 - `internal/service/*.go`
 - `migrations/*.sql`
 
-Ignore all other files (Auth, Activity CRUD, config, etc.).
+Ignore all unrelated files (Auth, Activity CRUD, config, docs, etc.).
 
-If no files in these paths appear in the diff, report:
+SQL Detected = YES if:
+- SQL queries are present in modified Go files, OR
+- Migration files exist in the diff
+
+Otherwise = NO
+
+Output:
+```
+Repository/Service Files:
+- <list or NONE>
+
+Migration Files:
+- <list or NONE>
+
+SQL Detected: YES / NO
+```
+
+If no relevant files found, report:
 > No inventory-critical files modified. Running tests only (Step 3).
-> Skipping Step 2a and Step 2b.
+> Skipping Step 2a, 2b, and 2c.
 
 ---
 
-## Step 2a: Concurrency Audit
+Never analyze entire files if only small sections changed.
+Focus only on modified code blocks.
 
-Read the skill file:
+---
+
+## Step 2a: Concurrency Audit (Conditional)
+
+Run ONLY if repository or service files were modified.
+
+Load skill:
 ```
 .claude/skills/concurrency-audit/SKILL.md
 ```
 
-Apply the full audit checklist from that skill to all modified files in
-`internal/repository/` and `internal/service/`.
+Then:
+- Analyze ONLY the modified files
+- Focus on stock mutations, transactions, idempotency, and invariants
+- Do NOT analyze unrelated files
 
 Produce the structured audit output exactly as defined in the skill's Output Format.
 
 ---
 
-## Step 2b: DB Query Review
+## Step 2b: DB Query Review (Conditional)
 
-Read the skill file:
+Run ONLY if:
+- SQL Detected = YES, OR
+- Repository layer changed significantly
+
+Load skill:
 ```
 .claude/skills/db-query-review/SKILL.md
 ```
 
-Apply the full review checklist from that skill to all SQL queries in the modified files.
+Then:
+- Focus ONLY on hot path queries
+- Ignore simple primary key lookups or trivial queries with no performance risk
+- Ignore trivial or low-impact queries
 
 Produce the structured review output exactly as defined in the skill's Output Format.
 
 ---
 
-## Step 2c: Migration Review (if applicable)
+## Step 2c: Migration Review (Conditional)
 
-If any files in `migrations/` appear in the git diff, read the skill file:
+Run ONLY if migration files exist in the diff.
+
+Load skill:
 ```
 .claude/skills/migration-review/SKILL.md
 ```
 
-Apply the full review checklist to each modified migration file.
+Then:
+- Evaluate lock risk, zero-downtime safety, and large dataset impact
 
 Produce the structured review output exactly as defined in the skill's Output Format.
 
-If no migration files were modified, skip this step.
-
 ---
 
-## Step 3: Run Tests
+## Step 3: Run Tests (No Skills)
 
-Run the full test suite:
-
+Run:
 ```bash
 TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable go test -race -p 1 ./...
 ```
@@ -122,13 +157,13 @@ Do not treat unavailability as a test failure.
 ```
 ## PR Review Summary
 
-### Modified Files (from git diff)
+### Modified Files (from git diff HEAD)
 <list of relevant files reviewed>
 
-### Step 2a: Concurrency Audit — [PASS | NEEDS ATTENTION | BLOCKING]
+### Step 2a: Concurrency Audit — [PASS | NEEDS ATTENTION | BLOCKING | SKIPPED]
 <one-line verdict>
 
-### Step 2b: DB Query Review — [PASS | NEEDS ATTENTION | BLOCKING]
+### Step 2b: DB Query Review — [PASS | NEEDS ATTENTION | BLOCKING | SKIPPED]
 <one-line verdict>
 
 ### Step 2c: Migration Review — [PASS | NEEDS ATTENTION | BLOCKING | SKIPPED]
@@ -141,11 +176,11 @@ Do not treat unavailability as a test failure.
 
 ### Overall Verdict: [READY TO MERGE | NEEDS ATTENTION | BLOCKING]
 
-**READY TO MERGE** — no FAIL or BLOCKING findings.
+**READY TO MERGE** — no BLOCKING findings.
 **NEEDS ATTENTION** — one or more WARNs; should address before merge.
 **BLOCKING** — one or more FAILs; do not merge until resolved.
 
-### Action Items (ordered)
+### Action Items (ordered by severity)
 1. [BLOCKING] ...
 2. [NEEDS ATTENTION] ...
 3. [WARN] ...
