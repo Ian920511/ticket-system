@@ -217,10 +217,10 @@ func TestConfirmReservation_Expired(t *testing.T) {
 	}
 }
 
-func TestConfirmReservation_SoldOut(t *testing.T) {
-	repo := &mockReservationRepo{confirmErr: appErr.ErrSoldOut}
+func TestConfirmReservation_Drift(t *testing.T) {
+	repo := &mockReservationRepo{confirmErr: appErr.ErrActiveReservationsDrift}
 	err := newSvc(&mockQueue{}, repo).ConfirmReservation(context.Background(), uuid.New(), uuid.Nil)
-	if !errors.Is(err, appErr.ErrSoldOut) {
-		t.Errorf("expected ErrSoldOut, got %v", err)
+	if !errors.Is(err, appErr.ErrActiveReservationsDrift) {
+		t.Errorf("expected ErrActiveReservationsDrift, got %v", err)
 	}
 }
