@@ -95,11 +95,14 @@ POST /v1/reservations/{id}/confirm    DELETE /v1/reservations/{id}
  ConfirmReservation (DB transaction)  CancelReservation (DB transaction)
   ├── Check status=active AND          ├── Check status=active AND owner
   │   expires_at > now()               ├── Set reservation status=cancelled
-  ├── Decrement ticket_stock            └── Decrement ticket_stock
-  │   .active_reservations                 .active_reservations
-  ├── Increment ticket_stock                204 (slot released immediately)
-  │   .confirmed_quantity
-  ├── Create order record
+  ├── Conditional UPDATE ticket_stock   └── Decrement ticket_stock
+  │   SET confirmed_quantity += 1,          .active_reservations
+  │       active_reservations -= 1          204 (slot released immediately)
+  │   WHERE active_reservations > 0
+  │   ├── 0 rows affected →
+  │   │   ErrActiveReservationsDrift (500)
+  │   └── 1 row affected → continue
+  ├── Create order record (idempotent)
   └── Set reservation status=confirmed
         │
         ▼
@@ -109,6 +112,8 @@ POST /v1/reservations/{id}/confirm    DELETE /v1/reservations/{id}
 Background cleanup (every 5s):
   expired active reservations ──► status=expired
                                    ticket_stock.active_reservations decremented
+  counter mismatch detected    ──► ReconcileCounters() auto-heals active_reservations
+                                   counter_drift_reconcile_total metric incremented
 ```
 
 ---
@@ -212,17 +217,17 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/swagger/*` | — | Interactive API docs |
 | POST | `/v1/register` | — | Register new user |
 | POST | `/v1/login` | — | Login, returns JWT |
-| GET | `/v1/activities` | — | List activities (paginated) |
+| GET | `/v1/activities` | — | List activities (paginated, `?limit=&offset=`, default 20, max 100) |
 | GET | `/v1/activities/{id}` | — | Get activity details |
 | POST | `/v1/reservations` | User | Create pending reservation |
 | POST | `/v1/reservations/{id}/confirm` | User | Confirm pending reservation |
 | GET | `/v1/reservations/{id}` | User | Get reservation details |
 | DELETE | `/v1/reservations/{id}` | User | Cancel active reservation |
 | GET | `/v1/users/me` | User | My profile + reservations + orders |
-| GET | `/v1/orders` | User | My orders (paginated) |
+| GET | `/v1/orders` | User | My orders (paginated, `?limit=&offset=`, default 20, max 100) |
 | POST | `/v1/activities` | Admin | Create activity |
 | PUT | `/v1/activities/{id}` | Admin | Update activity (name, total_quantity) |
-| GET | `/v1/admin/users` | Admin | List all users (paginated) |
+| GET | `/v1/admin/users` | Admin | List all users (paginated, `?limit=&offset=`, default 20, max 100) |
 | POST | `/v1/users/{id}/ban` | Admin | Ban a user |
 | DELETE | `/v1/users/{id}/ban` | Admin | Unban a user |
 
@@ -230,12 +235,20 @@ Authentication: `Authorization: Bearer <jwt>`
 
 | Code | Meaning |
 |------|---------|
-| 201 | Reservation created successfully |
+| 200 | Success (confirm, GET endpoints) |
+| 201 | Reservation / resource created successfully |
 | 204 | Reservation cancelled successfully |
+| 400 | Invalid input (UUID parse failure, validation error) |
+| 401 | Missing or invalid JWT token |
+| 403 | Banned user / resource owned by another user / non-admin on admin route |
+| 404 | Resource not found |
 | 408 | Queue timeout — try again |
-| 409 | Sold out / duplicate reservation / already purchased / already confirmed |
+| 409 | Sold out / duplicate reservation / already purchased / already confirmed / activity capacity violation |
 | 410 | Reservation expired or already cancelled |
-| 429 | Queue full / rate limited |
+| 413 | Request body exceeds `MAX_BODY_BYTES` (default 1 MB) |
+| 429 | Queue full / rate limited / retry limit exceeded |
+| 500 | System error; also returned when counter drift (`ErrActiveReservationsDrift`) is detected during confirm |
+| 503 | `/readyz` — DB or Redis unavailable |
 
 ---
 
@@ -343,7 +356,7 @@ Metrics are served on a separate port from the API to prevent scraping from skew
 | `http_requests_in_flight` | Gauge | Current concurrent requests |
 | `http_rate_limited_requests_total` | Counter | Rate-limited rejections by path |
 | `queue_depth` | Gauge | Tokens currently waiting in queue |
-| `queue_enqueue_total` | Counter | Enqueue results: success/queue_full/closed |
+| `queue_enqueue_total` | Counter | Enqueue results: `success`/`queue_full`/`closed` |
 | `queue_wait_duration_seconds` | Histogram | Time from enqueue to WaitTurn |
 | `reservation_create_total` | Counter | Create outcomes: success/sold_out/timeout/error |
 | `reservation_confirm_total` | Counter | Confirm outcomes: success/expired/drift/error |
@@ -352,6 +365,8 @@ Metrics are served on a separate port from the API to prevent scraping from skew
 | `counter_drift_reconcile_total` | Counter | Activity counter corrections by cleanup service |
 | `http_response_size_bytes` | Histogram | HTTP response body size in bytes |
 | `cleanup_expired_per_run` | Histogram | Reservations expired per cleanup tick |
+| `cleanup_tick_duration_seconds` | Histogram | Wall-clock time per cleanup tick |
+| `cleanup_tick_total` | Counter | Cleanup tick outcomes: `ok`/`timeout` |
 | `db_connections_open` | Gauge | Open DB connections (polled every 15s) |
 | `db_connections_in_use` | Gauge | In-use DB connections |
 | `db_connections_idle` | Gauge | Idle DB connections |
@@ -473,7 +488,7 @@ Applied per IP to `POST /v1/register`, `POST /v1/login`, `POST /v1/reservations`
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RATE_LIMIT_ENABLED` | `false` | Enable rate limiting |
+| `RATE_LIMIT_ENABLED` | `false` | Enable rate limiting (note: `docker-compose.yml` sets this to `true`) |
 | `RATE_LIMIT_REQUESTS` | `10` | Requests allowed per window |
 | `RATE_LIMIT_WINDOW` | `1m` | Fixed window duration |
 | `RATE_LIMIT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers |
@@ -517,6 +532,7 @@ The system was built iteratively using a failure-driven approach:
 3. **Performance Measurement** — Benchmarked pessimistic vs optimistic locking; measured throughput and tail latency
 4. **System Boundary: Queue** — Introduced a Redis-backed FIFO gate to regulate traffic; demonstrated significant tail latency reduction
 5. **Final Safety Net** — Enforced a database-level CHECK constraint to guarantee inventory invariants
+6. **Drift Detection & Recovery** — Added `ErrActiveReservationsDrift` to catch counter mismatches in the confirm path; CleanupService auto-reconciles via `ReconcileCounters()` when drift is detected during batch expiration
 
 ### Key Learnings
 
@@ -524,8 +540,11 @@ The system was built iteratively using a failure-driven approach:
 - Optimistic concurrency scales better under contention
 - Queueing improves system stability by shaping traffic, not increasing capacity
 - Database constraints are essential as a final line of defense
+- Counter drift is an operational reality — detect it explicitly and auto-reconcile rather than silently overselling
 
 ### Further Reading
 
-- [`docs/decisions.md`](docs/decisions.md) — 19 engineering decisions and trade-offs (why each design choice was made)
+- [`docs/decisions.md`](docs/decisions.md) — Engineering decisions and trade-offs (why each design choice was made)
 - [`docs/experiments.md`](docs/experiments.md) — Reproducible performance experiments with measured results
+- [`docs/runbook.md`](docs/runbook.md) — Operational guide: alerts, troubleshooting, and recovery procedures
+- [`docs/observability-metrics.md`](docs/observability-metrics.md) — Complete metric verification guide
