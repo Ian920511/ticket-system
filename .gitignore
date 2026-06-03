@@ -17,3 +17,9 @@ Thumbs.db
 
 # Go
 /vendor/
+
+# Test coverage outputs
+coverage-*.out
+
+# Seed binary
+/seed
