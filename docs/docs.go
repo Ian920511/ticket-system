@@ -573,7 +573,7 @@ const docTemplate = `{
                         }
                     },
                     "408": {
-                        "description": "Queue timeout",
+                        "description": "Queue timeout or request timed out",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -594,6 +594,12 @@ const docTemplate = `{
                         "description": "Queue full or retry exceeded",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
+                        },
+                        "headers": {
+                            "Retry-After": {
+                                "type": "string",
+                                "description": "Seconds to wait before retrying"
+                            }
                         }
                     },
                     "500": {
@@ -791,6 +797,12 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Reservation not found",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "408": {
+                        "description": "Request timed out",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }

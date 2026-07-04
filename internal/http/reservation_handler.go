@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
@@ -16,6 +17,11 @@ import (
 	"ticket-system/internal/validator"
 )
 
+// retryAfterSeconds is the Retry-After header value on 429 responses. The
+// server-side retry budget has already been spent when a 429 is returned, so
+// further waiting is externalized to the client.
+const retryAfterSeconds = "1"
+
 type reservationService interface {
 	CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID) (uuid.UUID, error)
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
@@ -24,15 +30,27 @@ type reservationService interface {
 }
 
 type ReservationHandler struct {
-	svc    reservationService
-	logger *slog.Logger
+	svc            reservationService
+	requestTimeout time.Duration
+	logger         *slog.Logger
 }
 
-func NewReservationHandler(svc reservationService, logger *slog.Logger) *ReservationHandler {
+func NewReservationHandler(svc reservationService, requestTimeout time.Duration, logger *slog.Logger) *ReservationHandler {
 	return &ReservationHandler{
-		svc:    svc,
-		logger: logger.With("handler", "reservation"),
+		svc:            svc,
+		requestTimeout: requestTimeout,
+		logger:         logger.With("handler", "reservation"),
 	}
+}
+
+// requestCtx derives the per-request deadline for create/confirm. The server
+// Read/Write timeouts only bound the connection; this bounds the work.
+// A non-positive timeout disables the deadline.
+func (h *ReservationHandler) requestCtx(r *http.Request) (context.Context, context.CancelFunc) {
+	if h.requestTimeout <= 0 {
+		return r.Context(), func() {}
+	}
+	return context.WithTimeout(r.Context(), h.requestTimeout)
 }
 
 // CreateReservationRequest is the request body for POST /reservations.
@@ -57,10 +75,11 @@ type CreateReservationResponse struct {
 //	@Success		201		{object}	CreateReservationResponse
 //	@Failure		400		{object}	ErrorResponse	"Invalid request"
 //	@Failure		401		{object}	ErrorResponse	"Unauthorized"
-//	@Failure		408		{object}	ErrorResponse	"Queue timeout"
+//	@Failure		408		{object}	ErrorResponse	"Queue timeout or request timed out"
 //	@Failure		409		{object}	ErrorResponse	"Sold out / already purchased / already in queue"
 //	@Failure		413		{object}	ErrorResponse	"Request body too large"
 //	@Failure		429		{object}	ErrorResponse	"Queue full or retry exceeded"
+//	@Header			429		{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
 //	@Router			/reservations [post]
 func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Request) {
@@ -79,22 +98,32 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 		writeError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	id, err := h.svc.CreateReservation(r.Context(), req.ActivityID, user.ID)
+
+	ctx, cancel := h.requestCtx(r)
+	defer cancel()
+	id, err := h.svc.CreateReservation(ctx, req.ActivityID, user.ID)
 	if err != nil {
 		reqID := chimiddleware.GetReqID(r.Context())
 
 		switch {
 		case errors.Is(err, appErr.ErrRetryExceed):
 			h.logger.WarnContext(r.Context(), "retry exhausted", "activity_id", req.ActivityID, "request_id", reqID)
+			w.Header().Set("Retry-After", retryAfterSeconds)
 			writeError(w, "service busy, please try again later", http.StatusTooManyRequests)
 
 		case errors.Is(err, appErr.ErrQueueFull):
 			h.logger.WarnContext(r.Context(), "queue full", "activity_id", req.ActivityID, "request_id", reqID)
+			w.Header().Set("Retry-After", retryAfterSeconds)
 			writeError(w, "queue full", http.StatusTooManyRequests)
 
 		case errors.Is(err, appErr.ErrQueueTimeout):
 			h.logger.WarnContext(r.Context(), "queue timeout", "activity_id", req.ActivityID, "request_id", reqID)
 			writeError(w, "queue timeout", http.StatusRequestTimeout)
+
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+			// Request-level budget spent (REQUEST_TIMEOUT) or client gone.
+			h.logger.WarnContext(r.Context(), "request timed out", "activity_id", req.ActivityID, "request_id", reqID)
+			writeError(w, "request timed out", http.StatusRequestTimeout)
 
 		case errors.Is(err, appErr.ErrSoldOut):
 			h.logger.WarnContext(r.Context(), "sold out", "activity_id", req.ActivityID, "request_id", reqID)
@@ -136,6 +165,7 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 //	@Failure		401	{object}	ErrorResponse	"Unauthorized"
 //	@Failure		403	{object}	ErrorResponse	"Reservation belongs to a different user"
 //	@Failure		404	{object}	ErrorResponse	"Reservation not found"
+//	@Failure		408	{object}	ErrorResponse	"Request timed out"
 //	@Failure		409	{object}	ErrorResponse	"Sold out"
 //	@Failure		410	{object}	ErrorResponse	"Reservation expired or already confirmed"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
@@ -153,13 +183,21 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 		writeError(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	err = h.svc.ConfirmReservation(r.Context(), reservationID, user.ID)
+
+	ctx, cancel := h.requestCtx(r)
+	defer cancel()
+	err = h.svc.ConfirmReservation(ctx, reservationID, user.ID)
 
 	reqID := chimiddleware.GetReqID(r.Context())
 
 	switch err {
 	case nil:
 		w.WriteHeader(http.StatusOK)
+
+	case context.DeadlineExceeded, context.Canceled:
+		// Request-level budget spent (REQUEST_TIMEOUT) or client gone.
+		h.logger.WarnContext(r.Context(), "request timed out", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "request timed out", http.StatusRequestTimeout)
 
 	case appErr.ErrReservationNotFound:
 		h.logger.WarnContext(r.Context(), "reservation not found", "reservation_id", reservationID, "request_id", reqID)

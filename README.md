@@ -445,6 +445,7 @@ All configuration is via environment variables. Required variables must be set; 
 | `SERVER_READ_TIMEOUT` | `30s` | HTTP read timeout |
 | `SERVER_WRITE_TIMEOUT` | `60s` | HTTP write timeout |
 | `SERVER_IDLE_TIMEOUT` | `120s` | HTTP idle timeout |
+| `REQUEST_TIMEOUT` | `10s` | Per-request work budget for create/confirm reservation; exceeded → 408 (`0` disables) |
 | `MAX_BODY_BYTES` | `1048576` | Max request body size (bytes) |
 | `SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown wait |
 

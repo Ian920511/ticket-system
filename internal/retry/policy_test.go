@@ -14,7 +14,7 @@ var errTransient = errors.New("transient error")
 var errPermanent = errors.New("permanent error")
 
 func fastPolicy(attempts int) retry.Policy {
-	return retry.Policy{MaxAttempts: attempts, Delay: time.Millisecond}
+	return retry.Policy{MaxAttempts: attempts, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond}
 }
 
 func TestDo_SuccessOnFirstAttempt(t *testing.T) {
@@ -84,7 +84,7 @@ func TestDo_ContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	calls := 0
-	err := retry.Do(ctx, retry.Policy{MaxAttempts: 10, Delay: 100 * time.Millisecond}, func(e error) bool { return true }, func() error {
+	err := retry.Do(ctx, retry.Policy{MaxAttempts: 10, BaseDelay: 100 * time.Millisecond, MaxDelay: time.Second}, func(e error) bool { return true }, func() error {
 		calls++
 		if calls == 2 {
 			cancel()
@@ -102,11 +102,14 @@ func TestDo_ContextCancelled(t *testing.T) {
 
 func TestDefault(t *testing.T) {
 	p := retry.Default()
-	if p.MaxAttempts != 5 {
-		t.Fatalf("expected MaxAttempts=5, got %d", p.MaxAttempts)
+	if p.MaxAttempts != 4 {
+		t.Fatalf("expected MaxAttempts=4, got %d", p.MaxAttempts)
 	}
-	if p.Delay != 5*time.Second {
-		t.Fatalf("expected Delay=5s, got %v", p.Delay)
+	if p.BaseDelay != 200*time.Millisecond {
+		t.Fatalf("expected BaseDelay=200ms, got %v", p.BaseDelay)
+	}
+	if p.MaxDelay != 3*time.Second {
+		t.Fatalf("expected MaxDelay=3s, got %v", p.MaxDelay)
 	}
 }
 
@@ -147,7 +150,9 @@ func TestDo_ContextDeadlineExceeded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 
-	err := retry.Do(ctx, retry.Policy{MaxAttempts: 10, Delay: 100 * time.Millisecond}, func(e error) bool { return true }, func() error {
+	// Jitter can draw near-zero sleeps, so give attempts enough headroom that
+	// the deadline always fires before they are exhausted.
+	err := retry.Do(ctx, retry.Policy{MaxAttempts: 1000, BaseDelay: 100 * time.Millisecond, MaxDelay: time.Second}, func(e error) bool { return true }, func() error {
 		return errTransient
 	})
 

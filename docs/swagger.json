@@ -567,7 +567,7 @@
                         }
                     },
                     "408": {
-                        "description": "Queue timeout",
+                        "description": "Queue timeout or request timed out",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -588,6 +588,12 @@
                         "description": "Queue full or retry exceeded",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
+                        },
+                        "headers": {
+                            "Retry-After": {
+                                "type": "string",
+                                "description": "Seconds to wait before retrying"
+                            }
                         }
                     },
                     "500": {
@@ -785,6 +791,18 @@
                     },
                     "404": {
                         "description": "Reservation not found",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "408": {
+                        "description": "Request timed out",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Sold out",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }

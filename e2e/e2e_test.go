@@ -119,7 +119,7 @@ func (noopRedisPinger) Ping(_ context.Context) error { return nil }
 
 // fastRetryPolicy is used in E2E tests to avoid long retry delays.
 func fastRetryPolicy() retry.Policy {
-	return retry.Policy{MaxAttempts: 2, Delay: 50 * time.Millisecond}
+	return retry.Policy{MaxAttempts: 2, BaseDelay: 50 * time.Millisecond, MaxDelay: 200 * time.Millisecond}
 }
 
 // setupServer starts an in-process HTTP server with real DB + miniredis.
@@ -146,7 +146,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	reservationHandler := apphttp.NewReservationHandler(reservationSvc, logger)
+	reservationHandler := apphttp.NewReservationHandler(reservationSvc, 10*time.Second, logger)
 	activityHandler := apphttp.NewActivityHandler(activityRepo, logger)
 	healthHandler := apphttp.NewHealthHandler(testDB, noopRedisPinger{})
 	authHandler := apphttp.NewAuthHandler(userRepo, e2eJWTSecret, e2eJWTExpiry, logger)

@@ -184,7 +184,7 @@ func main() {
 	go runWithRecover(ctx, logger, "db_stats_collector", metrics.NewDBStatsCollector(db, 15*time.Second).Run)
 
 	// --- HTTP Handlers ---
-	reservationHandler := httpHandler.NewReservationHandler(reservationService, logger)
+	reservationHandler := httpHandler.NewReservationHandler(reservationService, cfg.RequestTimeout, logger)
 	activityHandler := httpHandler.NewActivityHandler(activityRepo, logger)
 	healthHandler := httpHandler.NewHealthHandler(db, &redisPingAdapter{rdb})
 	authHandler := httpHandler.NewAuthHandler(userRepo, cfg.JWTSecret, cfg.JWTExpiry, logger)

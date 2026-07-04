@@ -25,18 +25,26 @@ func noopLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+// testRequestTimeout is the per-request budget used by handler tests; large
+// enough that only the dedicated timeout tests ever hit it.
+const testRequestTimeout = 5 * time.Second
+
 // ── Mock service ──────────────────────────────────────────────────────────────
 
 type mockReservationService struct {
 	createErr      error
 	createID       uuid.UUID
+	createFn       func(ctx context.Context) (uuid.UUID, error) // optional ctx-aware override
 	confirmErr     error
 	getReservation *repository.Reservation
 	getErr         error
 	cancelErr      error
 }
 
-func (m *mockReservationService) CreateReservation(_ context.Context, _ int64, _ uuid.UUID) (uuid.UUID, error) {
+func (m *mockReservationService) CreateReservation(ctx context.Context, _ int64, _ uuid.UUID) (uuid.UUID, error) {
+	if m.createFn != nil {
+		return m.createFn(ctx)
+	}
 	return m.createID, m.createErr
 }
 
@@ -63,7 +71,7 @@ func withAuthUser(r *http.Request) *http.Request {
 
 func postCreateReservation(t *testing.T, body string, svc *mockReservationService) *httptest.ResponseRecorder {
 	t.Helper()
-	handler := apphttp.NewReservationHandler(svc, noopLogger())
+	handler := apphttp.NewReservationHandler(svc, testRequestTimeout, noopLogger())
 	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	req = withAuthUser(req)
@@ -74,7 +82,7 @@ func postCreateReservation(t *testing.T, body string, svc *mockReservationServic
 
 func postConfirmReservation(t *testing.T, id string, svc *mockReservationService) *httptest.ResponseRecorder {
 	t.Helper()
-	handler := apphttp.NewReservationHandler(svc, noopLogger())
+	handler := apphttp.NewReservationHandler(svc, testRequestTimeout, noopLogger())
 
 	r := chi.NewRouter()
 	r.Post("/reservations/{id}/confirm", handler.ConfirmReservation)
@@ -88,7 +96,7 @@ func postConfirmReservation(t *testing.T, id string, svc *mockReservationService
 
 func getReservation(t *testing.T, id string, svc *mockReservationService) *httptest.ResponseRecorder {
 	t.Helper()
-	handler := apphttp.NewReservationHandler(svc, noopLogger())
+	handler := apphttp.NewReservationHandler(svc, testRequestTimeout, noopLogger())
 
 	r := chi.NewRouter()
 	r.Get("/reservations/{id}", handler.GetReservation)
@@ -146,6 +154,9 @@ func TestCreateReservation_RetryExceed(t *testing.T) {
 	if rr.Code != http.StatusTooManyRequests {
 		t.Errorf("expected 429, got %d", rr.Code)
 	}
+	if got := rr.Header().Get("Retry-After"); got != "1" {
+		t.Errorf("expected Retry-After header %q, got %q", "1", got)
+	}
 }
 
 func TestCreateReservation_QueueFull(t *testing.T) {
@@ -153,6 +164,9 @@ func TestCreateReservation_QueueFull(t *testing.T) {
 	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
 	if rr.Code != http.StatusTooManyRequests {
 		t.Errorf("expected 429, got %d", rr.Code)
+	}
+	if got := rr.Header().Get("Retry-After"); got != "1" {
+		t.Errorf("expected Retry-After header %q, got %q", "1", got)
 	}
 }
 
@@ -204,8 +218,44 @@ func TestCreateReservation_UserBanned(t *testing.T) {
 	}
 }
 
+// TestCreateReservation_RequestTimeout verifies the handler-level budget: a
+// service call that blocks past REQUEST_TIMEOUT is cut off by the derived
+// context and mapped to 408.
+func TestCreateReservation_RequestTimeout(t *testing.T) {
+	svc := &mockReservationService{createFn: func(ctx context.Context) (uuid.UUID, error) {
+		<-ctx.Done() // block until the handler's deadline fires
+		return uuid.Nil, ctx.Err()
+	}}
+	handler := apphttp.NewReservationHandler(svc, 30*time.Millisecond, noopLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(`{"activity_id": 1}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = withAuthUser(req)
+	rr := httptest.NewRecorder()
+
+	start := time.Now()
+	handler.CreateReservation(rr, req)
+
+	if rr.Code != http.StatusRequestTimeout {
+		t.Errorf("expected 408, got %d", rr.Code)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("handler blocked %v — request timeout not enforced", elapsed)
+	}
+}
+
+// TestConfirmReservation_RequestTimeout verifies the deadline error mapping on
+// the confirm path.
+func TestConfirmReservation_RequestTimeout(t *testing.T) {
+	svc := &mockReservationService{confirmErr: context.DeadlineExceeded}
+	rr := postConfirmReservation(t, uuid.NewString(), svc)
+	if rr.Code != http.StatusRequestTimeout {
+		t.Errorf("expected 408, got %d", rr.Code)
+	}
+}
+
 func TestCreateReservation_RequestBodyTooLarge(t *testing.T) {
-	handler := apphttp.NewReservationHandler(&mockReservationService{}, noopLogger())
+	handler := apphttp.NewReservationHandler(&mockReservationService{}, testRequestTimeout, noopLogger())
 	req := httptest.NewRequest(http.MethodPost, "/reservations", strings.NewReader(`{"activity_id":1}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = withAuthUser(req)
@@ -336,7 +386,7 @@ func TestGetReservation_InternalError(t *testing.T) {
 
 func deleteReservation(t *testing.T, id string, svc *mockReservationService) *httptest.ResponseRecorder {
 	t.Helper()
-	handler := apphttp.NewReservationHandler(svc, noopLogger())
+	handler := apphttp.NewReservationHandler(svc, testRequestTimeout, noopLogger())
 
 	r := chi.NewRouter()
 	r.Delete("/reservations/{id}", handler.CancelReservation)

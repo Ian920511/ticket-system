@@ -40,7 +40,7 @@ func TestRateLimitWiring_CreateReservation(t *testing.T) {
 	const limit = 3
 	rl := newRLMiddleware(t, limit)
 
-	handler := apphttp.NewReservationHandler(&mockReservationService{}, noopLogger())
+	handler := apphttp.NewReservationHandler(&mockReservationService{}, testRequestTimeout, noopLogger())
 	r := chi.NewRouter()
 	r.Use(authInjectMW)
 	r.With(rl).Post("/reservations", handler.CreateReservation)

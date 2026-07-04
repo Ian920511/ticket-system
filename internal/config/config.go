@@ -29,10 +29,11 @@ type Config struct {
 	OTELServiceName   string
 	OTELSamplingRatio float64
 
-	ReadTimeout  time.Duration
-	WriteTimeout time.Duration
-	IdleTimeout  time.Duration
-	MaxBodyBytes int64
+	ReadTimeout    time.Duration
+	WriteTimeout   time.Duration
+	IdleTimeout    time.Duration
+	RequestTimeout time.Duration
+	MaxBodyBytes   int64
 
 	RedisURL string
 
@@ -95,10 +96,11 @@ func Load() Config {
 		OTELServiceName:   getEnv("OTEL_SERVICE_NAME", "ticket-system"),
 		OTELSamplingRatio: getEnvFloat64("OTEL_SAMPLING_RATIO", 1.0),
 
-		ReadTimeout:  getEnvDuration("SERVER_READ_TIMEOUT", 30*time.Second),
-		WriteTimeout: getEnvDuration("SERVER_WRITE_TIMEOUT", 60*time.Second),
-		IdleTimeout:  getEnvDuration("SERVER_IDLE_TIMEOUT", 120*time.Second),
-		MaxBodyBytes: getEnvInt64("MAX_BODY_BYTES", 1<<20), // 1 MB
+		ReadTimeout:    getEnvDuration("SERVER_READ_TIMEOUT", 30*time.Second),
+		WriteTimeout:   getEnvDuration("SERVER_WRITE_TIMEOUT", 60*time.Second),
+		IdleTimeout:    getEnvDuration("SERVER_IDLE_TIMEOUT", 120*time.Second),
+		RequestTimeout: getEnvDuration("REQUEST_TIMEOUT", 10*time.Second),
+		MaxBodyBytes:   getEnvInt64("MAX_BODY_BYTES", 1<<20), // 1 MB
 
 		RedisURL: redisURL,
 

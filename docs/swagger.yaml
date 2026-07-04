@@ -566,7 +566,7 @@ paths:
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "408":
-          description: Queue timeout
+          description: Queue timeout or request timed out
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "409":
@@ -579,6 +579,10 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "429":
           description: Queue full or retry exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":
@@ -711,6 +715,14 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "404":
           description: Reservation not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "408":
+          description: Request timed out
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Sold out
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "410":

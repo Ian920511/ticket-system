@@ -88,11 +88,11 @@ func (m *mockQueueSequence) Close()                                           {}
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 // noRetryPolicy runs only one attempt, so tests verify single-attempt behavior.
-var noRetryPolicy = retry.Policy{MaxAttempts: 1, Delay: 0}
+var noRetryPolicy = retry.Policy{MaxAttempts: 1}
 
-// fastRetryPolicy allows multiple attempts with zero delay for retry tests.
+// fastRetryPolicy allows multiple attempts with tiny backoff for retry tests.
 func fastRetryPolicy(attempts int) retry.Policy {
-	return retry.Policy{MaxAttempts: attempts, Delay: time.Millisecond}
+	return retry.Policy{MaxAttempts: attempts, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond}
 }
 
 func newSvc(q queue.Queue, repo *mockReservationRepo) *ReservationService {
