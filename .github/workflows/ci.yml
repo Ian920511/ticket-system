@@ -40,7 +40,7 @@ jobs:
           cache: true
       - name: Run unit tests
         run: |
-          go test -race -coverprofile=coverage-unit.out -covermode=atomic ./internal/queue/... ./internal/http/... ./internal/metrics/...
+          make test GOTEST_FLAGS="-coverprofile=coverage-unit.out -covermode=atomic"
           go tool cover -func=coverage-unit.out
           COVERAGE=$(go tool cover -func=coverage-unit.out | grep ^total | awk '{print $3}' | tr -d '%')
           echo "Unit test coverage: ${COVERAGE}%"
@@ -87,7 +87,7 @@ jobs:
           TEST_DATABASE_URL: postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable
           TEST_REDIS_URL: localhost:6379
         run: |
-          go test -race -p 1 -timeout 120s -coverprofile=coverage-integration.out -covermode=atomic ./internal/repository/... ./internal/queue/... ./internal/service/...
+          make test-integration GOTEST_FLAGS="-coverprofile=coverage-integration.out -covermode=atomic"
           go tool cover -func=coverage-integration.out
           COVERAGE=$(go tool cover -func=coverage-integration.out | grep ^total | awk '{print $3}' | tr -d '%')
           echo "Integration test coverage: ${COVERAGE}%"
@@ -124,7 +124,7 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable
         run: |
-          go test -race -p 1 -timeout 120s -coverprofile=coverage-e2e.out -covermode=atomic -coverpkg=./internal/... ./e2e/...
+          make test-e2e GOTEST_FLAGS="-coverprofile=coverage-e2e.out -covermode=atomic -coverpkg=./internal/..."
           go tool cover -func=coverage-e2e.out
           COVERAGE=$(go tool cover -func=coverage-e2e.out | grep ^total | awk '{print $3}' | tr -d '%')
           echo "E2E test coverage: ${COVERAGE}%"

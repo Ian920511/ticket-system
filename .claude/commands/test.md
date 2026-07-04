@@ -7,14 +7,14 @@ Scope options: `unit`, `integration`, `handler`, `e2e`, or omit for all.
 
 ## Test Commands by Scope
 
-**unit** — queue, config, retry, validator (no DB or Redis needed):
+**unit** — all packages, DB/Redis-gated tests self-skip (no DB or Redis needed):
 ```
-go test -race ./internal/queue/... ./internal/config/... ./internal/retry/... ./internal/validator/...
+make test
 ```
 
-**integration** — repository and service layer (requires test DB on port 5433):
+**integration** — repository, queue, and service layer (requires test DB on port 5433):
 ```
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable go test -race -p 1 ./internal/repository/... ./internal/service/...
+make test-integration
 ```
 
 **handler** — HTTP handlers with mock service (no DB needed):
@@ -24,12 +24,12 @@ go test -race ./internal/http/...
 
 **e2e** — end-to-end (requires test DB on port 5433):
 ```
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable go test -race ./e2e/...
+make test-e2e
 ```
 
-**all** (default) — everything:
+**all** (default) — everything (requires test DB on port 5433):
 ```
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable go test -race -p 1 ./...
+make test-all
 ```
 
 ## Steps
@@ -41,6 +41,5 @@ TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=
 
 ## Notes
 - Never use port 5432 for tests (that is production)
-- Real-Redis queue integration tests require `TEST_REDIS_URL=localhost:6379` prepended to the command; without it those cases skip silently (CI does run them)
-- Use `-p 1` when running multiple packages to avoid concurrent TRUNCATE conflicts
-- The `-race` flag is always required
+- Real-Redis queue integration tests require `TEST_REDIS_URL=localhost:6379` prepended to the command (works with make targets too); without it those cases skip silently (CI does run them)
+- The make targets already include `-race`, and `-p 1` where multiple packages share the test DB (avoids concurrent TRUNCATE conflicts)

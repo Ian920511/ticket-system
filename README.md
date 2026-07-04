@@ -254,36 +254,35 @@ Authentication: `Authorization: Bearer <jwt>`
 
 ## Testing
 
-### Unit Tests (no database required)
+All test commands go through the `Makefile`; CI runs the same targets.
+
+### Unit Tests (no database or Redis required)
+
+Runs every package with `go test -race ./...` — tests that need PostgreSQL or
+Redis skip themselves when the corresponding env var is unset:
 
 ```bash
-# Queue, validator, retry logic
-go test -race ./internal/queue/... ./internal/validator/... ./internal/retry/...
-
-# HTTP handlers (mocked service layer)
-go test -race ./internal/http/...
+make test
 ```
 
-### Queue Integration Tests (requires running Redis)
+### Integration Tests (requires PostgreSQL; Redis optional)
 
-```bash
-TEST_REDIS_URL=localhost:6379 go test -race ./internal/queue/...
-```
-
-### Integration Tests (requires PostgreSQL)
-
-Uses the `postgres-test` container (port 5433, in-memory tmpfs for speed):
+Covers the repository, queue, and service packages. Uses the `postgres-test`
+container (port 5433, in-memory tmpfs for speed):
 
 ```bash
 docker compose up -d postgres-test
 
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable \
-  go test -race ./internal/repository/... ./internal/service/...
+make test-integration
+
+# Include the real-Redis queue cases (skipped when TEST_REDIS_URL is unset):
+TEST_REDIS_URL=localhost:6379 make test-integration
 ```
 
 > Schema setup is automatic: the repository/service/e2e `TestMain`s apply the
 > real goose migrations (embedded via `migrations/embed.go`, idempotent), so a
 > fresh tmpfs database needs no manual `goose up` before running tests.
+> `make migrate-test` applies them manually if needed.
 >
 > The `migrate-test` compose service bakes migrations into its image at build
 > time — run `docker compose build migrate-test` before using it, or a stale
@@ -292,19 +291,17 @@ TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=
 ### All Tests
 
 ```bash
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable \
-  go test -race -p 1 -timeout 120s ./...
+make test-all
 ```
 
-> `-p 1` is required to prevent parallel `TRUNCATE` conflicts between packages that share the test database, and to serialize the first-run migrations each package's `TestMain` applies.
+> The target runs with `-p 1`, required to prevent parallel `TRUNCATE` conflicts between packages that share the test database, and to serialize the first-run migrations each package's `TestMain` applies.
 
 ### E2E Tests
 
 Full reservation flow against a running database (register → login → reserve → confirm):
 
 ```bash
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable \
-  go test -race ./e2e/...
+make test-e2e
 ```
 
 ### k6 Load Tests

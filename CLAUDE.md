@@ -108,13 +108,22 @@ The test database uses port `5433`.
 
 Never use port `5432` for tests.
 
-Run tests with:
+The Makefile is the single entry point for test commands, local and CI:
+
+```bash
+make test-all           # everything (needs postgres-test on 5433 up)
+make test               # unit only — no DB/Redis; env-gated tests self-skip
+make test-integration   # repository + queue + service (needs postgres-test)
+make test-e2e           # e2e flow (needs postgres-test)
+```
+
+`make test-all` is equivalent to:
 
 ```bash
 TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable go test -race -p 1 ./...
 ```
 
-Migrate the test database with:
+Migrate the test database with `make migrate-test`, equivalent to:
 
 ```bash
 goose -dir migrations postgres "postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable" up
@@ -122,7 +131,7 @@ goose -dir migrations postgres "postgres://ticket:ticket@localhost:5433/ticketdb
 
 Integration, service, and e2e test `TestMain`s apply the goose migrations automatically (embedded, idempotent) — manual `goose up` is optional for running tests.
 
-Real-Redis queue integration tests additionally require `TEST_REDIS_URL=localhost:6379`; without it those tests skip silently.
+Real-Redis queue integration tests additionally require `TEST_REDIS_URL=localhost:6379` (e.g. `TEST_REDIS_URL=localhost:6379 make test-integration`); without it those tests skip silently.
 
 Workflow commands: `/test`, `/commit`, `/migration`, `/db-migrate`.
 
