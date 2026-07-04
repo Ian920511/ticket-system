@@ -1,7 +1,7 @@
 // E2E tests for the full reservation flow: Register → Login → Reserve → Confirm.
 //
 // Prerequisites:
-//   - A PostgreSQL database with schema applied.
+//   - A reachable PostgreSQL database; TestMain applies the goose migrations.
 //   - Set TEST_DATABASE_URL before running, e.g.:
 //     TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable
 //
@@ -32,6 +32,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
+	"github.com/pressly/goose/v3"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/goleak"
 	"golang.org/x/crypto/bcrypt"
@@ -42,6 +43,7 @@ import (
 	"ticket-system/internal/repository"
 	"ticket-system/internal/retry"
 	"ticket-system/internal/service"
+	"ticket-system/migrations"
 )
 
 const (
@@ -51,54 +53,17 @@ const (
 
 var testDB *sql.DB
 
-// schema mirrors the structure from internal/repository/reservation_repo_test.go.
-const schema = `
-CREATE TABLE IF NOT EXISTS users (
-    id           UUID        PRIMARY KEY,
-    email        VARCHAR(255) UNIQUE NOT NULL,
-    password     TEXT        NOT NULL,
-    role         TEXT        NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
-    status       TEXT        NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned')),
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS activities (
-    id   BIGSERIAL    PRIMARY KEY,
-    name VARCHAR(255) NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ticket_stock (
-    activity_id         BIGINT PRIMARY KEY REFERENCES activities(id) ON DELETE CASCADE,
-    total_quantity      INT    NOT NULL CHECK (total_quantity >= 0),
-    confirmed_quantity  INT    NOT NULL DEFAULT 0 CHECK (confirmed_quantity >= 0),
-    active_reservations INT    NOT NULL DEFAULT 0 CHECK (active_reservations >= 0),
-    CONSTRAINT chk_ts_confirmed_le_total_t
-        CHECK (confirmed_quantity <= total_quantity),
-    CONSTRAINT chk_ts_active_plus_confirmed_le_total_t
-        CHECK (active_reservations + confirmed_quantity <= total_quantity)
-);
-
-CREATE TABLE IF NOT EXISTS reservations (
-    id          UUID        PRIMARY KEY,
-    activity_id BIGINT      NOT NULL REFERENCES activities(id),
-    user_id     UUID        NOT NULL REFERENCES users(id),
-    status      TEXT        NOT NULL CHECK (status IN ('active', 'confirmed', 'expired', 'cancelled')),
-    expires_at  TIMESTAMPTZ NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS orders (
-    id             BIGSERIAL PRIMARY KEY,
-    activity_id    BIGINT    NOT NULL REFERENCES activities(id),
-    user_id        UUID      NOT NULL REFERENCES users(id),
-    status         TEXT      NOT NULL,
-    created_at     TIMESTAMP NOT NULL DEFAULT NOW(),
-    reservation_id UUID      UNIQUE REFERENCES reservations(id)
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_reservations_user_activity_confirmed
-  ON reservations (user_id, activity_id) WHERE status = 'confirmed';
-`
+// applyMigrations brings the test database to the latest schema using the
+// real goose migrations (embedded), so tests always run against the exact
+// production schema. Idempotent: no-op when already up to date.
+func applyMigrations(db *sql.DB) error {
+	goose.SetBaseFS(migrations.FS)
+	goose.SetLogger(goose.NopLogger())
+	if err := goose.SetDialect("postgres"); err != nil {
+		return err
+	}
+	return goose.Up(db, ".")
+}
 
 func TestMain(m *testing.M) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -114,8 +79,8 @@ func TestMain(m *testing.M) {
 	if err := db.Ping(); err != nil {
 		log.Fatalf("db.Ping: %v", err)
 	}
-	if _, err := db.Exec(schema); err != nil {
-		log.Fatalf("schema setup: %v", err)
+	if err := applyMigrations(db); err != nil {
+		log.Fatalf("apply migrations: %v", err)
 	}
 
 	testDB = db

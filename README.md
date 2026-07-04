@@ -281,6 +281,14 @@ TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=
   go test -race ./internal/repository/... ./internal/service/...
 ```
 
+> Schema setup is automatic: the repository/service/e2e `TestMain`s apply the
+> real goose migrations (embedded via `migrations/embed.go`, idempotent), so a
+> fresh tmpfs database needs no manual `goose up` before running tests.
+>
+> The `migrate-test` compose service bakes migrations into its image at build
+> time — run `docker compose build migrate-test` before using it, or a stale
+> image will silently migrate to an old version. Tests don't need it.
+
 ### All Tests
 
 ```bash
@@ -288,7 +296,7 @@ TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=
   go test -race -p 1 -timeout 120s ./...
 ```
 
-> `-p 1` is required to prevent parallel `TRUNCATE` conflicts between packages that share the test database.
+> `-p 1` is required to prevent parallel `TRUNCATE` conflicts between packages that share the test database, and to serialize the first-run migrations each package's `TestMain` applies.
 
 ### E2E Tests
 

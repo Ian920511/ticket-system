@@ -120,6 +120,8 @@ Migrate the test database with:
 goose -dir migrations postgres "postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable" up
 ```
 
+Integration, service, and e2e test `TestMain`s apply the goose migrations automatically (embedded, idempotent) — manual `goose up` is optional for running tests.
+
 Real-Redis queue integration tests additionally require `TEST_REDIS_URL=localhost:6379`; without it those tests skip silently.
 
 Workflow commands: `/test`, `/commit`, `/migration`, `/db-migrate`.

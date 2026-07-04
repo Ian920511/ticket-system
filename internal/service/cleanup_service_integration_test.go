@@ -12,7 +12,9 @@ import (
 
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
+	"github.com/pressly/goose/v3"
 	"ticket-system/internal/repository"
+	"ticket-system/migrations"
 )
 
 // testDB is nil when TEST_DATABASE_URL is not set; integration tests skip in that case.
@@ -29,6 +31,10 @@ func TestMain(m *testing.M) {
 			fmt.Fprintf(os.Stderr, "ping DB: %v\n", err)
 			os.Exit(1)
 		}
+		if err = applyMigrations(db); err != nil {
+			fmt.Fprintf(os.Stderr, "apply migrations: %v\n", err)
+			os.Exit(1)
+		}
 		testDB = db
 	}
 	code := m.Run()
@@ -36,6 +42,18 @@ func TestMain(m *testing.M) {
 		testDB.Close()
 	}
 	os.Exit(code)
+}
+
+// applyMigrations brings the test database to the latest schema using the
+// real goose migrations (embedded), so tests always run against the exact
+// production schema. Idempotent: no-op when already up to date.
+func applyMigrations(db *sql.DB) error {
+	goose.SetBaseFS(migrations.FS)
+	goose.SetLogger(goose.NopLogger())
+	if err := goose.SetDialect("postgres"); err != nil {
+		return err
+	}
+	return goose.Up(db, ".")
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
