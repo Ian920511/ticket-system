@@ -3,6 +3,8 @@ package queue
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -188,6 +190,16 @@ func (q *RedisQueue) Enqueue(ctx context.Context, userID string) (Token, error) 
 	q.wg.Add(1)
 	go func() {
 		defer q.wg.Done()
+		// One-shot goroutine: recover so a panic in Leave cannot crash the
+		// process; the dispatcher force-evict remains the fallback cleanup.
+		defer func() {
+			if rvr := recover(); rvr != nil {
+				slog.Error("queue auto-expiry panic recovered",
+					"panic", fmt.Sprint(rvr),
+					"stack", string(debug.Stack()),
+				)
+			}
+		}()
 		timer := time.NewTimer(q.timeout)
 		defer timer.Stop()
 		select {
@@ -273,65 +285,88 @@ func (q *RedisQueue) Close() {
 }
 
 // dispatch is the background goroutine that serialises queue processing.
-// BLMOVE atomically moves the oldest token (FIFO tail) from the waiting list
-// to the processing list, then signals the owning WaitTurn goroutine.
+// Each iteration runs in dispatchOnce, which recovers panics so the
+// dispatcher keeps serving instead of crashing the whole process.
 func (q *RedisQueue) dispatch() {
 	defer q.wg.Done()
 
 	for {
-		// BLMove: take from RIGHT (tail/oldest) of list → head of procKey (crash-safe).
-		// 1-second timeout so we wake up to check q.ctx.Err() periodically.
-		token, err := q.rdb.BLMove(q.ctx, q.listKey, q.procKey, "RIGHT", "LEFT", time.Second).Result()
-		if err == redis.Nil {
-			// Timeout (list empty); check if shutting down and retry.
-			if q.ctx.Err() != nil {
-				return
-			}
-			continue
-		}
-		if err != nil {
-			if q.ctx.Err() != nil {
-				return
-			}
-			// Transient Redis error; back off briefly.
-			time.Sleep(50 * time.Millisecond)
-			continue
-		}
-
-		q.mu.Lock()
-		entry := q.waiters[Token(token)]
-		q.mu.Unlock()
-
-		if entry == nil {
-			// Token was abandoned (WaitTurn cancelled before dispatcher got here,
-			// or WaitTurn received closeCh signal and already cleaned up).
-			q.cleanupRedisKeys(Token(token))
-			q.rdb.LRem(context.Background(), q.procKey, 1, token)
-			continue
-		}
-
-		// Signal the waiter: your turn.
-		// entry.ready is buffered(1), so this never blocks.
-		entry.ready <- nil
-
-		// Wait for Leave (entry.done closed), a safety timeout, or queue shutdown.
-		select {
-		case <-entry.done:
-			// Normal path: Leave was called by the caller.
-		case <-time.After(q.timeout * 3):
-			// Safety net: stuck token; force-evict so the queue makes progress.
-			q.mu.Lock()
-			delete(q.waiters, Token(token))
-			q.mu.Unlock()
-			q.cleanupRedisKeys(Token(token))
-		case <-q.ctx.Done():
-			// Queue is closing; abandon this token in procKey for recoverOrphans.
+		if q.dispatchOnce() {
 			return
 		}
-
-		// Remove the processed token from the processing list.
-		q.rdb.LRem(context.Background(), q.procKey, 1, token)
 	}
+}
+
+// dispatchOnce moves one token from the waiting list to the processing list
+// and signals the owning WaitTurn goroutine. BLMOVE atomically moves the
+// oldest token (FIFO tail). It returns true when the queue is shutting down.
+func (q *RedisQueue) dispatchOnce() (stop bool) {
+	var token string
+	defer func() {
+		if rvr := recover(); rvr != nil {
+			slog.Error("queue dispatcher panic recovered",
+				"panic", fmt.Sprint(rvr),
+				"stack", string(debug.Stack()),
+			)
+			if token != "" {
+				// Best-effort: drop our procKey entry so a recovered panic
+				// does not permanently consume queue capacity. Dedup keys are
+				// cleaned by Leave via the token's auto-expiry goroutine.
+				q.rdb.LRem(context.Background(), q.procKey, 1, token)
+			}
+		}
+	}()
+
+	// BLMove: take from RIGHT (tail/oldest) of list → head of procKey (crash-safe).
+	// 1-second timeout so we wake up to check q.ctx.Err() periodically.
+	token, err := q.rdb.BLMove(q.ctx, q.listKey, q.procKey, "RIGHT", "LEFT", time.Second).Result()
+	if err == redis.Nil {
+		// Timeout (list empty); check if shutting down and retry.
+		return q.ctx.Err() != nil
+	}
+	if err != nil {
+		if q.ctx.Err() != nil {
+			return true
+		}
+		// Transient Redis error; back off briefly.
+		time.Sleep(50 * time.Millisecond)
+		return false
+	}
+
+	q.mu.Lock()
+	entry := q.waiters[Token(token)]
+	q.mu.Unlock()
+
+	if entry == nil {
+		// Token was abandoned (WaitTurn cancelled before dispatcher got here,
+		// or WaitTurn received closeCh signal and already cleaned up).
+		q.cleanupRedisKeys(Token(token))
+		q.rdb.LRem(context.Background(), q.procKey, 1, token)
+		return false
+	}
+
+	// Signal the waiter: your turn.
+	// entry.ready is buffered(1), so this never blocks.
+	entry.ready <- nil
+
+	// Wait for Leave (entry.done closed), a safety timeout, or queue shutdown.
+	select {
+	case <-entry.done:
+		// Normal path: Leave was called by the caller.
+	case <-time.After(q.timeout * 3):
+		// Safety net: stuck token; force-evict so the queue makes progress.
+		q.mu.Lock()
+		delete(q.waiters, Token(token))
+		q.mu.Unlock()
+		q.cleanupRedisKeys(Token(token))
+	case <-q.ctx.Done():
+		// Queue is closing; abandon this token in procKey for recoverOrphans.
+		return true
+	}
+
+	// Remove the processed token from the processing list.
+	q.rdb.LRem(context.Background(), q.procKey, 1, token)
+	return false
 }
 
 // cleanupRedisKeys deletes the user dedup key and the token reverse-lookup key.

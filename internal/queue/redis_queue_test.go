@@ -1,9 +1,12 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -738,5 +741,85 @@ func TestRedisQueue_Dedup_ReleasedAfterLeave(t *testing.T) {
 	_, err = q.Enqueue(ctx, "user-1")
 	if err != nil {
 		t.Fatalf("re-enqueue after Leave: %v", err)
+	}
+}
+
+// syncBuffer is a goroutine-safe bytes.Buffer for capturing log output
+// written from the dispatcher goroutine.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestRedisQueue_DispatcherRecoversFromPanic verifies the R-04 acceptance
+// criterion: a panic inside the dispatcher loop is recovered, logged, and the
+// dispatcher keeps serving subsequent tokens. The panic is injected by
+// planting a waiter whose ready channel is already closed — the dispatcher's
+// `entry.ready <- nil` send then panics deterministically.
+func TestRedisQueue_DispatcherRecoversFromPanic(t *testing.T) {
+	// Capture slog.Default output: the dispatcher has no logger field and
+	// logs through the process-wide default (main.go calls slog.SetDefault).
+	var logBuf syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	q, cleanup := newTestRedisQueue(t, 10, 2*time.Second)
+	defer cleanup()
+	rq := q.(*RedisQueue)
+
+	// Poisoned waiter, planted before the real user so FIFO order guarantees
+	// the dispatcher hits the panic first.
+	poison := Token("poison-token")
+	entry := &waitEntry{ready: make(chan error, 1), done: make(chan struct{})}
+	close(entry.ready)
+	rq.mu.Lock()
+	rq.waiters[poison] = entry
+	rq.mu.Unlock()
+	if err := rq.rdb.LPush(context.Background(), rq.listKey, string(poison)).Err(); err != nil {
+		t.Fatalf("lpush poison: %v", err)
+	}
+
+	// The dispatcher must survive the panic and serve the next user.
+	ctx, cancelCtx := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelCtx()
+	token, err := q.Enqueue(ctx, "user-after-panic")
+	if err != nil {
+		t.Fatalf("enqueue after panic: %v", err)
+	}
+	if err := q.WaitTurn(ctx, token); err != nil {
+		t.Fatalf("expected WaitTurn to succeed after dispatcher panic, got %v", err)
+	}
+	q.Leave(token)
+
+	if !strings.Contains(logBuf.String(), "queue dispatcher panic recovered") {
+		t.Fatalf("expected dispatcher panic log, got: %s", logBuf.String())
+	}
+
+	// The recover path drops the poisoned token from the processing list so a
+	// recovered panic does not permanently consume queue capacity. The served
+	// token's LRem runs concurrently with this check, so poll briefly.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if n := rq.rdb.LLen(context.Background(), rq.procKey).Val(); n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected empty processing list, got %d entries",
+				rq.rdb.LLen(context.Background(), rq.procKey).Val())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -16,10 +16,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -67,6 +69,30 @@ func initLogger(level, format string) *slog.Logger {
 	}
 
 	return slog.New(h)
+}
+
+// runWithRecover runs fn, restarting it after a recovered panic until ctx is
+// cancelled. A panicking background goroutine must not take down the process.
+func runWithRecover(ctx context.Context, logger *slog.Logger, name string, fn func(context.Context)) {
+	for {
+		func() {
+			defer func() {
+				if rvr := recover(); rvr != nil {
+					logger.Error("background goroutine panic recovered",
+						"component", name,
+						"panic", fmt.Sprint(rvr),
+						"stack", string(debug.Stack()),
+					)
+				}
+			}()
+			fn(ctx)
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		// Brief pause so a deterministic panic cannot spin the restart loop.
+		time.Sleep(time.Second)
+	}
 }
 
 func mustConnectDB(cfg config.Config, logger *slog.Logger) *sql.DB {
@@ -152,10 +178,10 @@ func main() {
 		cfg.CleanupRunTimeout,
 		logger,
 	)
-	go cleanupService.Run(ctx)
+	go runWithRecover(ctx, logger, "cleanup", cleanupService.Run)
 
 	// --- DB stats collector (polls db.Stats() every 15s) ---
-	go metrics.NewDBStatsCollector(db, 15*time.Second).Run(ctx)
+	go runWithRecover(ctx, logger, "db_stats_collector", metrics.NewDBStatsCollector(db, 15*time.Second).Run)
 
 	// --- HTTP Handlers ---
 	reservationHandler := httpHandler.NewReservationHandler(reservationService, logger)
@@ -195,6 +221,9 @@ func main() {
 	// is already in place when RequestLogger captures the response status.
 	r.Use(appmiddleware.RequestMetrics())
 	r.Use(appmiddleware.RequestLogger(logger))
+	// Recoverer is innermost so the metrics/logger middlewares above still
+	// observe the 500 it writes for a recovered panic.
+	r.Use(appmiddleware.Recoverer(logger))
 
 	// --- Health & docs (unversioned) ---
 	r.Get("/healthz", healthHandler.Healthz)
