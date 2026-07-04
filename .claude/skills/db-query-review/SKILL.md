@@ -49,6 +49,8 @@ These paths are high concurrency and latency-sensitive. All performance rules ar
 
 Use this to check index coverage without reading migration files.
 
+> Snapshot as of 2026-07-04 — `migrations/` is the source of truth. Refresh this table whenever an index is added or dropped.
+
 ### `reservations`
 | Index | Definition | Purpose |
 |-------|-----------|---------|
@@ -57,12 +59,13 @@ Use this to check index coverage without reading migration files.
 | `idx_reservations_active_expires_at` | `(expires_at) WHERE status = 'active'` | Batch expiration (WHERE status='active' AND expires_at<=now()) |
 | `idx_reservations_user_active_created` | `(user_id, created_at DESC) WHERE status = 'active'` | GetActiveReservations with ORDER BY |
 | `idx_reservations_activity_status` | `(activity_id, status)` | Covers `CreateReservation` subquery `WHERE activity_id = $1 AND status = 'active'`; leading column is `activity_id` — do NOT flag as missing index |
+| `idx_reservations_user_active` | `(user_id, expires_at) WHERE status = 'active'` | User's active reservations filtered/ordered by expiry |
+| `idx_reservations_expires_at` | `(expires_at)` (full index, created with the table) | Legacy full index; hot expiry scans use the partial active index above |
 
 ### `orders`
 | Index | Definition | Purpose |
 |-------|-----------|---------|
-| `idx_orders_user_id` | `(user_id)` | User order filter |
-| `idx_orders_user_created` | `(user_id, created_at DESC)` | GetOrders with ORDER BY (eliminates sort step) |
+| `idx_orders_user_created` | `(user_id, created_at DESC)` | GetOrders with ORDER BY (eliminates sort step); the old `idx_orders_user_id` was dropped in `20260604101708_fix_orders_table.sql` |
 
 ### `ticket_stock`
 | Index | Definition | Purpose |
@@ -72,7 +75,8 @@ Use this to check index coverage without reading migration files.
 ### `activities`
 | Index | Definition | Purpose |
 |-------|-----------|---------|
-| PK | `(id)` | Primary key; ORDER BY a.id DESC in ListActivities |
+| PK | `(id)` | Primary key |
+| `idx_activities_id_desc` | `(id DESC)` | ListActivities ORDER BY a.id DESC |
 
 ### `users`
 | Index | Definition | Purpose |

@@ -151,14 +151,23 @@ Work through each item. For each finding, state: **PASS**, **WARN**, **FAIL**, o
 
 ## Quick Reference: Correct Patterns
 
-**Create reservation (stock increment):**
+**Create reservation (stock increment) — current canonical form (matches `reservation_repo.go`):**
 ```sql
 UPDATE ticket_stock
 SET active_reservations = active_reservations + 1
 WHERE activity_id = $1
-  AND (total_quantity - confirmed_quantity - active_reservations) > 0
+  AND (
+    total_quantity - confirmed_quantity - (
+      SELECT COUNT(*) FROM reservations r
+      WHERE r.activity_id = $1 AND r.status = 'active'
+    )
+  ) > 0
 RETURNING active_reservations
 -- If ErrNoRows → sold out
+-- The live COUNT(*) instead of the active_reservations counter is DELIBERATE
+-- (anti-drift; documented in code). Do NOT flag it as a deviation.
+-- The counter-arithmetic form `(total_quantity - confirmed_quantity - active_reservations) > 0`
+-- becomes canonical only after counter trust is established (roadmap item R-16).
 ```
 
 **Confirm reservation (swap active → confirmed):**

@@ -120,4 +120,8 @@ Migrate the test database with:
 goose -dir migrations postgres "postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable" up
 ```
 
+Real-Redis queue integration tests additionally require `TEST_REDIS_URL=localhost:6379`; without it those tests skip silently.
+
+Workflow commands: `/test`, `/commit`, `/migration`, `/db-migrate`.
+
 Any change touching reservation, stock, order, or payment logic must include concurrency or idempotency tests.

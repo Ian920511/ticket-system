@@ -11,7 +11,12 @@ Create a git commit for staged changes in this ticket-system project.
    - Wait for explicit confirmation. Only after confirmation, run `git add <proposed files>` and continue to Step 3.
    - If there are no relevant files to stage after filtering, inform the user and stop.
 
-3. If staged changes include files in `migrations/`, `internal/repository/`, or `internal/service/`, run integration tests first:
+3. If staged changes include files in `migrations/`, `internal/repository/`, or `internal/service/`, run integration tests first.
+   If `migrations/` files are staged, sync the test DB schema before testing (same as /db-migrate):
+   ```
+   goose -dir migrations postgres "postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable" up
+   ```
+   Then run:
    ```
    TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable go test -race -p 1 ./internal/repository/... ./internal/service/...
    ```

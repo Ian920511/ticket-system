@@ -41,5 +41,6 @@ TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=
 
 ## Notes
 - Never use port 5432 for tests (that is production)
+- Real-Redis queue integration tests require `TEST_REDIS_URL=localhost:6379` prepended to the command; without it those cases skip silently (CI does run them)
 - Use `-p 1` when running multiple packages to avoid concurrent TRUNCATE conflicts
 - The `-race` flag is always required

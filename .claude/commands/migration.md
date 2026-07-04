@@ -31,6 +31,6 @@ Create a new goose migration for this ticket-system project.
 ## Rules
 - Never touch the `activities` table for stock data
 - The stock invariant must hold: `available = total - confirmed - active_reservations`
-- Prefer `CONCURRENTLY` for index creation to avoid table locks
+- Index on an EXISTING table: use `CREATE INDEX CONCURRENTLY` in its own migration with `-- +goose NO TRANSACTION` at the top — goose wraps each migration in a transaction by default, and CONCURRENTLY cannot run inside one; without the directive the migration fails. Inline indexes in `CREATE TABLE` for brand-new tables need neither
 - Always write a safe `-- +goose Down` that fully reverses the Up
 - Do not run `goose up` without explicit user confirmation

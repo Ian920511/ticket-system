@@ -41,7 +41,9 @@ A finding is **BLOCKING** if it can cause:
 
 Run:
 ```bash
-git diff HEAD --name-only
+# Union of committed branch changes (vs origin/main) and uncommitted working-tree
+# changes; falls back to working-tree-only when origin/main does not exist.
+{ git diff origin/main...HEAD --name-only 2>/dev/null; git diff HEAD --name-only; } | sort -u
 ```
 
 Filter relevant files:
