@@ -18,7 +18,7 @@ jobs:
       RATE_LIMIT_ENABLED: "false"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
       - name: Start services
         run: docker compose up -d api postgres redis
@@ -31,7 +31,7 @@ jobs:
             sleep 3
           done
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: true
@@ -44,7 +44,7 @@ jobs:
             --password "$ADMIN_PASSWORD"
 
       - name: Install k6
-        uses: grafana/setup-k6-action@v1
+        uses: grafana/setup-k6-action@db07bd9765aac508ef18982e52ab937fe633a065 # v1.2.1
 
       - name: Run smoke test
         run: k6 run loadtest/smoke.js
