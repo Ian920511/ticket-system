@@ -468,6 +468,23 @@ This creates: `admin@ticket.test` / `Admin123!` (admin), `user1-3@ticket.test` /
 | `DB_MAX_IDLE_CONNS` | `10` | Max idle connections in pool |
 | `DB_CONN_MAX_LIFETIME` | `30m` | Connection max lifetime |
 
+### Redis
+
+Redis sits on the queue and rate-limit hot paths, so the client uses explicit
+timeouts: a slow or unreachable Redis fails fast (429/503) instead of hanging
+requests. Blocking queue commands (`BLMOVE`) get their own deadline from
+go-redis and are not limited by `REDIS_READ_TIMEOUT`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `REDIS_PASSWORD` | *(empty)* | AUTH password; empty disables auth |
+| `REDIS_TLS` | `false` | Enable TLS (min TLS 1.2) |
+| `REDIS_DIAL_TIMEOUT` | `3s` | Connection establishment timeout |
+| `REDIS_READ_TIMEOUT` | `500ms` | Per-command read timeout |
+| `REDIS_WRITE_TIMEOUT` | `500ms` | Per-command write timeout |
+| `REDIS_POOL_SIZE` | `50` | Max connections in pool |
+| `REDIS_MIN_IDLE_CONNS` | `5` | Warm idle connections kept open |
+
 ### Queue
 
 The queue is a Redis-backed FIFO gate that serializes concurrent reservation requests. Tune these to control how aggressively traffic is shaped.

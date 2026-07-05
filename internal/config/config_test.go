@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	"ticket-system/internal/config"
 )
@@ -67,6 +68,59 @@ func TestJWTSecretLongerThan32(t *testing.T) {
 	cfg := config.Load()
 	if cfg.JWTSecret != secret {
 		t.Fatalf("expected JWTSecret %q, got %q", secret, cfg.JWTSecret)
+	}
+}
+
+func TestRedisDefaults(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+
+	cfg := config.Load()
+	if cfg.RedisPassword != "" {
+		t.Errorf("expected empty RedisPassword, got %q", cfg.RedisPassword)
+	}
+	if cfg.RedisTLS {
+		t.Error("expected RedisTLS=false by default")
+	}
+	if cfg.RedisDialTimeout != 3*time.Second {
+		t.Errorf("expected RedisDialTimeout=3s, got %v", cfg.RedisDialTimeout)
+	}
+	if cfg.RedisReadTimeout != 500*time.Millisecond {
+		t.Errorf("expected RedisReadTimeout=500ms, got %v", cfg.RedisReadTimeout)
+	}
+	if cfg.RedisWriteTimeout != 500*time.Millisecond {
+		t.Errorf("expected RedisWriteTimeout=500ms, got %v", cfg.RedisWriteTimeout)
+	}
+	if cfg.RedisPoolSize != 50 {
+		t.Errorf("expected RedisPoolSize=50, got %d", cfg.RedisPoolSize)
+	}
+	if cfg.RedisMinIdleConns != 5 {
+		t.Errorf("expected RedisMinIdleConns=5, got %d", cfg.RedisMinIdleConns)
+	}
+}
+
+func TestRedisOverrides(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("REDIS_PASSWORD", "hunter2")
+	t.Setenv("REDIS_TLS", "true")
+	t.Setenv("REDIS_DIAL_TIMEOUT", "1s")
+	t.Setenv("REDIS_POOL_SIZE", "10")
+
+	cfg := config.Load()
+	if cfg.RedisPassword != "hunter2" {
+		t.Errorf("expected RedisPassword override, got %q", cfg.RedisPassword)
+	}
+	if !cfg.RedisTLS {
+		t.Error("expected RedisTLS=true")
+	}
+	if cfg.RedisDialTimeout != time.Second {
+		t.Errorf("expected RedisDialTimeout=1s, got %v", cfg.RedisDialTimeout)
+	}
+	if cfg.RedisPoolSize != 10 {
+		t.Errorf("expected RedisPoolSize=10, got %d", cfg.RedisPoolSize)
 	}
 }
 

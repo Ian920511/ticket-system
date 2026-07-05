@@ -14,6 +14,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -95,6 +96,26 @@ func runWithRecover(ctx context.Context, logger *slog.Logger, name string, fn fu
 	}
 }
 
+// newRedisClient builds the production Redis client: explicit timeouts so a
+// slow or unreachable Redis fails fast instead of hanging the queue and rate
+// limit hot paths. Blocking commands (the dispatcher's BLMOVE) are unaffected
+// by ReadTimeout — go-redis derives their deadline from the block duration.
+func newRedisClient(cfg config.Config) *redis.Client {
+	opts := &redis.Options{
+		Addr:         cfg.RedisURL,
+		Password:     cfg.RedisPassword,
+		DialTimeout:  cfg.RedisDialTimeout,
+		ReadTimeout:  cfg.RedisReadTimeout,
+		WriteTimeout: cfg.RedisWriteTimeout,
+		PoolSize:     cfg.RedisPoolSize,
+		MinIdleConns: cfg.RedisMinIdleConns,
+	}
+	if cfg.RedisTLS {
+		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return redis.NewClient(opts)
+}
+
 func mustConnectDB(cfg config.Config, logger *slog.Logger) *sql.DB {
 	db, err := sql.Open("postgres", cfg.DatabaseURL)
 	if err != nil {
@@ -149,9 +170,12 @@ func main() {
 	orderRepo := repository.NewOrderRepo(db)
 
 	// --- Redis client ---
-	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		logger.Error("failed to connect to redis", "error", err)
+	rdb := newRedisClient(cfg)
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), cfg.RedisDialTimeout+cfg.RedisReadTimeout)
+	pingErr := rdb.Ping(pingCtx).Err()
+	pingCancel()
+	if pingErr != nil {
+		logger.Error("failed to connect to redis", "error", pingErr)
 		os.Exit(1)
 	}
 	defer rdb.Close()

@@ -35,7 +35,14 @@ type Config struct {
 	RequestTimeout time.Duration
 	MaxBodyBytes   int64
 
-	RedisURL string
+	RedisURL          string
+	RedisPassword     string
+	RedisTLS          bool
+	RedisDialTimeout  time.Duration
+	RedisReadTimeout  time.Duration
+	RedisWriteTimeout time.Duration
+	RedisPoolSize     int
+	RedisMinIdleConns int
 
 	JWTSecret string
 	JWTExpiry time.Duration
@@ -102,7 +109,14 @@ func Load() Config {
 		RequestTimeout: getEnvDuration("REQUEST_TIMEOUT", 10*time.Second),
 		MaxBodyBytes:   getEnvInt64("MAX_BODY_BYTES", 1<<20), // 1 MB
 
-		RedisURL: redisURL,
+		RedisURL:          redisURL,
+		RedisPassword:     os.Getenv("REDIS_PASSWORD"), // optional; empty = no auth
+		RedisTLS:          getEnvBool("REDIS_TLS", false),
+		RedisDialTimeout:  getEnvDuration("REDIS_DIAL_TIMEOUT", 3*time.Second),
+		RedisReadTimeout:  getEnvDuration("REDIS_READ_TIMEOUT", 500*time.Millisecond),
+		RedisWriteTimeout: getEnvDuration("REDIS_WRITE_TIMEOUT", 500*time.Millisecond),
+		RedisPoolSize:     getEnvInt("REDIS_POOL_SIZE", 50),
+		RedisMinIdleConns: getEnvInt("REDIS_MIN_IDLE_CONNS", 5),
 
 		JWTSecret: jwtSecret,
 		JWTExpiry: getEnvDuration("JWT_EXPIRY", 24*time.Hour),
