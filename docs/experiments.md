@@ -1213,3 +1213,89 @@ max = 60s = WriteTimeout  →  stuck waiting for connection, not business logic
    contributing to the higher reservation tail latency relative to browse.
 
 ---
+
+## Experiment: Queue-Full Rejection Latency — Fixed-Interval Retry vs Jittered Exponential Backoff (R-05)
+
+### Objective
+
+Quantify the effect of replacing the server-side retry policy (fixed 5 attempts x 5s)
+with exponential backoff + full jitter (4 attempts, base 200ms, cap 3s) plus a
+per-request budget (`REQUEST_TIMEOUT=10s`) on:
+
+1. the latency of queue-full rejections (429) — roadmap acceptance: p99 must drop, and
+2. retry synchronization — rejected bursts must no longer retry in lockstep.
+
+### Environment
+
+- Apple Silicon (darwin/arm64), API run as a host binary (not containerized)
+- `before` = commit `cebf2e6` (R-04; retry: fixed 5x5s, no request deadline)
+- `after`  = commit `bcc88d3` (HEAD incl. R-05; R-06 Redis client settings judged
+  non-binding here — local Redis ops are sub-ms and the pool never saturated;
+  R-07/R-08 have no runtime effect)
+- DB: tmpfs `postgres-test` (5433), recreated + re-migrated + re-seeded between runs;
+  Redis: local, `ticket:queue:*` keys cleared between runs
+- Config for both runs: `QUEUE_SIZE=30`, `QUEUE_TIMEOUT=500ms`, rate limiting off,
+  `LOG_LEVEL=warn`; `after` additionally has the shipped `REQUEST_TIMEOUT=10s` default
+- Load: k6 v1.6.1, `loadtest/queue-full.js` — ramp to 120 VUs over 10s, hold 80s;
+  each VU registers its own user, then loops create-reservation -> cancel (cancel
+  releases the one-active-reservation rule so pressure on the queue is sustained);
+  activity stock 1,000,000 (no sell-out noise)
+- Spike detection: 1s sampling of `reservation_create_total{result="queue_full"}`
+  from `:9090/metrics`; analysis window = seconds 20–100 (steady load)
+
+### Results — client-observed latency (k6)
+
+| Metric | before (5s fixed) | after (jitter backoff) | change |
+|---|---|---|---|
+| 429 reject latency p99 | **20.01s** | **1.25s** | **-93.8% (16x)** |
+| 429 reject latency avg / med | 20.0s / 20.0s | 711ms / 708ms | -96.4% |
+| 429 reject latency max | 20.01s | 1.38s | |
+| success (201) latency p99 | 10.1s | 1.18s | -88.3% |
+| success (201) latency max | 20.12s | 1.5s | |
+| requests | 51,980 (546.7/s) | 49,971 (550.4/s) | ~equal demand |
+| iterations completed | 25,914 | 28,063 | +8.3% |
+| 201 / 429 / 408 / 5xx | 25,824 / 90 / 0 / 0 | 21,666 / 6,397 / 0 / 0 | see interpretation |
+
+The before run's reject latency is a degenerate distribution at exactly 20s: every
+429 is a request that slept through all four fixed 5s backoffs. Successful requests
+were taxed the same way — a success on the n-th attempt cost n x 5s, which is why the
+success p99 was 10.1s and the max 20.12s.
+
+### Results — retry synchronization (server-side queue-full events, 1s resolution)
+
+| Statistic (window 20–100s) | before | after |
+|---|---|---|
+| queue-full events | 1,559 (19.2/s) | 41,218 (508.9/s) |
+| per-second coefficient of variation | 0.30 | **0.07** |
+| mean rate by second-mod-5 phase | 21.2 / 26.4 / 21.2 / 13.4 / 13.9 | 503 / 495 / 507 / 520 / 519 |
+| phase peak/trough ratio | **2.0x (5s-periodic bursts)** | **1.05x (flat)** |
+
+The before series has visible 5-second periodicity — retry cohorts waking in lockstep
+(raw deltas cycle ~[12,12,24,26,14]) — exactly the thundering-herd signature. The
+after series is statistically flat: full jitter removed all periodic structure.
+
+### Interpretation
+
+1. **Acceptance met.** p99 queue-reject latency dropped 16x (20.01s -> 1.25s) and the
+   5s-periodic retry bursts are gone (phase asymmetry 2.0x -> 1.05x, CV 0.30 -> 0.07).
+2. **The 429 count rising from 90 to 6,397 is the intended semantics, not a regression.**
+   The old policy absorbed the wait server-side: VUs sat parked for up to 20s inside a
+   handler, which throttled instantaneous demand and let most requests eventually
+   squeeze through — few 429s, but everyone slow, and ~120 connections pinned. The new
+   policy spends its whole retry budget in <=1.4s and then hands the wait to the client
+   via `Retry-After: 1`. Same offered load (~550 req/s), faster failure, +8.3% more
+   iterations completed.
+3. **`REQUEST_TIMEOUT=10s` never triggered** (0 x 408; after max latency 1.5s): under
+   queue-full the backoff budget, not the request deadline, is binding. The deadline
+   remains a backstop for slow-DB scenarios.
+4. Server-side queue-full events grew ~26x because attempts now return instantly
+   instead of sleeping 5s between tries; each event is O(one Lua call) in Redis, and
+   the flat 509/s rate shows the queue gate absorbing it without periodic stress.
+
+### Conclusion
+
+Fixed-interval retries turned queue saturation into a 20-second stall for every
+affected request and synchronized the retry herd on a 5s clock. Jittered exponential
+backoff converts the same saturation into sub-1.4s rejections with a statistically
+flat retry distribution, at the honest cost of surfacing more 429s for clients to
+pace themselves with `Retry-After`. R-05 acceptance criteria are met.
