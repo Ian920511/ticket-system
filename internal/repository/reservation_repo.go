@@ -472,6 +472,132 @@ func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID u
 	return nil
 }
 
+// CheckoutResult is the pending_payment order snapshot returned by Checkout —
+// possibly pre-existing, on an idempotent repeat call for the same reservation.
+type CheckoutResult struct {
+	OrderID     int64
+	AmountCents int64
+	Currency    string
+	Status      string
+}
+
+// Checkout extends the reservation's expiry into a payment window (reusing
+// the existing expiry/cleanup machinery — no new reclaim path needed) and
+// atomically creates (or, on a repeat call, fetches) a pending_payment order
+// snapshotting the activity's current price. It does not transition
+// reservations.status: the reservation stays 'active' throughout the payment
+// window, exactly like before checkout existed.
+func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL time.Duration) (CheckoutResult, error) {
+	ctx, span := repoTracer.Start(ctx, "ReservationRepo.Checkout",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.String("reservation.id", reservationID.String()),
+			attribute.String("user.id", userID.String()),
+		),
+	)
+	defer span.End()
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return CheckoutResult{}, err
+	}
+	defer tx.Rollback()
+
+	// Ban check: re-verify user status inside the tx to close the TOCTOU window
+	// between RequireActive middleware and the actual DB write.
+	var userStatus string
+	err = tx.QueryRowContext(ctx,
+		`SELECT status FROM users WHERE id = $1`,
+		userID,
+	).Scan(&userStatus)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			span.RecordError(appErr.ErrForbidden)
+			span.SetStatus(codes.Error, appErr.ErrForbidden.Error())
+			return CheckoutResult{}, appErr.ErrForbidden
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return CheckoutResult{}, err
+	}
+	if userStatus != "active" {
+		span.RecordError(appErr.ErrUserBanned)
+		span.SetStatus(codes.Error, appErr.ErrUserBanned.Error())
+		return CheckoutResult{}, appErr.ErrUserBanned
+	}
+
+	// Extend into a payment window; also serves as the "is this reservation
+	// active and mine" guard. The expires_at > now() condition is required:
+	// without it, a client could hammer checkout to resurrect a reservation
+	// whose TTL already lapsed but hasn't yet been swept by the cleanup
+	// worker, defeating expiry entirely.
+	var activityID int64
+	err = tx.QueryRowContext(ctx, `
+		UPDATE reservations
+		SET expires_at = now() + ($3 * interval '1 second')
+		WHERE id = $1
+		  AND user_id = $2
+		  AND status = 'active'
+		  AND expires_at > now()
+		RETURNING activity_id
+	`, reservationID, userID, int64(paymentTTL.Seconds())).Scan(&activityID)
+
+	if err != nil {
+		if err == sql.ErrNoRows {
+			status, diagErr := diagnoseReservationForCaller(ctx, tx, span, reservationID, userID)
+			if diagErr != nil {
+				return CheckoutResult{}, diagErr
+			}
+			switch status {
+			case "confirmed":
+				span.RecordError(appErr.ErrReservationAlreadyConfirmed)
+				span.SetStatus(codes.Error, appErr.ErrReservationAlreadyConfirmed.Error())
+				return CheckoutResult{}, appErr.ErrReservationAlreadyConfirmed
+			case "cancelled":
+				span.RecordError(appErr.ErrReservationCancelled)
+				span.SetStatus(codes.Error, appErr.ErrReservationCancelled.Error())
+				return CheckoutResult{}, appErr.ErrReservationCancelled
+			default: // expired, or active with a lapsed expires_at not yet reaped
+				span.RecordError(appErr.ErrReservationExpired)
+				span.SetStatus(codes.Error, appErr.ErrReservationExpired.Error())
+				return CheckoutResult{}, appErr.ErrReservationExpired
+			}
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return CheckoutResult{}, err
+	}
+
+	// Idempotent upsert: first call inserts the pending_payment snapshot; a
+	// repeat call hits the reservation_id unique constraint, and the no-op
+	// DO UPDATE SET status=orders.status makes RETURNING fire on the conflict
+	// path too (a plain DO NOTHING returns 0 rows there). amount_cents/currency
+	// are never touched by this no-op update, so the first call's snapshot
+	// survives untouched on every repeat.
+	var result CheckoutResult
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO orders (reservation_id, activity_id, user_id, status, amount_cents, currency)
+		SELECT $1, a.id, $3, 'pending_payment', a.price_cents, a.currency
+		FROM activities a
+		WHERE a.id = $2
+		ON CONFLICT (reservation_id) DO UPDATE SET status = orders.status
+		RETURNING id, amount_cents, currency, status
+	`, reservationID, activityID, userID).Scan(&result.OrderID, &result.AmountCents, &result.Currency, &result.Status)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return CheckoutResult{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return CheckoutResult{}, err
+	}
+	return result, nil
+}
+
 // diagnoseReservationForCaller is called after an UPDATE ... RETURNING on reservations returns no rows.
 // It runs a separate SELECT to classify the failure into one of three categories:
 //   - ErrReservationNotFound  — the row does not exist

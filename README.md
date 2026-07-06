@@ -221,6 +221,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/v1/activities/{id}` | — | Get activity details |
 | POST | `/v1/reservations` | User | Create pending reservation |
 | POST | `/v1/reservations/{id}/confirm` | User | Confirm pending reservation |
+| POST | `/v1/reservations/{id}/checkout` | User | Extend into a payment window, create a pending_payment order, request a payment intent (idempotent) |
 | GET | `/v1/reservations/{id}` | User | Get reservation details |
 | DELETE | `/v1/reservations/{id}` | User | Cancel active reservation |
 | GET | `/v1/users/me` | User | My profile + reservations + orders |
@@ -501,6 +502,7 @@ The queue is a Redis-backed FIFO gate that serializes concurrent reservation req
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RESERVATION_TTL` | `30s` | Time window to confirm a pending reservation |
+| `PAYMENT_TTL` | `5m` | Payment window after checkout — extends the reservation's existing TTL, reusing the same expiry/cleanup machinery |
 | `CLEANUP_INTERVAL` | `5s` | How often expired reservations are cleaned up |
 | `CLEANUP_BATCH_SIZE` | `100` | Rows processed per cleanup tick |
 | `CLEANUP_RUN_TIMEOUT` | `4s` | Per-tick context timeout for the cleanup loop |

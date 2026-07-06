@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	appErr "ticket-system/internal/errors"
+	"ticket-system/internal/payment"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
 	"ticket-system/internal/retry"
@@ -24,6 +25,8 @@ type mockReservationRepo struct {
 	getReservation *repository.Reservation
 	getErr         error
 	cancelErr      error
+	checkoutResult repository.CheckoutResult
+	checkoutErr    error
 }
 
 func (m *mockReservationRepo) CreateReservation(_ context.Context, _ int64, _ uuid.UUID, _ time.Duration) (uuid.UUID, error) {
@@ -40,6 +43,20 @@ func (m *mockReservationRepo) GetReservationByID(_ context.Context, _ uuid.UUID,
 
 func (m *mockReservationRepo) CancelReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) error {
 	return m.cancelErr
+}
+
+func (m *mockReservationRepo) Checkout(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ time.Duration) (repository.CheckoutResult, error) {
+	return m.checkoutResult, m.checkoutErr
+}
+
+// mockPaymentProvider is the fixed-field-style test double for paymentProvider.
+type mockPaymentProvider struct {
+	intent payment.PaymentIntent
+	err    error
+}
+
+func (m *mockPaymentProvider) CreatePayment(_ context.Context, _ payment.Order) (payment.PaymentIntent, error) {
+	return m.intent, m.err
 }
 
 type mockQueue struct {
@@ -96,11 +113,15 @@ func fastRetryPolicy(attempts int) retry.Policy {
 }
 
 func newSvc(q queue.Queue, repo *mockReservationRepo) *ReservationService {
-	return NewReservationService(repo, q, 5*time.Minute, noRetryPolicy)
+	return NewReservationService(repo, q, 5*time.Minute, noRetryPolicy, &mockPaymentProvider{}, time.Minute)
 }
 
 func newSvcWithPolicy(q queue.Queue, repo *mockReservationRepo, p retry.Policy) *ReservationService {
-	return NewReservationService(repo, q, 5*time.Minute, p)
+	return NewReservationService(repo, q, 5*time.Minute, p, &mockPaymentProvider{}, time.Minute)
+}
+
+func newSvcWithProvider(q queue.Queue, repo *mockReservationRepo, provider *mockPaymentProvider) *ReservationService {
+	return NewReservationService(repo, q, 5*time.Minute, noRetryPolicy, provider, time.Minute)
 }
 
 // ── CreateReservation tests ───────────────────────────────────────────────────
@@ -222,5 +243,53 @@ func TestConfirmReservation_Drift(t *testing.T) {
 	err := newSvc(&mockQueue{}, repo).ConfirmReservation(context.Background(), uuid.New(), uuid.Nil)
 	if !errors.Is(err, appErr.ErrActiveReservationsDrift) {
 		t.Errorf("expected ErrActiveReservationsDrift, got %v", err)
+	}
+}
+
+// ── Checkout tests ────────────────────────────────────────────────────────────
+
+func TestCheckout_Success(t *testing.T) {
+	checkoutResult := repository.CheckoutResult{OrderID: 42, AmountCents: 150000, Currency: "TWD", Status: "pending_payment"}
+	wantIntent := payment.PaymentIntent{ID: "pi_mock_abc", Status: "pending", AmountCents: 150000, Currency: "TWD"}
+	repo := &mockReservationRepo{checkoutResult: checkoutResult}
+	provider := &mockPaymentProvider{intent: wantIntent}
+
+	result, intent, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result != checkoutResult {
+		t.Errorf("expected result %+v, got %+v", checkoutResult, result)
+	}
+	if intent != wantIntent {
+		t.Errorf("expected intent %+v, got %+v", wantIntent, intent)
+	}
+}
+
+func TestCheckout_RepoError(t *testing.T) {
+	repo := &mockReservationRepo{checkoutErr: appErr.ErrReservationExpired}
+	provider := &mockPaymentProvider{}
+
+	_, _, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil)
+	if !errors.Is(err, appErr.ErrReservationExpired) {
+		t.Errorf("expected ErrReservationExpired, got %v", err)
+	}
+}
+
+// TestCheckout_ProviderError verifies that when the DB step succeeds but the
+// payment provider fails, the error is wrapped in ErrPaymentProviderUnavailable
+// and the repo's CheckoutResult is NOT zeroed — the order already exists and
+// committed, so the caller can still log order_id for correlation.
+func TestCheckout_ProviderError(t *testing.T) {
+	checkoutResult := repository.CheckoutResult{OrderID: 7, AmountCents: 500, Currency: "TWD", Status: "pending_payment"}
+	repo := &mockReservationRepo{checkoutResult: checkoutResult}
+	provider := &mockPaymentProvider{err: errors.New("gateway down")}
+
+	result, _, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil)
+	if !errors.Is(err, appErr.ErrPaymentProviderUnavailable) {
+		t.Errorf("expected ErrPaymentProviderUnavailable, got %v", err)
+	}
+	if result != checkoutResult {
+		t.Errorf("expected CheckoutResult to survive a provider error, got %+v", result)
 	}
 }

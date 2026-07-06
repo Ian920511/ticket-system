@@ -115,6 +115,23 @@ reservation_expired_total 2
 ```
 
 ```bash
+# Checkout（R-10）結果分布
+curl -s http://localhost:9090/metrics | grep 'checkout_total'
+```
+
+```
+checkout_total{result="already_cancelled"} 0
+checkout_total{result="already_confirmed"} 0
+checkout_total{result="banned"} 0
+checkout_total{result="error"} 0
+checkout_total{result="expired"} 0
+checkout_total{result="forbidden"} 0
+checkout_total{result="not_found"} 0
+checkout_total{result="provider_error"} 0
+checkout_total{result="success"} 1
+```
+
+```bash
 # Cleanup service 每 tick 過期的數量分布
 curl -s http://localhost:9090/metrics | grep 'cleanup_expired_per_run'
 
@@ -142,6 +159,8 @@ curl -s http://localhost:9090/metrics | grep 'cleanup_tick_total'
 | `reservation_cancel_total{result="expired"}` | 嘗試取消已過期的預約（410） |
 | `reservation_cancel_total{result="already_cancelled"}` | 重複取消（410） |
 | `reservation_expired_total` | Cleanup service 累計過期總數 |
+| `checkout_total{result="success"}` | Checkout 成功，已建立/取得 pending_payment 訂單並取得付款 intent（201） |
+| `checkout_total{result="provider_error"}` | Checkout 的 DB 步驟成功，但付款 provider 呼叫失敗（502） |
 | `cleanup_expired_per_run` | 每次 cleanup tick 的過期數量分布 |
 | `cleanup_tick_duration_seconds` | 每次 cleanup tick 的實際耗時（histogram） |
 | `cleanup_tick_total{result="ok"}` | cleanup tick 正常完成次數 |

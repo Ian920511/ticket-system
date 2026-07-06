@@ -983,3 +983,275 @@ func TestCancelReservation_AlreadyCancelled(t *testing.T) {
 		t.Errorf("expected ErrReservationCancelled, got %v", err)
 	}
 }
+
+// ── Checkout ──────────────────────────────────────────────────────────────────
+
+func TestCheckout_Basic(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	if _, err := testDB.Exec(`UPDATE activities SET price_cents = 150000, currency = 'TWD' WHERE id = $1`, activityID); err != nil {
+		t.Fatalf("set price: %v", err)
+	}
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("Checkout: %v", err)
+	}
+	if result.OrderID == 0 {
+		t.Error("expected non-zero OrderID")
+	}
+	if result.AmountCents != 150000 || result.Currency != "TWD" {
+		t.Errorf("expected 150000/TWD, got %d/%q", result.AmountCents, result.Currency)
+	}
+	if result.Status != "pending_payment" {
+		t.Errorf("expected status pending_payment, got %q", result.Status)
+	}
+
+	// Reservation must remain 'active' — checkout does not transition status.
+	var status string
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = $1", reservationID).Scan(&status)
+	if status != "active" {
+		t.Errorf("expected reservation to remain active, got %q", status)
+	}
+}
+
+func TestCheckout_Idempotent_SingleOrder(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	first, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("first Checkout: %v", err)
+	}
+	second, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("second Checkout: %v", err)
+	}
+
+	if first.OrderID != second.OrderID {
+		t.Errorf("expected same OrderID across repeat calls, got %d and %d", first.OrderID, second.OrderID)
+	}
+	if first.AmountCents != second.AmountCents || first.Currency != second.Currency {
+		t.Errorf("expected identical snapshot across repeat calls, got %+v and %+v", first, second)
+	}
+
+	var count int
+	testDB.QueryRow("SELECT COUNT(*) FROM orders WHERE reservation_id = $1", reservationID).Scan(&count)
+	if count != 1 {
+		t.Errorf("expected exactly 1 order, got %d", count)
+	}
+}
+
+func TestCheckout_ExtendsExpiresAt(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	if _, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute); err != nil {
+		t.Fatalf("first Checkout: %v", err)
+	}
+	var firstExpiry time.Time
+	testDB.QueryRow("SELECT expires_at FROM reservations WHERE id = $1", reservationID).Scan(&firstExpiry)
+
+	if _, err := repo.Checkout(ctx, reservationID, userID, 10*time.Minute); err != nil {
+		t.Fatalf("second Checkout: %v", err)
+	}
+	var secondExpiry time.Time
+	testDB.QueryRow("SELECT expires_at FROM reservations WHERE id = $1", reservationID).Scan(&secondExpiry)
+
+	if !secondExpiry.After(firstExpiry) {
+		t.Errorf("expected expires_at to advance, got %v then %v", firstExpiry, secondExpiry)
+	}
+}
+
+func TestCheckout_NotFound(t *testing.T) {
+	truncateAll(t)
+	userID := insertUser(t)
+	repo := newRepo()
+
+	_, err := repo.Checkout(context.Background(), uuid.New(), userID, 5*time.Minute)
+	if !errors.Is(err, appErr.ErrReservationNotFound) {
+		t.Errorf("expected ErrReservationNotFound, got %v", err)
+	}
+}
+
+func TestCheckout_WrongUser(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	owner := insertUser(t)
+	other := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, owner, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	_, err = repo.Checkout(ctx, resID, other, 5*time.Minute)
+	if !errors.Is(err, appErr.ErrForbidden) {
+		t.Errorf("expected ErrForbidden, got %v", err)
+	}
+}
+
+func TestCheckout_BannedUser(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t) // starts active
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	if _, err := testDB.Exec(`UPDATE users SET status = 'banned' WHERE id = $1`, userID); err != nil {
+		t.Fatalf("ban user: %v", err)
+	}
+
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute)
+	if !errors.Is(err, appErr.ErrUserBanned) {
+		t.Errorf("expected ErrUserBanned, got %v", err)
+	}
+}
+
+func TestCheckout_AlreadyConfirmed(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	if err := repo.ConfirmReservation(ctx, resID, userID); err != nil {
+		t.Fatalf("ConfirmReservation: %v", err)
+	}
+
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute)
+	if !errors.Is(err, appErr.ErrReservationAlreadyConfirmed) {
+		t.Errorf("expected ErrReservationAlreadyConfirmed, got %v", err)
+	}
+}
+
+func TestCheckout_Expired(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, userID, -1*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute)
+	if !errors.Is(err, appErr.ErrReservationExpired) {
+		t.Errorf("expected ErrReservationExpired, got %v", err)
+	}
+}
+
+func TestCheckout_Cancelled(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	if err := repo.CancelReservation(ctx, resID, userID); err != nil {
+		t.Fatalf("CancelReservation: %v", err)
+	}
+
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute)
+	if !errors.Is(err, appErr.ErrReservationCancelled) {
+		t.Errorf("expected ErrReservationCancelled, got %v", err)
+	}
+}
+
+// TestConcurrentCheckout_SameReservation verifies checkout's idempotency
+// under real concurrency. Unlike TestConcurrentConfirm_SameReservation (where
+// exactly one caller wins because confirm transitions status away from
+// 'active'), checkout never transitions status — so every concurrent caller
+// must succeed and observe the same order.
+func TestConcurrentCheckout_SameReservation(t *testing.T) {
+	truncateAll(t)
+
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	const goroutines = 10
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var results []repository.CheckoutResult
+	var errs []error
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute)
+			mu.Lock()
+			results = append(results, result)
+			errs = append(errs, err)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("goroutine %d: expected success, got %v", i, err)
+		}
+	}
+
+	firstOrderID := results[0].OrderID
+	for i, r := range results {
+		if r.OrderID != firstOrderID {
+			t.Errorf("goroutine %d: expected OrderID %d, got %d", i, firstOrderID, r.OrderID)
+		}
+	}
+
+	var count int
+	testDB.QueryRow("SELECT COUNT(*) FROM orders WHERE reservation_id = $1", reservationID).Scan(&count)
+	if count != 1 {
+		t.Errorf("expected exactly 1 order, got %d", count)
+	}
+}

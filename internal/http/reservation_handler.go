@@ -13,6 +13,7 @@ import (
 
 	appErr "ticket-system/internal/errors"
 	httpmw "ticket-system/internal/http/middleware"
+	"ticket-system/internal/payment"
 	"ticket-system/internal/repository"
 	"ticket-system/internal/validator"
 )
@@ -27,6 +28,7 @@ type reservationService interface {
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 	GetReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
 	CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
+	Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (repository.CheckoutResult, payment.PaymentIntent, error)
 }
 
 type ReservationHandler struct {
@@ -221,6 +223,107 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 
 	default:
 		h.logger.ErrorContext(r.Context(), "confirm reservation failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
+		writeError(w, "internal error", http.StatusInternalServerError)
+	}
+}
+
+// CheckoutResponse is the response body for POST /reservations/{id}/checkout.
+type CheckoutResponse struct {
+	OrderID         int64  `json:"order_id" example:"42"`
+	ReservationID   string `json:"reservation_id" example:"550e8400-e29b-41d4-a716-446655440000"`
+	Status          string `json:"status" example:"pending_payment"`
+	AmountCents     int64  `json:"amount_cents" example:"150000"`
+	Currency        string `json:"currency" example:"TWD"`
+	PaymentIntentID string `json:"payment_intent_id" example:"pi_mock_..."`
+	PaymentStatus   string `json:"payment_status" example:"pending"`
+}
+
+// Checkout extends a reservation into a payment window and creates (or,
+// idempotently, fetches) its pending_payment order, then requests a payment
+// intent from the configured provider.
+//
+//	@Summary		Checkout reservation
+//	@Description	Extends the reservation's payment window and creates a pending_payment order, then requests a payment intent. Idempotent for the same reservation.
+//	@Tags			reservations
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			id	path		string				true	"Reservation UUID"	example("550e8400-e29b-41d4-a716-446655440000")
+//	@Success		201	{object}	CheckoutResponse
+//	@Failure		400	{object}	ErrorResponse	"Invalid reservation id"
+//	@Failure		401	{object}	ErrorResponse	"Unauthorized"
+//	@Failure		403	{object}	ErrorResponse	"Reservation belongs to a different user"
+//	@Failure		404	{object}	ErrorResponse	"Reservation not found"
+//	@Failure		408	{object}	ErrorResponse	"Request timed out"
+//	@Failure		409	{object}	ErrorResponse	"Reservation already confirmed"
+//	@Failure		410	{object}	ErrorResponse	"Reservation expired or already cancelled"
+//	@Failure		500	{object}	ErrorResponse	"Internal error"
+//	@Failure		502	{object}	ErrorResponse	"Payment provider unavailable"
+//	@Router			/reservations/{id}/checkout [post]
+func (h *ReservationHandler) Checkout(w http.ResponseWriter, r *http.Request) {
+	idStr := chi.URLParam(r, "id")
+	reservationID, err := uuid.Parse(idStr)
+	if err != nil {
+		writeError(w, "invalid reservation id", http.StatusBadRequest)
+		return
+	}
+
+	user, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
+	if !ok {
+		writeError(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	ctx, cancel := h.requestCtx(r)
+	defer cancel()
+	result, intent, err := h.svc.Checkout(ctx, reservationID, user.ID)
+	reqID := chimiddleware.GetReqID(r.Context())
+
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusCreated, CheckoutResponse{
+			OrderID:         result.OrderID,
+			ReservationID:   reservationID.String(),
+			Status:          result.Status,
+			AmountCents:     result.AmountCents,
+			Currency:        result.Currency,
+			PaymentIntentID: intent.ID,
+			PaymentStatus:   intent.Status,
+		})
+
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		h.logger.WarnContext(r.Context(), "request timed out", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "request timed out", http.StatusRequestTimeout)
+
+	case errors.Is(err, appErr.ErrReservationNotFound):
+		h.logger.WarnContext(r.Context(), "reservation not found", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation not found", http.StatusNotFound)
+
+	case errors.Is(err, appErr.ErrForbidden):
+		h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "forbidden", http.StatusForbidden)
+
+	case errors.Is(err, appErr.ErrUserBanned):
+		h.logger.WarnContext(r.Context(), "banned user attempted checkout", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "forbidden", http.StatusForbidden)
+
+	case errors.Is(err, appErr.ErrReservationAlreadyConfirmed):
+		h.logger.WarnContext(r.Context(), "reservation already confirmed", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation already confirmed", http.StatusConflict)
+
+	case errors.Is(err, appErr.ErrReservationExpired):
+		h.logger.WarnContext(r.Context(), "reservation expired", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation expired", http.StatusGone)
+
+	case errors.Is(err, appErr.ErrReservationCancelled):
+		h.logger.WarnContext(r.Context(), "reservation already cancelled", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation already cancelled", http.StatusGone)
+
+	case errors.Is(err, appErr.ErrPaymentProviderUnavailable):
+		h.logger.ErrorContext(r.Context(), "payment provider unavailable", "reservation_id", reservationID, "order_id", result.OrderID, "request_id", reqID, "error", err)
+		writeError(w, "payment provider unavailable, please retry", http.StatusBadGateway)
+
+	default:
+		h.logger.ErrorContext(r.Context(), "checkout failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)
 	}
 }

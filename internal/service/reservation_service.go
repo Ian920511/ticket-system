@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +13,7 @@ import (
 
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/metrics"
+	"ticket-system/internal/payment"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
 	"ticket-system/internal/retry"
@@ -26,6 +28,12 @@ type reservationRepository interface {
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 	GetReservationByID(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
 	CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
+	Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL time.Duration) (repository.CheckoutResult, error)
+}
+
+// paymentProvider is the subset of payment.Provider used by ReservationService.
+type paymentProvider interface {
+	CreatePayment(ctx context.Context, order payment.Order) (payment.PaymentIntent, error)
 }
 
 type ReservationService struct {
@@ -33,6 +41,8 @@ type ReservationService struct {
 	queue           queue.Queue
 	reservationTTL  time.Duration
 	retryPolicy     retry.Policy
+	paymentProvider paymentProvider
+	paymentTTL      time.Duration
 }
 
 func NewReservationService(
@@ -40,12 +50,16 @@ func NewReservationService(
 	queue queue.Queue,
 	reservationTTL time.Duration,
 	retryPolicy retry.Policy,
+	paymentProvider paymentProvider,
+	paymentTTL time.Duration,
 ) *ReservationService {
 	return &ReservationService{
 		reservationRepo: reservationRepo,
 		queue:           queue,
 		reservationTTL:  reservationTTL,
 		retryPolicy:     retryPolicy,
+		paymentProvider: paymentProvider,
+		paymentTTL:      paymentTTL,
 	}
 }
 
@@ -195,6 +209,70 @@ func (s *ReservationService) CancelReservation(
 		span.SetStatus(codes.Error, err.Error())
 	}
 	return err
+}
+
+// Checkout extends the reservation into a payment window and creates (or,
+// idempotently, fetches) a pending_payment order, then calls the payment
+// provider strictly after the repo's transaction has committed (CLAUDE.md:
+// no external calls inside a DB transaction).
+func (s *ReservationService) Checkout(
+	ctx context.Context,
+	reservationID uuid.UUID,
+	userID uuid.UUID,
+) (repository.CheckoutResult, payment.PaymentIntent, error) {
+	ctx, span := serviceTracer.Start(ctx, "ReservationService.Checkout",
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(
+			attribute.String("reservation.id", reservationID.String()),
+			attribute.String("user.id", userID.String()),
+		),
+	)
+	defer span.End()
+
+	result, err := s.reservationRepo.Checkout(ctx, reservationID, userID, s.paymentTTL)
+	if err != nil {
+		switch {
+		case errors.Is(err, appErr.ErrReservationExpired):
+			metrics.CheckoutTotal.WithLabelValues("expired").Inc()
+		case errors.Is(err, appErr.ErrReservationAlreadyConfirmed):
+			metrics.CheckoutTotal.WithLabelValues("already_confirmed").Inc()
+		case errors.Is(err, appErr.ErrReservationCancelled):
+			metrics.CheckoutTotal.WithLabelValues("already_cancelled").Inc()
+		case errors.Is(err, appErr.ErrReservationNotFound):
+			metrics.CheckoutTotal.WithLabelValues("not_found").Inc()
+		case errors.Is(err, appErr.ErrForbidden):
+			metrics.CheckoutTotal.WithLabelValues("forbidden").Inc()
+		case errors.Is(err, appErr.ErrUserBanned):
+			metrics.CheckoutTotal.WithLabelValues("banned").Inc()
+		default:
+			metrics.CheckoutTotal.WithLabelValues("error").Inc()
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return repository.CheckoutResult{}, payment.PaymentIntent{}, err
+	}
+
+	intent, perr := s.paymentProvider.CreatePayment(ctx, payment.Order{
+		OrderID:       result.OrderID,
+		ReservationID: reservationID,
+		UserID:        userID,
+		AmountCents:   result.AmountCents,
+		Currency:      result.Currency,
+	})
+	if perr != nil {
+		metrics.CheckoutTotal.WithLabelValues("provider_error").Inc()
+		wrapped := fmt.Errorf("%w: %v", appErr.ErrPaymentProviderUnavailable, perr)
+		span.RecordError(wrapped)
+		span.SetStatus(codes.Error, wrapped.Error())
+		// result is intentionally not zeroed: the DB order already exists and
+		// committed, so the handler can still log order_id for correlation.
+		// The client can safely retry checkout — idempotent — which
+		// re-attempts only the provider call.
+		return result, payment.PaymentIntent{}, wrapped
+	}
+
+	metrics.CheckoutTotal.WithLabelValues("success").Inc()
+	return result, intent, nil
 }
 
 // ConfirmReservation consumes a reservation lease and creates an order atomically.

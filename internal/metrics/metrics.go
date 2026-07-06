@@ -110,6 +110,17 @@ var (
 	)
 )
 
+// Checkout metrics
+var (
+	CheckoutTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "checkout_total",
+			Help: "Total checkout attempts by result.",
+		},
+		[]string{"result"},
+	)
+)
+
 // Cleanup metrics
 var (
 	ReservationExpiredTotal = prometheus.NewCounter(
@@ -201,6 +212,9 @@ func init() {
 		ReservationCreateTotal,
 		ReservationConfirmTotal,
 		ReservationCancelTotal,
+
+		// Checkout
+		CheckoutTotal,
 
 		// Cleanup
 		ReservationExpiredTotal,

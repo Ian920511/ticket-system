@@ -40,6 +40,7 @@ import (
 	httpHandler "ticket-system/internal/http"
 	appmiddleware "ticket-system/internal/http/middleware"
 	"ticket-system/internal/metrics"
+	"ticket-system/internal/payment"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
 	"ticket-system/internal/retry"
@@ -185,11 +186,14 @@ func main() {
 	instrumentedQueue := queue.NewTracedQueue(queue.NewMetricsQueue(rawQueue))
 
 	// --- Services ---
+	paymentProvider := payment.NewMockProvider() // first and only implementation for R-10
 	reservationService := service.NewReservationService(
 		reservationRepo,
 		instrumentedQueue,
 		cfg.ReservationTTL,
 		retry.Default(),
+		paymentProvider,
+		cfg.PaymentTTL,
 	)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -281,6 +285,7 @@ func main() {
 				r.Get("/users/me", userHandler.GetMe)
 			}
 			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
+			r.Post("/reservations/{id}/checkout", reservationHandler.Checkout)
 			r.Get("/reservations/{id}", reservationHandler.GetReservation)
 			r.Delete("/reservations/{id}", reservationHandler.CancelReservation)
 			r.Get("/orders", orderHandler.GetOrders)

@@ -39,6 +39,7 @@ import (
 
 	apphttp "ticket-system/internal/http"
 	appmiddleware "ticket-system/internal/http/middleware"
+	"ticket-system/internal/payment"
 	"ticket-system/internal/queue"
 	"ticket-system/internal/repository"
 	"ticket-system/internal/retry"
@@ -142,6 +143,8 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 		rawQueue,
 		reservationTTL,
 		fastRetryPolicy(),
+		payment.NewMockProvider(),
+		time.Minute,
 	)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -170,6 +173,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 			r.Use(appmiddleware.RequireActive(userRepo))
 			r.Post("/reservations", reservationHandler.CreateReservation)
 			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
+			r.Post("/reservations/{id}/checkout", reservationHandler.Checkout)
 			r.Get("/users/me", userHandler.GetMe)
 		})
 
@@ -379,6 +383,62 @@ func TestE2E_HappyPath(t *testing.T) {
 	}
 	if len(me.Orders) != 1 {
 		t.Errorf("expected 1 order after confirm, got %d", len(me.Orders))
+	}
+}
+
+// TestE2E_CheckoutHappyPath exercises checkout end-to-end:
+// Register → Login → (admin creates priced activity) → CreateReservation →
+// Checkout (201 + payment intent) → repeat Checkout (idempotent: same order_id).
+func TestE2E_CheckoutHappyPath(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	adminToken := srv.seedAdmin(t)
+	activityID := srv.mustCreateActivity(t, "Priced Concert", 10, adminToken)
+
+	srv.mustRegister(t, "checkout-user@e2e.test", "userpass123")
+	userToken := srv.mustLogin(t, "checkout-user@e2e.test", "userpass123")
+
+	reservationID := srv.mustCreateReservation(t, activityID, userToken)
+
+	checkoutResp := srv.post(t, "/v1/reservations/"+reservationID+"/checkout", "", userToken)
+	if checkoutResp.StatusCode != http.StatusCreated {
+		checkoutResp.Body.Close()
+		t.Fatalf("checkout: expected 201, got %d", checkoutResp.StatusCode)
+	}
+	var first struct {
+		OrderID         int64  `json:"order_id"`
+		ReservationID   string `json:"reservation_id"`
+		Status          string `json:"status"`
+		PaymentIntentID string `json:"payment_intent_id"`
+		PaymentStatus   string `json:"payment_status"`
+	}
+	decodeBody(t, checkoutResp, &first)
+
+	if first.OrderID == 0 {
+		t.Error("expected non-zero order_id")
+	}
+	if first.ReservationID != reservationID {
+		t.Errorf("expected reservation_id %s, got %s", reservationID, first.ReservationID)
+	}
+	if first.Status != "pending_payment" {
+		t.Errorf("expected status pending_payment, got %q", first.Status)
+	}
+	if first.PaymentIntentID == "" || first.PaymentStatus == "" {
+		t.Error("expected non-empty payment intent info")
+	}
+
+	// Idempotency: a repeat checkout on the same reservation returns the same order.
+	repeatResp := srv.post(t, "/v1/reservations/"+reservationID+"/checkout", "", userToken)
+	if repeatResp.StatusCode != http.StatusCreated {
+		repeatResp.Body.Close()
+		t.Fatalf("repeat checkout: expected 201, got %d", repeatResp.StatusCode)
+	}
+	var second struct {
+		OrderID int64 `json:"order_id"`
+	}
+	decodeBody(t, repeatResp, &second)
+	if second.OrderID != first.OrderID {
+		t.Errorf("expected idempotent repeat checkout to return order_id %d, got %d", first.OrderID, second.OrderID)
 	}
 }
 

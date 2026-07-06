@@ -17,6 +17,30 @@ definitions:
         example: active
         type: string
     type: object
+  http.CheckoutResponse:
+    properties:
+      amount_cents:
+        example: 150000
+        type: integer
+      currency:
+        example: TWD
+        type: string
+      order_id:
+        example: 42
+        type: integer
+      payment_intent_id:
+        example: pi_mock_...
+        type: string
+      payment_status:
+        example: pending
+        type: string
+      reservation_id:
+        example: 550e8400-e29b-41d4-a716-446655440000
+        type: string
+      status:
+        example: pending_payment
+        type: string
+    type: object
   http.CreateActivityRequest:
     properties:
       currency:
@@ -703,6 +727,65 @@ paths:
       security:
       - BearerAuth: []
       summary: Get reservation
+      tags:
+      - reservations
+  /reservations/{id}/checkout:
+    post:
+      description: Extends the reservation's payment window and creates a pending_payment
+        order, then requests a payment intent. Idempotent for the same reservation.
+      parameters:
+      - description: Reservation UUID
+        example: '"550e8400-e29b-41d4-a716-446655440000"'
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/http.CheckoutResponse'
+        "400":
+          description: Invalid reservation id
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Reservation belongs to a different user
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Reservation not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "408":
+          description: Request timed out
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Reservation already confirmed
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "410":
+          description: Reservation expired or already cancelled
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "502":
+          description: Payment provider unavailable
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Checkout reservation
       tags:
       - reservations
   /reservations/{id}/confirm:

@@ -1205,3 +1205,78 @@ machine, refunds) are expected to reuse for their own schema changes. Every
 order from this point forward carries an immutable price snapshot, laying
 schema groundwork for R-10 — which remains explicitly out of scope here: no
 `PaymentProvider` port, no checkout endpoint, no webhook handling.
+
+---
+
+## Decision 22: PaymentProvider Port, Mock Adapter, and Checkout API
+
+### Context
+
+R-09 landed pricing (`activities.price_cents`/`currency`, `orders.amount_cents`/`currency`), but the
+system still has no payment abstraction or entry point — orders can only reach `'created'`/`'confirmed'`
+via the synchronous `ConfirmReservation` path, with no hand-off to any payment step. R-11 (webhook +
+idempotency key), R-12 (order state machine), and R-13 (refunds) all build on the port introduced here.
+
+### Problem
+
+There is no abstraction over external payment gateways, and no API that creates a payment intent for a
+reservation. Without a port, plugging in a real provider later (Stripe test mode, 綠界/藍新 sandbox) would
+mean rewriting business logic instead of adding an adapter.
+
+### Decision
+
+Introduce `internal/payment.Provider` — a 3-method, Stripe-shaped port (`CreatePayment`, `VerifyWebhook`,
+`Refund`) — with `MockProvider` as the first (and, for now, only) implementation, plus
+`POST /v1/reservations/{id}/checkout`. Checkout does **not** transition `reservations.status`; it extends
+`expires_at` into a payment window (reusing the existing expiry/cleanup machinery unmodified) and
+atomically upserts a `pending_payment` order (`INSERT ... ON CONFLICT (reservation_id) DO UPDATE SET
+status = orders.status RETURNING ...` — a no-op update purely so `RETURNING` fires on the conflict path,
+so a repeat call is a single round-trip fetch-or-create with no read-modify-write). The payment provider is
+called strictly after that transaction commits (CLAUDE.md: no external calls inside a DB transaction).
+`orders_status_check` gains `'pending_payment'` via a single, purely-additive migration —
+`reservations_status_check` needs no change at all, since checkout never leaves `'active'`.
+
+Every reservation-side failure reuses an existing sentinel error (`ErrReservationNotFound`, `ErrForbidden`,
+`ErrUserBanned`, `ErrReservationExpired`, `ErrReservationAlreadyConfirmed`, `ErrReservationCancelled`) via
+the same `diagnoseReservationForCaller` helper `ConfirmReservation`/`CancelReservation` already use — no
+new sentinels needed there. Exactly one new sentinel, `ErrPaymentProviderUnavailable`, covers the one
+genuinely new failure category this system has never had: an external service call failing.
+
+### Rationale
+
+The port/adapter split mirrors `internal/queue` (`Queue` interface + `RedisQueue` adapter +
+decorator-wrapped instrumentation) — a pattern already proven in this codebase, not a new one invented for
+payments. `VerifyWebhook`/`Refund` are defined now but uncalled — R-11 and R-13 are already scoped to
+consume them, so this is forward-compatible port shape (the alternative, adding methods to the interface
+later, would be a breaking change to every implementer including the mock), not speculative
+over-engineering. The `expires_at > now()` guard on checkout's own reservation UPDATE is required, not
+cosmetic: without it, a client could hammer checkout to resurrect a reservation whose TTL already lapsed
+but hasn't yet been swept by the cleanup worker, defeating expiry entirely.
+
+### Trade-offs
+
+- **Known, accepted gap with the legacy confirm endpoint**: if a client calls checkout (creating a
+  `pending_payment` order) and then calls the pre-existing `POST /reservations/{id}/confirm` on the same
+  still-`'active'` reservation, confirm succeeds — it transitions the reservation to `'confirmed'` and
+  decrements stock — while its own order-insert hits `ON CONFLICT (reservation_id) DO NOTHING` against the
+  existing `pending_payment` row, leaving `reservations.status='confirmed'` next to
+  `orders.status='pending_payment'` forever. R-12 explicitly owns moving `ConfirmReservation`'s stock logic
+  to be webhook-driven, which closes this gap; R-10 deliberately does not guard against it.
+- If a checkout is simply abandoned, `ExpireReservationsBatch` (unmodified, status/expiry-only) correctly
+  reclaims the **stock** when the reservation lapses — but the **order** stays frozen at `pending_payment`
+  indefinitely, since no order-side reclaim exists yet. This is exactly the acceptance criterion's own
+  wording ("訂單留在 pending_payment 等逾時回收") and precisely what R-12 is scoped to close.
+- Because checkout never transitions `status` away from `'active'`, a client can call it repeatedly to
+  indefinitely renew the payment window. This is inherent to satisfying the idempotency acceptance
+  criterion (a legitimate repeat call must succeed) rather than a bug; bounding it (elapsed-time cap,
+  endpoint-level rate limiting — R-28 already tracks the latter generally) is future work, not R-10's job.
+- `PaymentIntent.Status` is a deliberately free-form, non-normalized string, since real providers
+  (Stripe/綠界/藍新) use incompatible status vocabularies; only the webhook `Event.Type` (R-11) needs a
+  normalized value the application's own state machine reacts to.
+
+### Outcome
+
+First `internal/payment` package and first checkout entry point in the repo. Establishes the exact reuse
+pattern (`diagnoseReservationForCaller`, the `ON CONFLICT`-based idempotent upsert, tx-then-external-call
+sequencing) that R-11/R-12/R-13 are expected to build on for their own payment-adjacent schema and service
+changes.

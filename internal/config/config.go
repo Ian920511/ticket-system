@@ -17,6 +17,7 @@ type Config struct {
 	QueueSize         int
 	QueueTimeout      time.Duration
 	ReservationTTL    time.Duration
+	PaymentTTL        time.Duration
 	CleanupInterval   time.Duration
 	CleanupBatchSize  int
 	CleanupRunTimeout time.Duration
@@ -91,6 +92,7 @@ func Load() Config {
 		QueueSize:         getEnvInt("QUEUE_SIZE", 1000),
 		QueueTimeout:      getEnvDuration("QUEUE_TIMEOUT", 500*time.Millisecond),
 		ReservationTTL:    getEnvDuration("RESERVATION_TTL", 30*time.Second),
+		PaymentTTL:        getEnvDuration("PAYMENT_TTL", 5*time.Minute),
 		CleanupInterval:   getEnvDuration("CLEANUP_INTERVAL", 5*time.Second),
 		CleanupBatchSize:  getEnvInt("CLEANUP_BATCH_SIZE", 100),
 		CleanupRunTimeout: getEnvDuration("CLEANUP_RUN_TIMEOUT", 4*time.Second),

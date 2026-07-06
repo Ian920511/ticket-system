@@ -24,4 +24,6 @@ var (
 	ErrForbidden          = errors.New("forbidden")
 	ErrUserNotFound       = errors.New("user not found")
 	ErrInternalError      = errors.New("internal error")
+
+	ErrPaymentProviderUnavailable = errors.New("payment provider unavailable")
 )
