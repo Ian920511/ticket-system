@@ -226,7 +226,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/v1/users/me` | User | My profile + reservations + orders |
 | GET | `/v1/orders` | User | My orders (paginated, `?limit=&offset=`, default 20, max 100) |
 | POST | `/v1/activities` | Admin | Create activity |
-| PUT | `/v1/activities/{id}` | Admin | Update activity (name, total_quantity) |
+| PUT | `/v1/activities/{id}` | Admin | Update activity (name, total_quantity, price_cents, currency) |
 | GET | `/v1/admin/users` | Admin | List all users (paginated, `?limit=&offset=`, default 20, max 100) |
 | POST | `/v1/users/{id}/ban` | Admin | Ban a user |
 | DELETE | `/v1/users/{id}/ban` | Admin | Unban a user |

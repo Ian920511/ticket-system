@@ -267,6 +267,50 @@ func TestConfirmReservation_Basic(t *testing.T) {
 	}
 }
 
+// TestConfirmReservation_SnapshotsAmountAtConfirmTime verifies the order's
+// amount_cents/currency are captured once at confirm time and never change
+// afterward, even if the activity's price is edited later (R-09).
+func TestConfirmReservation_SnapshotsAmountAtConfirmTime(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	if _, err := testDB.Exec(`UPDATE activities SET price_cents = 150000, currency = 'TWD' WHERE id = $1`, activityID); err != nil {
+		t.Fatalf("set price: %v", err)
+	}
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	if err := repo.ConfirmReservation(ctx, reservationID, userID); err != nil {
+		t.Fatalf("ConfirmReservation: %v", err)
+	}
+
+	var amountCents int64
+	var currency string
+	if err := testDB.QueryRow(
+		"SELECT amount_cents, currency FROM orders WHERE reservation_id = $1", reservationID,
+	).Scan(&amountCents, &currency); err != nil {
+		t.Fatalf("query order: %v", err)
+	}
+	if amountCents != 150000 || currency != "TWD" {
+		t.Fatalf("expected snapshotted 150000/TWD, got %d/%q", amountCents, currency)
+	}
+
+	// Change the activity's price AFTER the order exists.
+	if _, err := testDB.Exec(`UPDATE activities SET price_cents = 999999 WHERE id = $1`, activityID); err != nil {
+		t.Fatalf("change price: %v", err)
+	}
+
+	var amountAfter int64
+	testDB.QueryRow("SELECT amount_cents FROM orders WHERE reservation_id = $1", reservationID).Scan(&amountAfter)
+	if amountAfter != 150000 {
+		t.Errorf("order amount must stay snapshotted, got %d after activity price changed", amountAfter)
+	}
+}
+
 // TestConfirmReservation_Expired uses a negative TTL to produce an already-
 // expired reservation (expires_at = now() - 1 second).
 func TestConfirmReservation_Expired(t *testing.T) {
@@ -360,10 +404,13 @@ func TestConfirmReservation_OrderIdempotent(t *testing.T) {
 	reservationID, _ := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 	repo.ConfirmReservation(ctx, reservationID, userID)
 
+	var amountBefore int64
+	testDB.QueryRow("SELECT amount_cents FROM orders WHERE reservation_id = $1", reservationID).Scan(&amountBefore)
+
 	// A second INSERT with the same reservation_id must be silently ignored.
 	_, err := testDB.Exec(`
-		INSERT INTO orders (reservation_id, activity_id, user_id, status)
-		VALUES ($1, $2, $3, 'created')
+		INSERT INTO orders (reservation_id, activity_id, user_id, status, amount_cents, currency)
+		VALUES ($1, $2, $3, 'created', 999999, 'USD')
 		ON CONFLICT (reservation_id) DO NOTHING
 	`, reservationID, activityID, userID)
 	if err != nil {
@@ -374,6 +421,12 @@ func TestConfirmReservation_OrderIdempotent(t *testing.T) {
 	testDB.QueryRow("SELECT COUNT(*) FROM orders WHERE reservation_id = $1", reservationID).Scan(&count)
 	if count != 1 {
 		t.Errorf("expected exactly 1 order, got %d", count)
+	}
+
+	var amountAfter int64
+	testDB.QueryRow("SELECT amount_cents FROM orders WHERE reservation_id = $1", reservationID).Scan(&amountAfter)
+	if amountAfter != amountBefore {
+		t.Errorf("expected conflicting insert to leave amount_cents unchanged (%d), got %d", amountBefore, amountAfter)
 	}
 }
 

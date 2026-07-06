@@ -20,6 +20,8 @@ type Order struct {
 	ID            int64      `json:"id"`
 	ActivityID    int64      `json:"activity_id"`
 	Status        string     `json:"status"`
+	AmountCents   int64      `json:"amount_cents"`
+	Currency      string     `json:"currency"`
 	ReservationID *uuid.UUID `json:"reservation_id"`
 	CreatedAt     time.Time  `json:"created_at"`
 }
@@ -43,7 +45,7 @@ func (r *OrderRepo) GetOrders(ctx context.Context, userID uuid.UUID, limit, offs
 	defer span.End()
 
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, activity_id, status, reservation_id, created_at,
+		SELECT id, activity_id, status, amount_cents, currency, reservation_id, created_at,
 		       COUNT(*) OVER() AS total
 		FROM orders
 		WHERE user_id = $1
@@ -61,7 +63,7 @@ func (r *OrderRepo) GetOrders(ctx context.Context, userID uuid.UUID, limit, offs
 	var total int
 	for rows.Next() {
 		var o Order
-		if err := rows.Scan(&o.ID, &o.ActivityID, &o.Status, &o.ReservationID, &o.CreatedAt, &total); err != nil {
+		if err := rows.Scan(&o.ID, &o.ActivityID, &o.Status, &o.AmountCents, &o.Currency, &o.ReservationID, &o.CreatedAt, &total); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return nil, 0, err

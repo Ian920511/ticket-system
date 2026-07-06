@@ -168,6 +168,9 @@ func TestGetOrders_ViaConfirmFlow(t *testing.T) {
 	truncateAll(t)
 	userID := insertUser(t)
 	activityID := insertActivity(t, 5)
+	if _, err := testDB.Exec(`UPDATE activities SET price_cents = 250000, currency = 'TWD' WHERE id = $1`, activityID); err != nil {
+		t.Fatalf("set price: %v", err)
+	}
 
 	ctx := context.Background()
 	resID, err := newRepo().CreateReservation(ctx, activityID, userID, time.Minute)
@@ -190,6 +193,12 @@ func TestGetOrders_ViaConfirmFlow(t *testing.T) {
 	}
 	if orders[0].ActivityID != activityID {
 		t.Errorf("expected activity %d, got %d", activityID, orders[0].ActivityID)
+	}
+	if orders[0].AmountCents != 250000 {
+		t.Errorf("expected amount_cents 250000, got %d", orders[0].AmountCents)
+	}
+	if orders[0].Currency != "TWD" {
+		t.Errorf("expected currency TWD, got %q", orders[0].Currency)
 	}
 	if orders[0].ReservationID == nil || *orders[0].ReservationID != resID {
 		t.Errorf("expected reservation %s, got %v", resID, orders[0].ReservationID)

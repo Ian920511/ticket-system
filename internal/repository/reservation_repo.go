@@ -233,10 +233,14 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 		return appErr.ErrActiveReservationsDrift
 	}
 
-	// create order
+	// create order — amount_cents/currency snapshot the activity's price at
+	// confirm time (no separate checkout step exists yet); a.id = $2 is
+	// FK-guaranteed to match exactly one row, so this never inserts 0 rows.
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO orders (reservation_id, activity_id, user_id, status)
-		VALUES ($1, $2, $3, 'created')
+		INSERT INTO orders (reservation_id, activity_id, user_id, status, amount_cents, currency)
+		SELECT $1, a.id, $3, 'created', a.price_cents, a.currency
+		FROM activities a
+		WHERE a.id = $2
 		ON CONFLICT (reservation_id) DO NOTHING
 	`, reservationID, activityID, userID)
 

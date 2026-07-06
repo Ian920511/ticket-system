@@ -21,10 +21,10 @@ type ListActivitiesResponse struct {
 }
 
 type activityRepository interface {
-	CreateActivity(ctx context.Context, name string, totalTickets int) (*repository.Activity, error)
+	CreateActivity(ctx context.Context, name string, totalTickets int, priceCents int64, currency string) (*repository.Activity, error)
 	GetActivity(ctx context.Context, id int64) (*repository.Activity, error)
 	ListActivities(ctx context.Context, limit, offset int) ([]*repository.Activity, int, error)
-	UpdateActivity(ctx context.Context, id int64, name string, totalTickets int) (*repository.Activity, error)
+	UpdateActivity(ctx context.Context, id int64, name string, totalTickets int, priceCents int64, currency string) (*repository.Activity, error)
 }
 
 type ActivityHandler struct {
@@ -43,6 +43,8 @@ func NewActivityHandler(repo activityRepository, logger *slog.Logger) *ActivityH
 type CreateActivityRequest struct {
 	Name         string `json:"name" example:"Concert Night" validate:"max=255"`
 	TotalTickets int    `json:"total_tickets" example:"100"`
+	PriceCents   int64  `json:"price_cents" example:"150000"`
+	Currency     string `json:"currency" example:"TWD"`
 }
 
 // CreateActivity creates a new activity (admin only).
@@ -80,8 +82,23 @@ func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request)
 		writeError(w, "total_tickets must be greater than 0", http.StatusBadRequest)
 		return
 	}
+	if err := validator.NonNegativeInt64(req.PriceCents); err != nil {
+		writeError(w, "price_cents must be zero or greater", http.StatusBadRequest)
+		return
+	}
+	currency := req.Currency
+	if currency == "" {
+		currency = "TWD"
+	} else {
+		var cErr error
+		currency, cErr = validator.Currency(currency)
+		if cErr != nil {
+			writeError(w, "currency must be a 3-letter code", http.StatusBadRequest)
+			return
+		}
+	}
 
-	activity, err := h.repo.CreateActivity(r.Context(), name, req.TotalTickets)
+	activity, err := h.repo.CreateActivity(r.Context(), name, req.TotalTickets, req.PriceCents, currency)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "create activity failed", "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)
@@ -154,6 +171,8 @@ func (h *ActivityHandler) GetActivity(w http.ResponseWriter, r *http.Request) {
 type UpdateActivityRequest struct {
 	Name         string `json:"name" example:"Concert Night" validate:"max=255"`
 	TotalTickets int    `json:"total_tickets" example:"100"`
+	PriceCents   int64  `json:"price_cents" example:"150000"`
+	Currency     string `json:"currency" example:"TWD"`
 }
 
 // UpdateActivity updates an existing activity (admin only).
@@ -200,8 +219,23 @@ func (h *ActivityHandler) UpdateActivity(w http.ResponseWriter, r *http.Request)
 		writeError(w, "total_tickets must be greater than 0", http.StatusBadRequest)
 		return
 	}
+	if err := validator.NonNegativeInt64(req.PriceCents); err != nil {
+		writeError(w, "price_cents must be zero or greater", http.StatusBadRequest)
+		return
+	}
+	currency := req.Currency
+	if currency == "" {
+		currency = "TWD"
+	} else {
+		var cErr error
+		currency, cErr = validator.Currency(currency)
+		if cErr != nil {
+			writeError(w, "currency must be a 3-letter code", http.StatusBadRequest)
+			return
+		}
+	}
 
-	activity, err := h.repo.UpdateActivity(r.Context(), id, name, req.TotalTickets)
+	activity, err := h.repo.UpdateActivity(r.Context(), id, name, req.TotalTickets, req.PriceCents, currency)
 	if err != nil {
 		if errors.Is(err, appErr.ErrActivityNotFound) {
 			writeError(w, "activity not found", http.StatusNotFound)

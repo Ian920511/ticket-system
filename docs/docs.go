@@ -1016,10 +1016,18 @@ const docTemplate = `{
         "http.CreateActivityRequest": {
             "type": "object",
             "properties": {
+                "currency": {
+                    "type": "string",
+                    "example": "TWD"
+                },
                 "name": {
                     "type": "string",
                     "maxLength": 255,
                     "example": "Concert Night"
+                },
+                "price_cents": {
+                    "type": "integer",
+                    "example": 150000
                 },
                 "total_tickets": {
                     "type": "integer",
@@ -1226,10 +1234,18 @@ const docTemplate = `{
         "http.UpdateActivityRequest": {
             "type": "object",
             "properties": {
+                "currency": {
+                    "type": "string",
+                    "example": "TWD"
+                },
                 "name": {
                     "type": "string",
                     "maxLength": 255,
                     "example": "Concert Night"
+                },
+                "price_cents": {
+                    "type": "integer",
+                    "example": 150000
                 },
                 "total_tickets": {
                     "type": "integer",
@@ -1249,11 +1265,17 @@ const docTemplate = `{
                 "confirmed_tickets": {
                     "type": "integer"
                 },
+                "currency": {
+                    "type": "string"
+                },
                 "id": {
                     "type": "integer"
                 },
                 "name": {
                     "type": "string"
+                },
+                "price_cents": {
+                    "type": "integer"
                 },
                 "total_tickets": {
                     "type": "integer"
@@ -1266,7 +1288,13 @@ const docTemplate = `{
                 "activity_id": {
                     "type": "integer"
                 },
+                "amount_cents": {
+                    "type": "integer"
+                },
                 "created_at": {
+                    "type": "string"
+                },
+                "currency": {
                     "type": "string"
                 },
                 "id": {

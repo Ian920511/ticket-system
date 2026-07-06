@@ -19,10 +19,16 @@ definitions:
     type: object
   http.CreateActivityRequest:
     properties:
+      currency:
+        example: TWD
+        type: string
       name:
         example: Concert Night
         maxLength: 255
         type: string
+      price_cents:
+        example: 150000
+        type: integer
       total_tickets:
         example: 100
         type: integer
@@ -162,10 +168,16 @@ definitions:
     type: object
   http.UpdateActivityRequest:
     properties:
+      currency:
+        example: TWD
+        type: string
       name:
         example: Concert Night
         maxLength: 255
         type: string
+      price_cents:
+        example: 150000
+        type: integer
       total_tickets:
         example: 100
         type: integer
@@ -178,10 +190,14 @@ definitions:
         type: integer
       confirmed_tickets:
         type: integer
+      currency:
+        type: string
       id:
         type: integer
       name:
         type: string
+      price_cents:
+        type: integer
       total_tickets:
         type: integer
     type: object
@@ -189,7 +205,11 @@ definitions:
     properties:
       activity_id:
         type: integer
+      amount_cents:
+        type: integer
       created_at:
+        type: string
+      currency:
         type: string
       id:
         type: integer

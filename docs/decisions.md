@@ -1101,3 +1101,107 @@ checks, counter increments/decrements, drift reconciliation — target
 
 The invariant surface is narrowed: correctness of the stock model can be
 audited and tested without involving the activities schema.
+
+---
+
+## Decision 21: Expand→Migrate→Contract for Activity Pricing and Order Amount Snapshot
+
+### Context
+
+R-09 adds pricing: `activities` gets `price_cents`/`currency`, `orders` gets a
+snapshotted `amount_cents`/`currency`. This is the first schema change in this
+repo that is genuinely backward-incompatible if done in one step — unlike the
+`orders.reservation_id` nullable-then-tighten precedent (Decision-adjacent,
+`20260205171026_add_reservation_id_to_orders.sql` →
+`20260604101708_fix_orders_table.sql`), which never needed a real backfill
+because the column was always populated by the application going forward.
+The one existing multi-step migration this repo has,
+`20260320000001_create_ticket_stock.sql`, combined create + backfill + drop
+in a single file — exactly the anti-pattern this decision avoids repeating.
+There is no checkout/payment API yet (that's R-10); the only place `orders`
+rows are created today is `ReservationRepo.ConfirmReservation`.
+
+### Problem
+
+`activities` has no price; `orders` has no amount. A single-step `NOT NULL`
+addition on `orders.amount_cents` would break immediately: pre-existing rows
+have no value to satisfy it, and application code mid-rolling-deploy doesn't
+populate the column yet either.
+
+### Decision
+
+Three independently-deployable migrations:
+
+1. **Expand** — `activities` gets `price_cents BIGINT NOT NULL DEFAULT 0` +
+   `currency CHAR(3) NOT NULL DEFAULT 'TWD'` + `CHECK (price_cents >= 0)` in
+   one step (safe because both columns have a stable constant default —
+   metadata-only on PG11+, no table rewrite). `orders` gets `amount_cents`/
+   `currency` as **nullable**, no default, no CHECK yet — old and new
+   application code can both run against this shape during a rolling deploy.
+2. **Migrate** — a pure-DML backfill (`UPDATE orders o SET amount_cents =
+   a.price_cents, currency = a.currency FROM activities a WHERE o.activity_id
+   = a.id AND o.amount_cents IS NULL`), paired with an application deploy
+   where `ConfirmReservation`'s order-insert changes from
+   `INSERT ... VALUES` to `INSERT ... SELECT ... FROM activities`, snapshotting
+   the real price at confirm time into every new order from that point on.
+3. **Contract** — a safety-net re-backfill (catches stragglers from the
+   rolling-deploy window), then `SET DEFAULT` + `SET NOT NULL` +
+   `ADD CONSTRAINT chk_orders_amount_nonneg CHECK (amount_cents >= 0)`.
+
+Money is always `BIGINT` cents, never float. The snapshot happens at confirm
+time because that is the only order-creation path that exists today — R-10
+will need to revisit this once a separate checkout step exists.
+
+### Rationale
+
+`activities`'s two columns are safe in one step because PG11+ treats
+`ADD COLUMN ... DEFAULT <constant>` as metadata-only. `orders` cannot follow
+the same one-step path because of pre-existing historical data with no true
+price to backfill from, plus a rolling-deploy window where old and new code
+coexist — nullable-first is the only way both versions operate against the
+same schema without one of them crashing. Snapshotting at confirm rather than
+joining live at read time matches this system's established pattern of
+capturing state transitions explicitly (cf. Decision 16's counter-vs-COUNT
+reasoning) instead of deriving it live from a source that can change later.
+
+### Trade-offs
+
+- The backfill for pre-existing rows is an approximation (each order's
+  current activity price, not its true historical price) — accepted because
+  no payment has ever been processed against any pre-R-09 order (R-10 doesn't
+  exist yet), so nothing financial is actually being reconciled.
+- Migration 2's Down is a blanket, unscoped reversal (`SET amount_cents =
+  NULL` for every row) because there is no bookkeeping column to distinguish
+  "backfilled" from "written by the real application after this migration
+  ran" — adding one would be scope creep beyond what R-09 asks for. Safe only
+  if rolled back immediately after Up, before any new orders are confirmed
+  under the paired application deploy.
+- No `NOT VALID` + `VALIDATE CONSTRAINT` split for `orders.amount_cents SET
+  NOT NULL` / the new CHECK, unlike the guarded pattern in
+  `20260604095419_add_fk_reservations_activity.sql`. Accepted because this
+  repo's own existing precedent (`20260604101708_fix_orders_table.sql`)
+  already does a direct `SET NOT NULL` on `orders`, actual table scale here is
+  pre-revenue/dev, and — per that same migration's own completion note — the
+  split buys nothing extra within a single goose file anyway, since goose
+  wraps one file in one transaction. Revisit before `orders` reaches real
+  production scale.
+- The backfill `UPDATE` in migration 2 is unbatched; acceptable at current
+  scale, would need batching (e.g. a `LIMIT`-bounded loop or an external Go
+  backfill) against a materially larger `orders` table.
+- `orders` keeps a `DEFAULT` alongside `NOT NULL` purely so pre-existing
+  raw-SQL test helpers that don't know about pricing keep compiling
+  unmodified — the only production insert path always supplies an explicit
+  value and never relies on it.
+- `UserOrder` (`user_repo.go`) and `OrderEntry` (`GET /users/me`) — two
+  separate, pre-existing partial views of `orders` — are deliberately **not**
+  extended with amount/currency. Out of scope for R-09; a follow-up if a
+  consumer needs it.
+
+### Outcome
+
+First genuinely-practiced three-step expand→migrate→contract sequence in
+this repo, establishing the pattern R-10–R-13 (payments table, order state
+machine, refunds) are expected to reuse for their own schema changes. Every
+order from this point forward carries an immutable price snapshot, laying
+schema groundwork for R-10 — which remains explicitly out of scope here: no
+`PaymentProvider` port, no checkout endpoint, no webhook handling.

@@ -27,6 +27,7 @@ type seedUser struct {
 type seedActivity struct {
 	name         string
 	totalTickets int
+	priceCents   int64
 }
 
 func main() {
@@ -73,10 +74,10 @@ func main() {
 	}
 
 	activities := []seedActivity{
-		{"Taylor Swift 演唱會", 200},
-		{"跨年煙火秀", 500},
-		{"限量試玩展", 50},
-		{"小型音樂會", 10},
+		{"Taylor Swift 演唱會", 200, 350000}, // NT$3,500
+		{"跨年煙火秀", 500, 0},                 // free event
+		{"限量試玩展", 50, 50000},              // NT$500
+		{"小型音樂會", 10, 80000},              // NT$800
 	}
 
 	for _, a := range activities {
@@ -86,11 +87,11 @@ func main() {
 		}
 		var id int64
 		err = tx.QueryRowContext(ctx,
-			`INSERT INTO activities (name)
-			 SELECT $1::text
+			`INSERT INTO activities (name, price_cents)
+			 SELECT $1::text, $2::bigint
 			 WHERE NOT EXISTS (SELECT 1 FROM activities WHERE name = $1::text)
 			 RETURNING id`,
-			a.name,
+			a.name, a.priceCents,
 		).Scan(&id)
 		switch {
 		case err == nil:

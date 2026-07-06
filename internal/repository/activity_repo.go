@@ -19,6 +19,8 @@ var activityTracer = tracing.Tracer("ticket-system/repository")
 type Activity struct {
 	ID                 int64  `json:"id"`
 	Name               string `json:"name"`
+	PriceCents         int64  `json:"price_cents"`
+	Currency           string `json:"currency"`
 	TotalTickets       int    `json:"total_tickets"`
 	ConfirmedTickets   int    `json:"confirmed_tickets"`
 	ActiveReservations int    `json:"active_reservations"`
@@ -33,7 +35,7 @@ func NewActivityRepo(db *sql.DB) *ActivityRepo {
 	return &ActivityRepo{db: db}
 }
 
-func (r *ActivityRepo) CreateActivity(ctx context.Context, name string, totalTickets int) (*Activity, error) {
+func (r *ActivityRepo) CreateActivity(ctx context.Context, name string, totalTickets int, priceCents int64, currency string) (*Activity, error) {
 	ctx, span := activityTracer.Start(ctx, "ActivityRepo.CreateActivity",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(semconv.DBSystemPostgreSQL),
@@ -50,8 +52,8 @@ func (r *ActivityRepo) CreateActivity(ctx context.Context, name string, totalTic
 
 	var id int64
 	if err := tx.QueryRowContext(ctx,
-		`INSERT INTO activities (name) VALUES ($1) RETURNING id`,
-		name,
+		`INSERT INTO activities (name, price_cents, currency) VALUES ($1, $2, $3) RETURNING id`,
+		name, priceCents, currency,
 	).Scan(&id); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -76,6 +78,8 @@ func (r *ActivityRepo) CreateActivity(ctx context.Context, name string, totalTic
 	a := &Activity{
 		ID:                 id,
 		Name:               name,
+		PriceCents:         priceCents,
+		Currency:           currency,
 		TotalTickets:       totalTickets,
 		ConfirmedTickets:   0,
 		ActiveReservations: 0,
@@ -84,7 +88,7 @@ func (r *ActivityRepo) CreateActivity(ctx context.Context, name string, totalTic
 	return a, nil
 }
 
-func (r *ActivityRepo) UpdateActivity(ctx context.Context, id int64, name string, totalTickets int) (*Activity, error) {
+func (r *ActivityRepo) UpdateActivity(ctx context.Context, id int64, name string, totalTickets int, priceCents int64, currency string) (*Activity, error) {
 	ctx, span := activityTracer.Start(ctx, "ActivityRepo.UpdateActivity",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
@@ -103,8 +107,8 @@ func (r *ActivityRepo) UpdateActivity(ctx context.Context, id int64, name string
 	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx,
-		`UPDATE activities SET name = $2 WHERE id = $1`,
-		id, name,
+		`UPDATE activities SET name = $2, price_cents = $3, currency = $4 WHERE id = $1`,
+		id, name, priceCents, currency,
 	)
 	if err != nil {
 		span.RecordError(err)
@@ -120,6 +124,8 @@ func (r *ActivityRepo) UpdateActivity(ctx context.Context, id int64, name string
 	var a Activity
 	a.ID = id
 	a.Name = name
+	a.PriceCents = priceCents
+	a.Currency = currency
 	err = tx.QueryRowContext(ctx, `
 		UPDATE ticket_stock
 		SET total_quantity = $2
@@ -155,7 +161,7 @@ func (r *ActivityRepo) ListActivities(ctx context.Context, limit, offset int) ([
 	defer span.End()
 
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT a.id, a.name,
+		SELECT a.id, a.name, a.price_cents, a.currency,
 		       ts.total_quantity, ts.confirmed_quantity, ts.active_reservations,
 		       COUNT(*) OVER() AS total
 		FROM activities a
@@ -174,7 +180,7 @@ func (r *ActivityRepo) ListActivities(ctx context.Context, limit, offset int) ([
 	activities := []*Activity{}
 	for rows.Next() {
 		var a Activity
-		if err := rows.Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations, &total); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.PriceCents, &a.Currency, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations, &total); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return nil, 0, err
@@ -197,12 +203,12 @@ func (r *ActivityRepo) GetActivity(ctx context.Context, id int64) (*Activity, er
 
 	var a Activity
 	err := r.db.QueryRowContext(ctx, `
-		SELECT a.id, a.name,
+		SELECT a.id, a.name, a.price_cents, a.currency,
 		       ts.total_quantity, ts.confirmed_quantity, ts.active_reservations
 		FROM activities a
 		JOIN ticket_stock ts ON ts.activity_id = a.id
 		WHERE a.id = $1
-	`, id).Scan(&a.ID, &a.Name, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations)
+	`, id).Scan(&a.ID, &a.Name, &a.PriceCents, &a.Currency, &a.TotalTickets, &a.ConfirmedTickets, &a.ActiveReservations)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			span.RecordError(appErr.ErrActivityNotFound)

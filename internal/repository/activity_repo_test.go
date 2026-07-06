@@ -20,7 +20,7 @@ func TestCreateActivity_Basic(t *testing.T) {
 	truncateAll(t)
 	ctx := context.Background()
 
-	a, err := newActivityRepo().CreateActivity(ctx, "Concert", 100)
+	a, err := newActivityRepo().CreateActivity(ctx, "Concert", 100, 0, "TWD")
 	if err != nil {
 		t.Fatalf("CreateActivity: %v", err)
 	}
@@ -50,11 +50,11 @@ func TestCreateActivity_MultipleActivities(t *testing.T) {
 	ctx := context.Background()
 	repo := newActivityRepo()
 
-	a1, err := repo.CreateActivity(ctx, "Event A", 50)
+	a1, err := repo.CreateActivity(ctx, "Event A", 50, 0, "TWD")
 	if err != nil {
 		t.Fatalf("CreateActivity a1: %v", err)
 	}
-	a2, err := repo.CreateActivity(ctx, "Event B", 200)
+	a2, err := repo.CreateActivity(ctx, "Event B", 200, 0, "TWD")
 	if err != nil {
 		t.Fatalf("CreateActivity a2: %v", err)
 	}
@@ -70,6 +70,62 @@ func TestCreateActivity_MultipleActivities(t *testing.T) {
 	}
 }
 
+func TestCreateActivity_WithPrice(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	a, err := newActivityRepo().CreateActivity(ctx, "Priced Concert", 100, 150000, "TWD")
+	if err != nil {
+		t.Fatalf("CreateActivity: %v", err)
+	}
+	if a.PriceCents != 150000 {
+		t.Errorf("expected price_cents 150000, got %d", a.PriceCents)
+	}
+	if a.Currency != "TWD" {
+		t.Errorf("expected currency TWD, got %q", a.Currency)
+	}
+
+	fetched, err := newActivityRepo().GetActivity(ctx, a.ID)
+	if err != nil {
+		t.Fatalf("GetActivity: %v", err)
+	}
+	if fetched.PriceCents != 150000 || fetched.Currency != "TWD" {
+		t.Errorf("expected 150000/TWD round-trip, got %d/%q", fetched.PriceCents, fetched.Currency)
+	}
+}
+
+// ── UpdateActivity ────────────────────────────────────────────────────────────
+
+func TestUpdateActivity_ChangesPricing(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	repo := newActivityRepo()
+
+	created, err := repo.CreateActivity(ctx, "Adjustable Event", 100, 0, "TWD")
+	if err != nil {
+		t.Fatalf("CreateActivity: %v", err)
+	}
+
+	updated, err := repo.UpdateActivity(ctx, created.ID, created.Name, 100, 999999, "USD")
+	if err != nil {
+		t.Fatalf("UpdateActivity: %v", err)
+	}
+	if updated.PriceCents != 999999 {
+		t.Errorf("expected price_cents 999999, got %d", updated.PriceCents)
+	}
+	if updated.Currency != "USD" {
+		t.Errorf("expected currency USD, got %q", updated.Currency)
+	}
+
+	fetched, err := repo.GetActivity(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetActivity: %v", err)
+	}
+	if fetched.PriceCents != 999999 || fetched.Currency != "USD" {
+		t.Errorf("expected 999999/USD round-trip, got %d/%q", fetched.PriceCents, fetched.Currency)
+	}
+}
+
 // ── GetActivity ───────────────────────────────────────────────────────────────
 
 func TestGetActivity_Basic(t *testing.T) {
@@ -77,7 +133,7 @@ func TestGetActivity_Basic(t *testing.T) {
 	ctx := context.Background()
 	repo := newActivityRepo()
 
-	created, err := repo.CreateActivity(ctx, "Festival", 75)
+	created, err := repo.CreateActivity(ctx, "Festival", 75, 0, "TWD")
 	if err != nil {
 		t.Fatalf("CreateActivity: %v", err)
 	}
@@ -136,7 +192,7 @@ func TestListActivities_Basic(t *testing.T) {
 
 	names := []string{"Alpha", "Beta", "Gamma"}
 	for _, n := range names {
-		if _, err := repo.CreateActivity(ctx, n, 10); err != nil {
+		if _, err := repo.CreateActivity(ctx, n, 10, 0, "TWD"); err != nil {
 			t.Fatalf("CreateActivity %q: %v", n, err)
 		}
 	}
@@ -165,9 +221,9 @@ func TestListActivities_OrderByIDDesc(t *testing.T) {
 	ctx := context.Background()
 	repo := newActivityRepo()
 
-	a1, _ := repo.CreateActivity(ctx, "First", 5)
-	a2, _ := repo.CreateActivity(ctx, "Second", 5)
-	a3, _ := repo.CreateActivity(ctx, "Third", 5)
+	a1, _ := repo.CreateActivity(ctx, "First", 5, 0, "TWD")
+	a2, _ := repo.CreateActivity(ctx, "Second", 5, 0, "TWD")
+	a3, _ := repo.CreateActivity(ctx, "Third", 5, 0, "TWD")
 
 	activities, _, err := repo.ListActivities(ctx, 20, 0)
 	if err != nil {
@@ -192,7 +248,7 @@ func TestListActivities_Pagination(t *testing.T) {
 	repo := newActivityRepo()
 
 	for i := 0; i < 3; i++ {
-		if _, err := repo.CreateActivity(ctx, "Event", 10); err != nil {
+		if _, err := repo.CreateActivity(ctx, "Event", 10, 0, "TWD"); err != nil {
 			t.Fatalf("CreateActivity %d: %v", i, err)
 		}
 	}

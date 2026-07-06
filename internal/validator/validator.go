@@ -78,6 +78,31 @@ func PositiveInt64(n int64) error {
 	return nil
 }
 
+// NonNegativeInt64 validates that an int64 is zero or greater (prices may be
+// free, i.e. 0).
+func NonNegativeInt64(n int64) error {
+	if n < 0 {
+		return ErrOutOfRange
+	}
+	return nil
+}
+
+// Currency normalizes and validates a 3-letter currency code (e.g. "TWD").
+// Returns the normalized (uppercased) code or an error. This guards against
+// CHAR(3) silently space-padding a shorter string (e.g. "us" -> "us ").
+func Currency(s string) (string, error) {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if len(s) != 3 {
+		return "", ErrOutOfRange
+	}
+	for _, c := range s {
+		if c < 'A' || c > 'Z' {
+			return "", ErrOutOfRange
+		}
+	}
+	return s, nil
+}
+
 // Pagination parses limit and offset query string values.
 // Defaults: limit=20, offset=0. Limit is clamped to [1, 100].
 func Pagination(limitStr, offsetStr string) (limit, offset int) {
