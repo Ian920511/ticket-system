@@ -437,6 +437,50 @@
                 }
             }
         },
+        "/payments/webhook": {
+            "post": {
+                "description": "Receives payment provider callbacks (payment succeeded/failed, refund). Verifies the signature; idempotent on provider_payment_id.",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "payments"
+                ],
+                "summary": "Payment webhook",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "HMAC-SHA256 signature over the raw request body",
+                        "name": "X-Webhook-Signature",
+                        "in": "header",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK — event processed, replayed, or acknowledged as unhandled"
+                    },
+                    "400": {
+                        "description": "Invalid signature or malformed body",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/readyz": {
             "get": {
                 "description": "Returns 200 if the server is ready to accept traffic (database and redis reachable)",

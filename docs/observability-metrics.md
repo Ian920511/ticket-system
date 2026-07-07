@@ -128,7 +128,22 @@ checkout_total{result="expired"} 0
 checkout_total{result="forbidden"} 0
 checkout_total{result="not_found"} 0
 checkout_total{result="provider_error"} 0
+checkout_total{result="idempotency_conflict"} 0
 checkout_total{result="success"} 1
+```
+
+```bash
+# Payment webhook（R-11）結果分布
+curl -s http://localhost:9090/metrics | grep 'webhook_events_total'
+```
+
+```
+webhook_events_total{result="error"} 0
+webhook_events_total{result="invalid_signature"} 0
+webhook_events_total{result="no_op"} 0
+webhook_events_total{result="replay"} 0
+webhook_events_total{result="success"} 1
+webhook_events_total{result="unknown_event_type"} 0
 ```
 
 ```bash
@@ -161,6 +176,12 @@ curl -s http://localhost:9090/metrics | grep 'cleanup_tick_total'
 | `reservation_expired_total` | Cleanup service 累計過期總數 |
 | `checkout_total{result="success"}` | Checkout 成功，已建立/取得 pending_payment 訂單並取得付款 intent（201） |
 | `checkout_total{result="provider_error"}` | Checkout 的 DB 步驟成功，但付款 provider 呼叫失敗（502） |
+| `checkout_total{result="idempotency_conflict"}` | `Idempotency-Key` 已被其他訂單使用（409） |
+| `webhook_events_total{result="success"}` | Webhook 事件已記錄且訂單狀態成功轉移 |
+| `webhook_events_total{result="replay"}` | 重放事件（`provider_payment_id` 已存在），冪等 no-op |
+| `webhook_events_total{result="no_op"}` | 事件已記錄但訂單未轉移（前置狀態不符，如亂序事件） |
+| `webhook_events_total{result="invalid_signature"}` | 簽章驗證失敗（400） |
+| `webhook_events_total{result="unknown_event_type"}` | 未知事件類型，已確認收到（200 no-op） |
 | `cleanup_expired_per_run` | 每次 cleanup tick 的過期數量分布 |
 | `cleanup_tick_duration_seconds` | 每次 cleanup tick 的實際耗時（histogram） |
 | `cleanup_tick_total{result="ok"}` | cleanup tick 正常完成次數 |

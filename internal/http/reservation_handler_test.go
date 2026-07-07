@@ -65,7 +65,7 @@ func (m *mockReservationService) CancelReservation(_ context.Context, _ uuid.UUI
 	return m.cancelErr
 }
 
-func (m *mockReservationService) Checkout(_ context.Context, _ uuid.UUID, _ uuid.UUID) (repository.CheckoutResult, payment.PaymentIntent, error) {
+func (m *mockReservationService) Checkout(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ *uuid.UUID) (repository.CheckoutResult, payment.PaymentIntent, error) {
 	return m.checkoutResult, m.checkoutIntent, m.checkoutErr
 }
 
@@ -597,5 +597,38 @@ func TestCheckout_RequestTimeout(t *testing.T) {
 	rr := postCheckout(t, uuid.New().String(), svc)
 	if rr.Code != http.StatusRequestTimeout {
 		t.Errorf("expected 408, got %d", rr.Code)
+	}
+}
+
+// postCheckoutWithIdempotencyKey is a small variant of postCheckout that sets
+// the Idempotency-Key header — kept separate so postCheckout's 11 existing
+// callers stay untouched.
+func postCheckoutWithIdempotencyKey(t *testing.T, id, idempotencyKey string, svc *mockReservationService) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewReservationHandler(svc, testRequestTimeout, noopLogger())
+
+	r := chi.NewRouter()
+	r.Post("/reservations/{id}/checkout", handler.Checkout)
+
+	req := httptest.NewRequest(http.MethodPost, "/reservations/"+id+"/checkout", nil)
+	req.Header.Set("Idempotency-Key", idempotencyKey)
+	req = withAuthUser(req)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestCheckout_IdempotencyKeyHeader_InvalidUUID(t *testing.T) {
+	rr := postCheckoutWithIdempotencyKey(t, uuid.New().String(), "not-a-uuid", &mockReservationService{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCheckout_IdempotencyKeyConflict(t *testing.T) {
+	svc := &mockReservationService{checkoutErr: appErr.ErrIdempotencyKeyConflict}
+	rr := postCheckoutWithIdempotencyKey(t, uuid.New().String(), uuid.New().String(), svc)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("expected 409, got %d", rr.Code)
 	}
 }

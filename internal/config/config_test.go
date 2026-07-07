@@ -10,6 +10,7 @@ import (
 )
 
 const validSecret = "this-is-a-32-char-valid-secret!!"
+const validWebhookSecret = "this-is-a-32-char-webhook-secret"
 
 // subprocessEnv runs Load() inside the current test binary as a subprocess
 // and returns the *exec.ExitError (nil if the process exited 0).
@@ -52,6 +53,7 @@ func TestJWTSecretExactly32(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
 	t.Setenv("REDIS_URL", "localhost:6379")
 	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
 
 	cfg := config.Load()
 	if cfg.JWTSecret != validSecret {
@@ -64,6 +66,7 @@ func TestJWTSecretLongerThan32(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
 	t.Setenv("REDIS_URL", "localhost:6379")
 	t.Setenv("JWT_SECRET", secret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
 
 	cfg := config.Load()
 	if cfg.JWTSecret != secret {
@@ -71,10 +74,37 @@ func TestJWTSecretLongerThan32(t *testing.T) {
 	}
 }
 
+func TestPaymentWebhookSecretEmpty(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Unsetenv("PAYMENT_WEBHOOK_SECRET")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
+func TestPaymentWebhookSecretTooShort(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", "tooshort")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
 func TestRedisDefaults(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
 	t.Setenv("REDIS_URL", "localhost:6379")
 	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
 
 	cfg := config.Load()
 	if cfg.RedisPassword != "" {
@@ -104,6 +134,7 @@ func TestRedisOverrides(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
 	t.Setenv("REDIS_URL", "localhost:6379")
 	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
 	t.Setenv("REDIS_PASSWORD", "hunter2")
 	t.Setenv("REDIS_TLS", "true")
 	t.Setenv("REDIS_DIAL_TIMEOUT", "1s")

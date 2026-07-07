@@ -169,6 +169,7 @@ func main() {
 	activityRepo := repository.NewActivityRepo(db)
 	userRepo := repository.NewUserRepo(db)
 	orderRepo := repository.NewOrderRepo(db)
+	paymentRepo := repository.NewPaymentRepo(db)
 
 	// --- Redis client ---
 	rdb := newRedisClient(cfg)
@@ -186,7 +187,7 @@ func main() {
 	instrumentedQueue := queue.NewTracedQueue(queue.NewMetricsQueue(rawQueue))
 
 	// --- Services ---
-	paymentProvider := payment.NewMockProvider() // first and only implementation for R-10
+	paymentProvider := payment.NewMockProvider(cfg.PaymentWebhookSecret) // first and only implementation
 	reservationService := service.NewReservationService(
 		reservationRepo,
 		instrumentedQueue,
@@ -218,6 +219,7 @@ func main() {
 	authHandler := httpHandler.NewAuthHandler(userRepo, cfg.JWTSecret, cfg.JWTExpiry, logger)
 	userHandler := httpHandler.NewUserHandler(userRepo, logger)
 	orderHandler := httpHandler.NewOrderHandler(orderRepo, logger)
+	paymentHandler := httpHandler.NewPaymentHandler(paymentProvider, paymentRepo, "mock", logger)
 
 	// --- Rate limiter (applied per-route to /login and /register) ---
 	var rlMiddleware func(http.Handler) http.Handler
@@ -272,6 +274,9 @@ func main() {
 		}
 		r.Get("/activities", activityHandler.ListActivities)
 		r.Get("/activities/{id}", activityHandler.GetActivity)
+		// Webhooks come from the payment provider's servers, not a logged-in
+		// user — authenticated via signature, not RequireAuth/RequireActive.
+		r.Post("/payments/webhook", paymentHandler.Webhook)
 
 		// Authenticated routes (active users only)
 		r.Group(func(r chi.Router) {

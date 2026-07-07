@@ -13,7 +13,10 @@ package e2e_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -48,8 +51,9 @@ import (
 )
 
 const (
-	e2eJWTSecret = "e2e-test-secret"
-	e2eJWTExpiry = 24 * time.Hour
+	e2eJWTSecret            = "e2e-test-secret"
+	e2eJWTExpiry            = 24 * time.Hour
+	e2ePaymentWebhookSecret = "e2e-test-payment-webhook-secret"
 )
 
 var testDB *sql.DB
@@ -100,7 +104,7 @@ func TestMain(m *testing.M) {
 // truncateAll removes all rows between test cases.
 func truncateAll(t *testing.T) {
 	t.Helper()
-	_, err := testDB.Exec("TRUNCATE orders, reservations, ticket_stock, activities, users RESTART IDENTITY CASCADE")
+	_, err := testDB.Exec("TRUNCATE payments, orders, reservations, ticket_stock, activities, users RESTART IDENTITY CASCADE")
 	if err != nil {
 		t.Fatalf("truncateAll: %v", err)
 	}
@@ -137,13 +141,15 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 	reservationRepo := repository.NewReservationRepo(testDB)
 	activityRepo := repository.NewActivityRepo(testDB)
 	userRepo := repository.NewUserRepo(testDB)
+	paymentRepo := repository.NewPaymentRepo(testDB)
 
+	paymentProvider := payment.NewMockProvider(e2ePaymentWebhookSecret)
 	reservationSvc := service.NewReservationService(
 		reservationRepo,
 		rawQueue,
 		reservationTTL,
 		fastRetryPolicy(),
-		payment.NewMockProvider(),
+		paymentProvider,
 		time.Minute,
 	)
 
@@ -154,6 +160,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 	healthHandler := apphttp.NewHealthHandler(testDB, noopRedisPinger{})
 	authHandler := apphttp.NewAuthHandler(userRepo, e2eJWTSecret, e2eJWTExpiry, logger)
 	userHandler := apphttp.NewUserHandler(userRepo, logger)
+	paymentHandler := apphttp.NewPaymentHandler(paymentProvider, paymentRepo, "mock", logger)
 
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
@@ -166,6 +173,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 		r.Post("/login", authHandler.Login)
 		r.Get("/activities", activityHandler.ListActivities)
 		r.Get("/activities/{id}", activityHandler.GetActivity)
+		r.Post("/payments/webhook", paymentHandler.Webhook)
 
 		// Authenticated routes
 		r.Group(func(r chi.Router) {
@@ -439,6 +447,65 @@ func TestE2E_CheckoutHappyPath(t *testing.T) {
 	decodeBody(t, repeatResp, &second)
 	if second.OrderID != first.OrderID {
 		t.Errorf("expected idempotent repeat checkout to return order_id %d, got %d", first.OrderID, second.OrderID)
+	}
+}
+
+// TestE2E_PaymentWebhookMarksOrderPaid exercises checkout followed by a real
+// HMAC-signed webhook delivery, end to end over HTTP. Asserts via a direct
+// DB query (setupServer's route table doesn't wire up GET /orders) that the
+// order reaches 'paid'.
+func TestE2E_PaymentWebhookMarksOrderPaid(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	adminToken := srv.seedAdmin(t)
+	activityID := srv.mustCreateActivity(t, "Webhook Concert", 10, adminToken)
+
+	srv.mustRegister(t, "webhook-user@e2e.test", "userpass123")
+	userToken := srv.mustLogin(t, "webhook-user@e2e.test", "userpass123")
+
+	reservationID := srv.mustCreateReservation(t, activityID, userToken)
+
+	checkoutResp := srv.post(t, "/v1/reservations/"+reservationID+"/checkout", "", userToken)
+	if checkoutResp.StatusCode != http.StatusCreated {
+		checkoutResp.Body.Close()
+		t.Fatalf("checkout: expected 201, got %d", checkoutResp.StatusCode)
+	}
+	var checkout struct {
+		OrderID     int64 `json:"order_id"`
+		AmountCents int64 `json:"amount_cents"`
+	}
+	decodeBody(t, checkoutResp, &checkout)
+
+	payload := []byte(fmt.Sprintf(
+		`{"id":"evt_e2e_1","type":"payment_intent.succeeded","payment_id":"pi_e2e_1","order_id":%d,"amount_cents":%d}`,
+		checkout.OrderID, checkout.AmountCents,
+	))
+	mac := hmac.New(sha256.New, []byte(e2ePaymentWebhookSecret))
+	mac.Write(payload)
+	signature := hex.EncodeToString(mac.Sum(nil))
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/payments/webhook", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("new webhook request: %v", err)
+	}
+	req.Header.Set("X-Webhook-Signature", signature)
+	webhookResp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST webhook: %v", err)
+	}
+	defer webhookResp.Body.Close()
+	if webhookResp.StatusCode != http.StatusOK {
+		t.Fatalf("webhook: expected 200, got %d", webhookResp.StatusCode)
+	}
+
+	var status string
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT status FROM orders WHERE id = $1", checkout.OrderID,
+	).Scan(&status); err != nil {
+		t.Fatalf("query order status: %v", err)
+	}
+	if status != "paid" {
+		t.Errorf("expected order status paid, got %q", status)
 	}
 }
 

@@ -26,4 +26,5 @@ var (
 	ErrInternalError      = errors.New("internal error")
 
 	ErrPaymentProviderUnavailable = errors.New("payment provider unavailable")
+	ErrIdempotencyKeyConflict     = errors.New("idempotency key already used for a different order")
 )

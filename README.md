@@ -219,6 +219,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | POST | `/v1/login` | — | Login, returns JWT |
 | GET | `/v1/activities` | — | List activities (paginated, `?limit=&offset=`, default 20, max 100) |
 | GET | `/v1/activities/{id}` | — | Get activity details |
+| POST | `/v1/payments/webhook` | — (HMAC-signed) | Payment provider callback; idempotent on `provider_payment_id` |
 | POST | `/v1/reservations` | User | Create pending reservation |
 | POST | `/v1/reservations/{id}/confirm` | User | Confirm pending reservation |
 | POST | `/v1/reservations/{id}/checkout` | User | Extend into a payment window, create a pending_payment order, request a payment intent (idempotent) |
@@ -437,6 +438,7 @@ All configuration is via environment variables. Required variables must be set; 
 | `DATABASE_URL` | PostgreSQL connection string |
 | `REDIS_URL` | Redis `host:port` |
 | `JWT_SECRET` | Secret key for JWT signing |
+| `PAYMENT_WEBHOOK_SECRET` | HMAC-SHA256 key for verifying payment provider webhook signatures |
 
 ### Server
 
@@ -523,6 +525,12 @@ Applied per IP to `POST /v1/register`, `POST /v1/login`, `POST /v1/reservations`
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `JWT_EXPIRY` | `24h` | JWT token lifetime |
+
+### Payment
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PAYMENT_WEBHOOK_SECRET` | *(required)* | HMAC-SHA256 shared secret for `POST /v1/payments/webhook` signature verification (≥32 characters, same rule as `JWT_SECRET`) |
 
 ### Observability
 

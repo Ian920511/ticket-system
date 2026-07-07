@@ -121,6 +121,17 @@ var (
 	)
 )
 
+// Payment webhook metrics
+var (
+	WebhookEventsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "webhook_events_total",
+			Help: "Total payment webhook events by result.",
+		},
+		[]string{"result"}, // success, replay, no_op, invalid_signature, unknown_event_type, error
+	)
+)
+
 // Cleanup metrics
 var (
 	ReservationExpiredTotal = prometheus.NewCounter(
@@ -215,6 +226,9 @@ func init() {
 
 		// Checkout
 		CheckoutTotal,
+
+		// Payment webhook
+		WebhookEventsTotal,
 
 		// Cleanup
 		ReservationExpiredTotal,

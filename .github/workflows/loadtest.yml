@@ -12,6 +12,7 @@ jobs:
 
     env:
       JWT_SECRET: ${{ secrets.LOADTEST_JWT_SECRET }}
+      PAYMENT_WEBHOOK_SECRET: ${{ secrets.LOADTEST_PAYMENT_WEBHOOK_SECRET }}
       POSTGRES_PASSWORD: ${{ secrets.LOADTEST_POSTGRES_PASSWORD }}
       ADMIN_EMAIL: admin@loadtest.test
       ADMIN_PASSWORD: ${{ secrets.LOADTEST_ADMIN_PASSWORD }}

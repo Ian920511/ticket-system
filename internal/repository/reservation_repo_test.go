@@ -71,7 +71,7 @@ func TestMain(m *testing.M) {
 // truncateAll removes all rows between test cases.
 func truncateAll(t *testing.T) {
 	t.Helper()
-	if _, err := testDB.Exec("TRUNCATE orders, reservations, ticket_stock, activities, users RESTART IDENTITY CASCADE"); err != nil {
+	if _, err := testDB.Exec("TRUNCATE payments, orders, reservations, ticket_stock, activities, users RESTART IDENTITY CASCADE"); err != nil {
 		t.Fatalf("truncateAll: %v", err)
 	}
 }
@@ -1001,7 +1001,7 @@ func TestCheckout_Basic(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute)
+	result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
 	if err != nil {
 		t.Fatalf("Checkout: %v", err)
 	}
@@ -1035,11 +1035,11 @@ func TestCheckout_Idempotent_SingleOrder(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	first, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute)
+	first, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
 	if err != nil {
 		t.Fatalf("first Checkout: %v", err)
 	}
-	second, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute)
+	second, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
 	if err != nil {
 		t.Fatalf("second Checkout: %v", err)
 	}
@@ -1070,13 +1070,13 @@ func TestCheckout_ExtendsExpiresAt(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	if _, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute); err != nil {
+	if _, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil); err != nil {
 		t.Fatalf("first Checkout: %v", err)
 	}
 	var firstExpiry time.Time
 	testDB.QueryRow("SELECT expires_at FROM reservations WHERE id = $1", reservationID).Scan(&firstExpiry)
 
-	if _, err := repo.Checkout(ctx, reservationID, userID, 10*time.Minute); err != nil {
+	if _, err := repo.Checkout(ctx, reservationID, userID, 10*time.Minute, nil); err != nil {
 		t.Fatalf("second Checkout: %v", err)
 	}
 	var secondExpiry time.Time
@@ -1092,7 +1092,7 @@ func TestCheckout_NotFound(t *testing.T) {
 	userID := insertUser(t)
 	repo := newRepo()
 
-	_, err := repo.Checkout(context.Background(), uuid.New(), userID, 5*time.Minute)
+	_, err := repo.Checkout(context.Background(), uuid.New(), userID, 5*time.Minute, nil)
 	if !errors.Is(err, appErr.ErrReservationNotFound) {
 		t.Errorf("expected ErrReservationNotFound, got %v", err)
 	}
@@ -1111,7 +1111,7 @@ func TestCheckout_WrongUser(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, other, 5*time.Minute)
+	_, err = repo.Checkout(ctx, resID, other, 5*time.Minute, nil)
 	if !errors.Is(err, appErr.ErrForbidden) {
 		t.Errorf("expected ErrForbidden, got %v", err)
 	}
@@ -1133,7 +1133,7 @@ func TestCheckout_BannedUser(t *testing.T) {
 		t.Fatalf("ban user: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute)
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
 	if !errors.Is(err, appErr.ErrUserBanned) {
 		t.Errorf("expected ErrUserBanned, got %v", err)
 	}
@@ -1154,7 +1154,7 @@ func TestCheckout_AlreadyConfirmed(t *testing.T) {
 		t.Fatalf("ConfirmReservation: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute)
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
 	if !errors.Is(err, appErr.ErrReservationAlreadyConfirmed) {
 		t.Errorf("expected ErrReservationAlreadyConfirmed, got %v", err)
 	}
@@ -1172,7 +1172,7 @@ func TestCheckout_Expired(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute)
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
 	if !errors.Is(err, appErr.ErrReservationExpired) {
 		t.Errorf("expected ErrReservationExpired, got %v", err)
 	}
@@ -1193,7 +1193,7 @@ func TestCheckout_Cancelled(t *testing.T) {
 		t.Fatalf("CancelReservation: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute)
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
 	if !errors.Is(err, appErr.ErrReservationCancelled) {
 		t.Errorf("expected ErrReservationCancelled, got %v", err)
 	}
@@ -1227,7 +1227,7 @@ func TestConcurrentCheckout_SameReservation(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute)
+			result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
 			mu.Lock()
 			results = append(results, result)
 			errs = append(errs, err)
@@ -1253,5 +1253,89 @@ func TestConcurrentCheckout_SameReservation(t *testing.T) {
 	testDB.QueryRow("SELECT COUNT(*) FROM orders WHERE reservation_id = $1", reservationID).Scan(&count)
 	if count != 1 {
 		t.Errorf("expected exactly 1 order, got %d", count)
+	}
+}
+
+// TestCheckout_IdempotencyKey_Stored verifies the client-supplied key is
+// stored, and survives a repeat checkout call untouched (same "first
+// snapshot wins" principle already used for amount_cents/currency) — and,
+// since *uuid.UUID as a nullable bind parameter is new territory for this
+// repo (previously only used on the scan side), that passing nil doesn't
+// panic and correctly stores SQL NULL.
+func TestCheckout_IdempotencyKey_Stored(t *testing.T) {
+	truncateAll(t)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// nil must not panic and must store SQL NULL.
+	noKeyActivity := insertActivity(t, 10)
+	noKeyRes, err := repo.CreateReservation(ctx, noKeyActivity, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	if _, err := repo.Checkout(ctx, noKeyRes, userID, 5*time.Minute, nil); err != nil {
+		t.Fatalf("Checkout with nil idempotencyKey: %v", err)
+	}
+	var nullKey sql.NullString
+	testDB.QueryRow("SELECT idempotency_key FROM orders WHERE reservation_id = $1", noKeyRes).Scan(&nullKey)
+	if nullKey.Valid {
+		t.Errorf("expected NULL idempotency_key, got %q", nullKey.String)
+	}
+
+	// A real key is stored, and a repeat call doesn't overwrite it even if a
+	// different key is (incorrectly) supplied the second time. A separate
+	// activity avoids the one-active-reservation-per-activity guard.
+	keyedActivity := insertActivity(t, 10)
+	keyedRes, err := repo.CreateReservation(ctx, keyedActivity, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	key := uuid.New()
+	if _, err := repo.Checkout(ctx, keyedRes, userID, 5*time.Minute, &key); err != nil {
+		t.Fatalf("Checkout with idempotencyKey: %v", err)
+	}
+	otherKey := uuid.New()
+	if _, err := repo.Checkout(ctx, keyedRes, userID, 5*time.Minute, &otherKey); err != nil {
+		t.Fatalf("repeat Checkout: %v", err)
+	}
+	var storedKey uuid.UUID
+	testDB.QueryRow("SELECT idempotency_key FROM orders WHERE reservation_id = $1", keyedRes).Scan(&storedKey)
+	if storedKey != key {
+		t.Errorf("expected first call's key %s to survive, got %s", key, storedKey)
+	}
+}
+
+// TestCheckout_IdempotencyKeyConflict verifies that reusing a client-supplied
+// key across two different reservations is rejected, not silently ignored or
+// left to surface as a generic 500.
+func TestCheckout_IdempotencyKeyConflict(t *testing.T) {
+	truncateAll(t)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Separate activities: CreateReservation forbids a second active
+	// reservation for the same user+activity, which would otherwise mask
+	// the idempotency_key conflict this test targets.
+	firstActivity := insertActivity(t, 10)
+	firstRes, err := repo.CreateReservation(ctx, firstActivity, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation 1: %v", err)
+	}
+	secondActivity := insertActivity(t, 10)
+	secondRes, err := repo.CreateReservation(ctx, secondActivity, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation 2: %v", err)
+	}
+
+	sharedKey := uuid.New()
+	if _, err := repo.Checkout(ctx, firstRes, userID, 5*time.Minute, &sharedKey); err != nil {
+		t.Fatalf("first Checkout: %v", err)
+	}
+
+	_, err = repo.Checkout(ctx, secondRes, userID, 5*time.Minute, &sharedKey)
+	if !errors.Is(err, appErr.ErrIdempotencyKeyConflict) {
+		t.Errorf("expected ErrIdempotencyKeyConflict, got %v", err)
 	}
 }

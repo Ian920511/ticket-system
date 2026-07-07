@@ -48,6 +48,8 @@ type Config struct {
 	JWTSecret string
 	JWTExpiry time.Duration
 
+	PaymentWebhookSecret string
+
 	RateLimitEnabled    bool
 	RateLimitRequests   int
 	RateLimitWindow     time.Duration
@@ -80,6 +82,16 @@ func Load() Config {
 	}
 	if len(jwtSecret) < 32 {
 		slog.Error("JWT_SECRET must be at least 32 characters", "length", len(jwtSecret))
+		os.Exit(1)
+	}
+
+	webhookSecret := os.Getenv("PAYMENT_WEBHOOK_SECRET")
+	if webhookSecret == "" {
+		slog.Error("PAYMENT_WEBHOOK_SECRET is not set")
+		os.Exit(1)
+	}
+	if len(webhookSecret) < 32 {
+		slog.Error("PAYMENT_WEBHOOK_SECRET must be at least 32 characters", "length", len(webhookSecret))
 		os.Exit(1)
 	}
 
@@ -122,6 +134,8 @@ func Load() Config {
 
 		JWTSecret: jwtSecret,
 		JWTExpiry: getEnvDuration("JWT_EXPIRY", 24*time.Hour),
+
+		PaymentWebhookSecret: webhookSecret,
 
 		RateLimitEnabled:    getEnvBool("RATE_LIMIT_ENABLED", false),
 		RateLimitRequests:   getEnvInt("RATE_LIMIT_REQUESTS", 10),

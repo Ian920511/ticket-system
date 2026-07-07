@@ -45,7 +45,7 @@ func (m *mockReservationRepo) CancelReservation(_ context.Context, _ uuid.UUID, 
 	return m.cancelErr
 }
 
-func (m *mockReservationRepo) Checkout(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ time.Duration) (repository.CheckoutResult, error) {
+func (m *mockReservationRepo) Checkout(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ time.Duration, _ *uuid.UUID) (repository.CheckoutResult, error) {
 	return m.checkoutResult, m.checkoutErr
 }
 
@@ -254,7 +254,7 @@ func TestCheckout_Success(t *testing.T) {
 	repo := &mockReservationRepo{checkoutResult: checkoutResult}
 	provider := &mockPaymentProvider{intent: wantIntent}
 
-	result, intent, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil)
+	result, intent, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestCheckout_RepoError(t *testing.T) {
 	repo := &mockReservationRepo{checkoutErr: appErr.ErrReservationExpired}
 	provider := &mockPaymentProvider{}
 
-	_, _, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil)
+	_, _, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil, nil)
 	if !errors.Is(err, appErr.ErrReservationExpired) {
 		t.Errorf("expected ErrReservationExpired, got %v", err)
 	}
@@ -285,11 +285,21 @@ func TestCheckout_ProviderError(t *testing.T) {
 	repo := &mockReservationRepo{checkoutResult: checkoutResult}
 	provider := &mockPaymentProvider{err: errors.New("gateway down")}
 
-	result, _, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil)
+	result, _, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil, nil)
 	if !errors.Is(err, appErr.ErrPaymentProviderUnavailable) {
 		t.Errorf("expected ErrPaymentProviderUnavailable, got %v", err)
 	}
 	if result != checkoutResult {
 		t.Errorf("expected CheckoutResult to survive a provider error, got %+v", result)
+	}
+}
+
+func TestCheckout_IdempotencyKeyConflict(t *testing.T) {
+	repo := &mockReservationRepo{checkoutErr: appErr.ErrIdempotencyKeyConflict}
+	provider := &mockPaymentProvider{}
+
+	_, _, err := newSvcWithProvider(&mockQueue{}, repo, provider).Checkout(context.Background(), uuid.New(), uuid.Nil, nil)
+	if !errors.Is(err, appErr.ErrIdempotencyKeyConflict) {
+		t.Errorf("expected ErrIdempotencyKeyConflict, got %v", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
@@ -487,7 +488,7 @@ type CheckoutResult struct {
 // snapshotting the activity's current price. It does not transition
 // reservations.status: the reservation stays 'active' throughout the payment
 // window, exactly like before checkout existed.
-func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL time.Duration) (CheckoutResult, error) {
+func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL time.Duration, idempotencyKey *uuid.UUID) (CheckoutResult, error) {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.Checkout",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
@@ -575,16 +576,30 @@ func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID,
 	// path too (a plain DO NOTHING returns 0 rows there). amount_cents/currency
 	// are never touched by this no-op update, so the first call's snapshot
 	// survives untouched on every repeat.
+	// idempotency_key is only ever written by this INSERT's SELECT branch; the
+	// ON CONFLICT DO UPDATE below never touches it, and Postgres's speculative
+	// insertion aborts on the reservation_id arbiter conflict before checking
+	// any other unique constraint — so a repeat call's idempotencyKey argument
+	// is never even validated against other rows, and the first call's key
+	// survives every replay untouched.
 	var result CheckoutResult
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO orders (reservation_id, activity_id, user_id, status, amount_cents, currency)
-		SELECT $1, a.id, $3, 'pending_payment', a.price_cents, a.currency
+		INSERT INTO orders (reservation_id, activity_id, user_id, status, amount_cents, currency, idempotency_key)
+		SELECT $1, a.id, $3, 'pending_payment', a.price_cents, a.currency, $4
 		FROM activities a
 		WHERE a.id = $2
 		ON CONFLICT (reservation_id) DO UPDATE SET status = orders.status
 		RETURNING id, amount_cents, currency, status
-	`, reservationID, activityID, userID).Scan(&result.OrderID, &result.AmountCents, &result.Currency, &result.Status)
+	`, reservationID, activityID, userID, idempotencyKey).Scan(&result.OrderID, &result.AmountCents, &result.Currency, &result.Status)
 	if err != nil {
+		if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23505" {
+			// reservation_id's own conflict is absorbed by ON CONFLICT above,
+			// so a unique_violation surfacing here can only be idempotency_key:
+			// a different reservation's checkout reused this client-supplied key.
+			span.RecordError(appErr.ErrIdempotencyKeyConflict)
+			span.SetStatus(codes.Error, appErr.ErrIdempotencyKeyConflict.Error())
+			return CheckoutResult{}, appErr.ErrIdempotencyKeyConflict
+		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return CheckoutResult{}, err

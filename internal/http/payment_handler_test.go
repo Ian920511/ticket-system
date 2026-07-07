@@ -1,0 +1,96 @@
+package http_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	appErr "ticket-system/internal/errors"
+	apphttp "ticket-system/internal/http"
+	"ticket-system/internal/payment"
+	"ticket-system/internal/repository"
+)
+
+// mockPaymentProviderVerifier is the fixed-field-style test double for the
+// handler's paymentProviderVerifier dependency.
+type mockPaymentProviderVerifier struct {
+	event payment.Event
+	err   error
+}
+
+func (m *mockPaymentProviderVerifier) VerifyWebhook(_ []byte, _ string) (payment.Event, error) {
+	return m.event, m.err
+}
+
+// mockPaymentRepository is the fixed-field-style test double for the
+// handler's paymentRepository dependency.
+type mockPaymentRepository struct {
+	recorded     bool
+	transitioned bool
+	err          error
+}
+
+func (m *mockPaymentRepository) RecordWebhookEvent(_ context.Context, _ repository.WebhookEvent) (recorded, transitioned bool, err error) {
+	return m.recorded, m.transitioned, m.err
+}
+
+func postWebhook(t *testing.T, body string, provider *mockPaymentProviderVerifier, repo *mockPaymentRepository) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewPaymentHandler(provider, repo, "mock", noopLogger())
+	req := httptest.NewRequest(http.MethodPost, "/payments/webhook", bytes.NewBufferString(body))
+	rr := httptest.NewRecorder()
+	handler.Webhook(rr, req)
+	return rr
+}
+
+func TestWebhook_Success(t *testing.T) {
+	provider := &mockPaymentProviderVerifier{event: payment.Event{
+		Type: payment.EventTypePaymentSucceeded, PaymentID: "pi_1", OrderID: 1, AmountCents: 100,
+	}}
+	repo := &mockPaymentRepository{recorded: true, transitioned: true}
+
+	rr := postWebhook(t, `{}`, provider, repo)
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rr.Code)
+	}
+}
+
+func TestWebhook_InvalidSignature(t *testing.T) {
+	provider := &mockPaymentProviderVerifier{err: errors.New("invalid signature")}
+	rr := postWebhook(t, `{}`, provider, &mockPaymentRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestWebhook_UnknownEventType(t *testing.T) {
+	provider := &mockPaymentProviderVerifier{event: payment.Event{Type: "some.other.event"}}
+	rr := postWebhook(t, `{}`, provider, &mockPaymentRepository{})
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200 (ack unhandled event type), got %d", rr.Code)
+	}
+}
+
+func TestWebhook_RepoError(t *testing.T) {
+	provider := &mockPaymentProviderVerifier{event: payment.Event{Type: payment.EventTypePaymentSucceeded}}
+	repo := &mockPaymentRepository{err: appErr.ErrInternalError}
+	rr := postWebhook(t, `{}`, provider, repo)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+func TestWebhook_BodyTooLarge(t *testing.T) {
+	provider := &mockPaymentProviderVerifier{}
+	handler := apphttp.NewPaymentHandler(provider, &mockPaymentRepository{}, "mock", noopLogger())
+	req := httptest.NewRequest(http.MethodPost, "/payments/webhook", bytes.NewBufferString(`{"a":"b"}`))
+	rr := httptest.NewRecorder()
+	req.Body = http.MaxBytesReader(rr, req.Body, 1)
+	handler.Webhook(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413, got %d", rr.Code)
+	}
+}

@@ -28,7 +28,7 @@ type reservationRepository interface {
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 	GetReservationByID(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
 	CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
-	Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL time.Duration) (repository.CheckoutResult, error)
+	Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL time.Duration, idempotencyKey *uuid.UUID) (repository.CheckoutResult, error)
 }
 
 // paymentProvider is the subset of payment.Provider used by ReservationService.
@@ -219,6 +219,7 @@ func (s *ReservationService) Checkout(
 	ctx context.Context,
 	reservationID uuid.UUID,
 	userID uuid.UUID,
+	idempotencyKey *uuid.UUID,
 ) (repository.CheckoutResult, payment.PaymentIntent, error) {
 	ctx, span := serviceTracer.Start(ctx, "ReservationService.Checkout",
 		trace.WithSpanKind(trace.SpanKindInternal),
@@ -229,7 +230,7 @@ func (s *ReservationService) Checkout(
 	)
 	defer span.End()
 
-	result, err := s.reservationRepo.Checkout(ctx, reservationID, userID, s.paymentTTL)
+	result, err := s.reservationRepo.Checkout(ctx, reservationID, userID, s.paymentTTL, idempotencyKey)
 	if err != nil {
 		switch {
 		case errors.Is(err, appErr.ErrReservationExpired):
@@ -244,6 +245,8 @@ func (s *ReservationService) Checkout(
 			metrics.CheckoutTotal.WithLabelValues("forbidden").Inc()
 		case errors.Is(err, appErr.ErrUserBanned):
 			metrics.CheckoutTotal.WithLabelValues("banned").Inc()
+		case errors.Is(err, appErr.ErrIdempotencyKeyConflict):
+			metrics.CheckoutTotal.WithLabelValues("idempotency_conflict").Inc()
 		default:
 			metrics.CheckoutTotal.WithLabelValues("error").Inc()
 		}

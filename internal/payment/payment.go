@@ -25,8 +25,8 @@ type Order struct {
 // PaymentIntent is the provider's handle for an in-progress payment. Status
 // is a free-form, provider-defined string (not standardized across adapters,
 // since Stripe/綠界/藍新 all use different vocabularies) — only the webhook
-// Event's Type (R-11) needs a normalized value the application's own state
-// machine reacts to.
+// Event's Type needs a normalized value the application's own state machine
+// reacts to.
 type PaymentIntent struct {
 	ID          string
 	Status      string
@@ -35,18 +35,29 @@ type PaymentIntent struct {
 }
 
 // Event is a normalized webhook event delivered asynchronously by the
-// provider. Not consumed anywhere yet (R-11 owns the webhook handler); the
-// shape here is what VerifyWebhook already commits the port to producing.
+// provider. OrderID/AmountCents are included because, on the first delivery
+// of an event, there is no existing payments row yet to look up
+// provider_payment_id -> order_id from — the payload must self-describe both.
 type Event struct {
-	ID        string
-	Type      string
-	PaymentID string
+	ID          string
+	Type        string
+	PaymentID   string
+	OrderID     int64
+	AmountCents int64
 }
 
-// Provider is the payment gateway port. CreatePayment is the only method
-// R-10 calls; VerifyWebhook and Refund complete the Stripe-shaped contract
-// the roadmap asks for up front so a real adapter — and R-11/R-13, which
-// consume them — can land without touching this interface.
+// Event type constants, named after their real Stripe equivalents (this
+// port's design premise is Stripe-shaped; see Decision 22).
+const (
+	EventTypePaymentSucceeded = "payment_intent.succeeded"
+	EventTypePaymentFailed    = "payment_intent.payment_failed"
+	EventTypeChargeRefunded   = "charge.refunded"
+)
+
+// Provider is the payment gateway port. CreatePayment and VerifyWebhook are
+// wired up to real callers; Refund completes the Stripe-shaped contract the
+// roadmap asks for up front so a real adapter — and the future refund flow
+// that consumes it — can land without touching this interface.
 type Provider interface {
 	// CreatePayment registers a new payment intent for order with the
 	// provider. Callers must invoke this strictly outside any database

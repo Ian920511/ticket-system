@@ -1280,3 +1280,93 @@ First `internal/payment` package and first checkout entry point in the repo. Est
 pattern (`diagnoseReservationForCaller`, the `ON CONFLICT`-based idempotent upsert, tx-then-external-call
 sequencing) that R-11/R-12/R-13 are expected to build on for their own payment-adjacent schema and service
 changes.
+
+---
+
+## Decision 23: Payment Webhook Idempotency via DB Constraint, Order-Only State Transitions
+
+### Context
+
+R-10 introduced checkout, which creates a `pending_payment` order and requests a payment intent from the
+provider — but nothing ever reports the outcome back. Payment gateway callbacks are notoriously
+redelivery-prone (network retries, at-least-once delivery guarantees), and CLAUDE.md's own rule is explicit:
+idempotency must be enforced by database constraints, not application memory.
+
+Two later roadmap items constrain this decision's shape. R-12's own text: "付款成功的 tx2 同時做：order →
+paid、reservation → confirmed、confirmed_quantity+1 / active_reservations-1——即把現有 ConfirmReservation
+的庫存邏輯移到 webhook 驅動" — moving `ConfirmReservation`'s stock-confirming logic to be webhook-driven is
+explicitly R-12's job, not this one's. R-13's own text: "`UPDATE orders SET status='refunded' WHERE id=$1
+AND status='paid'`" — confirming `'paid'` is the refund precondition R-13 already assumes exists.
+
+### Problem
+
+There was no `payments` table, no webhook endpoint, and no way for an order to leave `pending_payment`.
+Any webhook handler built without DB-level idempotency would risk double-processing a redelivered event —
+and, per the R-12/R-13 boundary above, this handler must transition `orders.status` only, never touch
+`reservations` or `ticket_stock`.
+
+### Decision
+
+A `payments` table (`order_id` FK, `provider`, `provider_payment_id TEXT UNIQUE`, `amount_cents`, `status`,
+`created_at`) plus `PaymentRepo.RecordWebhookEvent`, which in one transaction: `INSERT INTO payments (...)
+... ON CONFLICT (provider_payment_id) DO NOTHING`, then — only if that insert actually happened (checked
+via `RowsAffected`) — a conditional `UPDATE orders SET status = ? WHERE id = ? AND status = ?` keyed off a
+`newStatus`/`guardStatus` pair per payment outcome (`succeeded`→`paid` guarded by `pending_payment`,
+`failed`→`payment_failed` guarded by `pending_payment`, `refunded`→`refunded` guarded by `paid`). A replay
+(0 rows on the INSERT) skips the UPDATE entirely and returns success. `orders_status_check` widens to admit
+`paid`/`payment_failed`/`refunded`; `reservations_status_check` is untouched.
+
+`MockProvider.VerifyWebhook` now does real HMAC-SHA256 verification (mirroring Stripe's own SDK shape) over
+the raw request body, keyed by a new required `PAYMENT_WEBHOOK_SECRET` (same length rule as `JWT_SECRET`).
+The webhook handler (`PaymentHandler`, no service layer — mirrors `OrderHandler`'s existing direct-repo
+precedent) reads the header `X-Webhook-Signature` — not Stripe's own `Stripe-Signature` name, since this
+port is designed for non-Stripe adapters later and a generic endpoint shouldn't hardcode one provider's
+header convention.
+
+Separately, `orders.idempotency_key UUID UNIQUE` (nullable) lets a client attach an `Idempotency-Key` header
+to checkout; it's stored on first insert and — because the existing `ON CONFLICT (reservation_id) DO UPDATE
+SET status = orders.status` never touches it, and Postgres's speculative insertion aborts on the
+`reservation_id` arbiter conflict before checking any other unique constraint — survives every repeat
+checkout call untouched, the same "first snapshot wins" principle already used for `amount_cents`/`currency`.
+
+### Rationale
+
+Gating the UPDATE behind "did I win the INSERT" is a structural copy of the `orders.reservation_id UNIQUE`
+pattern already proven in `ConfirmReservation` — not a new idiom. It makes the acceptance criterion's
+concurrency property (100 redeliveries of the same event → exactly one transition) true by construction:
+every other concurrent caller sees 0 rows on their own INSERT and never reaches the UPDATE at all. Ordering
+safety works the same way — a `refunded` event arriving before `paid` simply fails its `WHERE status =
+'paid'` guard (0 rows, no error), rather than requiring any explicit sequencing or replay-later logic.
+
+### Trade-offs
+
+- **The R-11→R-12 gap, precisely stated**: a webhook can mark an order `paid` while the underlying
+  reservation is still `'active'` with its `expires_at` sitting wherever checkout last extended it (up to
+  `PAYMENT_TTL` in the future). `ExpireReservationsBatch` is completely order-agnostic — it only reads
+  `reservations.status`/`expires_at` — so for the entire remainder of that payment window, the cleanup
+  worker can sweep the reservation to `expired` and decrement `active_reservations`, leaving a `paid` order
+  sitting on top of stock that's already been released. This is not a narrow race; it's reachable for the
+  full remaining TTL after every successful webhook until R-12 moves `ConfirmReservation`'s stock-confirming
+  logic to be webhook-driven, as its own roadmap text already commits to doing.
+- **Out-of-order events are dropped, not queued.** A refund arriving before its payment succeeded event is
+  processed (recorded in `payments`, guard evaluated, no-op) and then never retried — there is no queue or
+  redelivery-on-precondition-met mechanism. Acceptable because the acceptance criterion only requires "no
+  illegal state," not "eventually consistent regardless of arrival order."
+- **No amount-mismatch validation** between the webhook payload's self-reported `amount_cents` and the
+  order's own snapshotted amount. HMAC verification already restricts who can construct a valid payload, so
+  this gap is a provider-bug detector, not a security control — deferred as low-value for a mock provider
+  that cannot lie about its own amounts.
+- **`idempotency_key`'s `ADD COLUMN ... UNIQUE`** is a direct, non-`CONCURRENTLY` blocking migration, same
+  scale judgment as Decision 21 (dev/pre-revenue scale; revisit before real production traffic).
+- A client that reuses an `Idempotency-Key` across two different reservations gets a 409
+  (`ErrIdempotencyKeyConflict`), not a silent success or a generic 500 — this is deliberately narrow: it
+  only guards against exact key reuse across different orders, not broader request-replay semantics R-13's
+  own refund endpoint may eventually want.
+
+### Outcome
+
+`internal/repository/payment_repo.go` and `internal/http/payment_handler.go` are the repo's first webhook
+consumer of the `internal/payment` port introduced in Decision 22. `MockProvider.VerifyWebhook` moves from a
+stub to a real, tested HMAC implementation. Every order-status transition in the system now flows through
+one of two idempotent, DB-constraint-backed paths (the R-10 checkout upsert, or this webhook's
+insert-then-conditional-update) — R-12 and R-13 build directly on both.

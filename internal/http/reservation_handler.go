@@ -28,7 +28,7 @@ type reservationService interface {
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 	GetReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
 	CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
-	Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (repository.CheckoutResult, payment.PaymentIntent, error)
+	Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, idempotencyKey *uuid.UUID) (repository.CheckoutResult, payment.PaymentIntent, error)
 }
 
 type ReservationHandler struct {
@@ -273,9 +273,23 @@ func (h *ReservationHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Empty/absent header = feature unused, silently fine. Non-empty but
+	// unparseable = the client actively wanted idempotency protection and
+	// failed to produce a valid key — worth a 400, not a silent downgrade
+	// that could mask a client-side bug.
+	var idempotencyKey *uuid.UUID
+	if raw := r.Header.Get("Idempotency-Key"); raw != "" {
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			writeError(w, "invalid Idempotency-Key header", http.StatusBadRequest)
+			return
+		}
+		idempotencyKey = &parsed
+	}
+
 	ctx, cancel := h.requestCtx(r)
 	defer cancel()
-	result, intent, err := h.svc.Checkout(ctx, reservationID, user.ID)
+	result, intent, err := h.svc.Checkout(ctx, reservationID, user.ID, idempotencyKey)
 	reqID := chimiddleware.GetReqID(r.Context())
 
 	switch {
@@ -317,6 +331,10 @@ func (h *ReservationHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, appErr.ErrReservationCancelled):
 		h.logger.WarnContext(r.Context(), "reservation already cancelled", "reservation_id", reservationID, "request_id", reqID)
 		writeError(w, "reservation already cancelled", http.StatusGone)
+
+	case errors.Is(err, appErr.ErrIdempotencyKeyConflict):
+		h.logger.WarnContext(r.Context(), "idempotency key conflict", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "idempotency key already in use", http.StatusConflict)
 
 	case errors.Is(err, appErr.ErrPaymentProviderUnavailable):
 		h.logger.ErrorContext(r.Context(), "payment provider unavailable", "reservation_id", reservationID, "order_id", result.OrderID, "request_id", reqID, "error", err)
