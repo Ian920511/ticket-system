@@ -1544,3 +1544,106 @@ needed no changes either — its existing `err != nil → 500` handling already 
 and a payment provider's standard webhook retry behavior is exactly what makes that rollback safe. R-13
 (refund) can now rely on `orders.status='paid'` actually meaning the reservation is `confirmed` and stock is
 consumed — that pairing is a real, enforced invariant, not just a hopeful convention.
+
+---
+
+## Decision 25: Refund — Owner-Initiated Reversal, Webhook-Driven Stock Release
+
+### Context
+
+Decision 24 turned `orders.status='paid'` into a real invariant: paid means the reservation is `confirmed`
+and one unit of stock sits in `confirmed_quantity`. R-13's roadmap text specifies the reverse path on top of
+it: "`POST /v1/orders/{id}/refund` → provider.Refund（tx 外）→ refund webhook → tx：`UPDATE orders SET
+status='refunded' WHERE id=$1 AND status='paid'` + `UPDATE reservations SET status='cancelled'` +
+`UPDATE ticket_stock SET confirmed_quantity = confirmed_quantity - 1 ... AND confirmed_quantity > 0`，全部同
+tx". The schema was already ready: Decision 23 widened `orders_status_check` to include `'refunded'` and
+defined the `refunded` transition (guarded by `'paid'`) in `orderTransitions`; `'cancelled'` has been a legal
+reservation status since the original schema. The entire feature therefore lands with zero migrations.
+
+### Problem
+
+`confirmed_quantity` only ever increased — once paid, a ticket occupied stock forever. No endpoint existed to
+initiate a refund, and the webhook's `refunded` branch only flipped `orders.status`: it stranded the
+reservation in `confirmed` and the unit in `confirmed_quantity`. That was harmless while nothing could emit a
+refund event, but becomes a stock leak the moment something can.
+
+### Decision
+
+Two halves, mirroring checkout's shape (Decision 22: validate → external call strictly outside any
+transaction → settle later via webhook).
+
+**Initiation** — `POST /v1/orders/{id}/refund` (behind `RequireAuth` + `RequireActive`). The new
+`OrderService.Refund` calls `OrderRepo.GetRefundableOrder`, which resolves in one query whether the order
+exists (`ErrOrderNotFound` → 404), belongs to the caller (`ErrForbidden` → 403), and is `'paid'` with a
+succeeded payment to reverse (`ErrOrderNotRefundable` → 409), returning that payment's
+`provider_payment_id`. Then `provider.Refund` runs with no transaction open anywhere (CLAUDE.md rule), and
+the endpoint returns **202 Accepted** — deliberately not 200, because nothing has been refunded yet. No DB
+write happens on this path; there is no `pending_refund` status. Outcomes are counted in the new
+`refund_total{result}` metric.
+
+**Settlement** — the provider's `charge.refunded` webhook drives the actual transition in
+`PaymentRepo.recordRefundedPayment`, the mirror image of Decision 24's `recordSucceededPayment`, inside the
+same single transaction that records the `payments` row:
+
+1. `UPDATE reservations SET status = 'cancelled' WHERE id = (SELECT reservation_id FROM orders WHERE id = $1
+   AND status = 'paid') AND status = 'confirmed' RETURNING activity_id` — the order-status-aware guard, same
+   reasoning as Decision 24. 0 rows commits as a no-op: this is the double-refund idempotency path.
+2. `releaseConfirmedTicketStock` (in `reservation_repo.go`, next to its mirror `confirmTicketStock`):
+   `UPDATE ticket_stock SET confirmed_quantity = confirmed_quantity - 1 WHERE activity_id = $1 AND
+   confirmed_quantity > 0`. 0 rows → new sentinel `ErrConfirmedQuantityDrift`, the `confirmed_quantity`
+   analogue of `ErrActiveReservationsDrift`.
+3. `UPDATE orders SET status = 'refunded' WHERE id = $1 AND status = 'paid'`. 0 rows →
+   `ErrOrderAlreadyResolved`, rolling back the whole transaction (payments insert included) so the
+   provider's redelivery re-runs cleanly — same strategy as the succeeded branch.
+
+The reservation goes to `'cancelled'`, not a new status: cancellation frees
+`idx_reservations_user_activity_confirmed`, so the refunding user may buy this activity again. Only
+`confirmed_quantity` moves — a refund cancels the reservation rather than resurrecting
+`active_reservations`, so the freed unit immediately re-enters the `available_stock` arithmetic as sellable.
+
+### Rationale
+
+- **Same serialization point as Decision 24.** Every path that moves stock for a reservation must first win
+  that reservation's row. Two concurrent refund deliveries with *distinct* `provider_payment_id`s both pass
+  the payments INSERT, but only one wins `confirmed → cancelled`; the loser blocks on the row lock,
+  re-evaluates its guard, sees `'cancelled'`, and no-ops. Stock is released exactly once
+  (`TestConcurrentRefund_DistinctEvents_SameOrder_NoCorruption`, plus the same-event race
+  `TestConcurrentRecordWebhookEvent_SameRefundEvent` where idempotency is the payments INSERT itself).
+- **The refund branch's `ErrOrderAlreadyResolved` arm is defensive symmetry, not a live race.** In the
+  succeeded branch the arm is reachable because the `failed` branch writes `orders` *without* touching the
+  reservation row. From `'paid'` there is no such order-only writer: the sole transition out
+  (`paid → refunded`) must itself first win the reservation row, which the current holder owns until commit.
+  Keeping the arm anyway means a future order-only `'paid'` writer cannot silently strand a cancelled
+  reservation on a paid order.
+- **Zero new mechanisms.** Reuses Decision 23's idempotent event recording, Decision 24's
+  rollback-and-redeliver and guard shape, the existing drift-sentinel convention, and checkout's
+  provider-outside-tx layering. The only new SQL is the two mirrored UPDATEs.
+
+### Trade-offs
+
+- **No `pending_refund` intermediate state.** Initiation leaves no DB trace; 202 means "the provider was
+  asked", not "the money moved". If the provider accepts the refund but the webhook is lost, the order stays
+  `'paid'` and the owner can simply initiate again. A real PSP adapter that must distinguish
+  refund-requested from refund-settled (or enforce provider-side single-refund) would introduce that status
+  in its own change.
+- **All-or-nothing refunds.** The event's `amount_cents` is recorded on the `payments` row but not validated
+  against the order — the same no-amount-validation stance Decision 23 already took.
+- **`GetRefundableOrder` is nondeterministic under double-succeeded payments.** If checkout is called twice
+  (two intents) and both get paid, the second succeeded event records a payments row but no-ops the
+  transition (Decision 23), leaving two `status='succeeded'` rows; the LEFT JOIN then picks an arbitrary one
+  to refund. Order state and stock remain exactly correct either way — only *which charge* gets reversed is
+  undefined. Accepted in the mock-first world; a real double-charge needs provider-side reconciliation
+  regardless.
+- **Unbounded refund window.** Any paid order is refundable forever; refund deadlines/fees are product
+  policy, out of scope.
+
+### Outcome
+
+The last dead end in the order state machine is gone: `paid → refunded` exists and releases stock, proven
+end-to-end grabbable by another user with `total_tickets=1` (`TestE2E_RefundHappyPath`, which also replays
+the refund webhook after the second user reserves and asserts their reservation is untouched).
+`confirmed_quantity` decreases for the first time in the system's history; the `chk_ts_*` CHECK constraints
+remain the final net and this path cannot violate them (`confirmed_quantity > 0` guard). `OrderService` is
+the first service-layer consumer of `OrderRepo`; `MockProvider.Refund` graduated from stub to controllable
+implementation (`RefundErr`). Phase 1's user journey is closed end to end: register → reserve → checkout →
+pay → refund → someone else buys the seat.
