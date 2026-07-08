@@ -144,6 +144,28 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 	return id, nil
 }
 
+// confirmTicketStock moves one unit of stock from active_reservations to
+// confirmed_quantity for activityID, inside the caller's transaction. Shared
+// by ConfirmReservation and PaymentRepo.RecordWebhookEvent's succeeded path.
+func confirmTicketStock(ctx context.Context, tx *sql.Tx, activityID int64) error {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE ticket_stock
+		SET confirmed_quantity  = confirmed_quantity + 1,
+		    active_reservations = active_reservations - 1
+		WHERE activity_id = $1
+		  AND confirmed_quantity  < total_quantity
+		  AND active_reservations > 0
+	`, activityID)
+	if err != nil {
+		return err
+	}
+	rows, _ := res.RowsAffected()
+	if rows == 0 {
+		return appErr.ErrActiveReservationsDrift
+	}
+	return nil
+}
+
 func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.ConfirmReservation",
 		trace.WithSpanKind(trace.SpanKindClient),
@@ -212,26 +234,10 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 	}
 
 	// ticket_stock：confirmed +1 / active -1
-	res, err := tx.ExecContext(ctx, `
-		UPDATE ticket_stock
-		SET confirmed_quantity  = confirmed_quantity + 1,
-		    active_reservations = active_reservations - 1
-		WHERE activity_id = $1
-		  AND confirmed_quantity  < total_quantity
-		  AND active_reservations > 0
-	`, activityID)
-
-	if err != nil {
+	if err := confirmTicketStock(ctx, tx, activityID); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return err
-	}
-
-	rows, _ := res.RowsAffected()
-	if rows == 0 {
-		span.RecordError(appErr.ErrActiveReservationsDrift)
-		span.SetStatus(codes.Error, appErr.ErrActiveReservationsDrift.Error())
-		return appErr.ErrActiveReservationsDrift
 	}
 
 	// create order — amount_cents/currency snapshot the activity's price at
@@ -279,7 +285,12 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 	}
 	defer tx.Rollback()
 
-	//Pick expired active rows (lock them), update them to expired, and return grouped counts per activity
+	//Pick expired active rows (lock them), update them to expired, cascade the
+	//expiry to any pending_payment order riding on them (payment-timeout
+	//release, see docs/decisions.md Decision 24), and return grouped counts
+	//per activity. orders_expired is intentionally unreferenced by the final
+	//SELECT — Postgres still executes a data-modifying CTE to completion for
+	//its side effect even when nothing reads its output.
 	rows, err := tx.QueryContext(ctx, `
 		WITH picked AS (
 			SELECT id, activity_id
@@ -295,7 +306,15 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 			SET status = 'expired'
 			FROM picked p
 			WHERE r.id = p.id
-			RETURNING p.activity_id
+			RETURNING p.activity_id, r.id AS reservation_id
+		),
+		orders_expired AS (
+			UPDATE orders o
+			SET status = 'expired'
+			FROM updated u
+			WHERE o.reservation_id = u.reservation_id
+			  AND o.status = 'pending_payment'
+			RETURNING o.id
 		)
 		SELECT activity_id, COUNT(*) AS cnt
 		FROM updated

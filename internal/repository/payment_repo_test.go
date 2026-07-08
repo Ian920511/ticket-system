@@ -4,12 +4,15 @@ package repository_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/repository"
 )
 
@@ -69,6 +72,146 @@ func TestRecordWebhookEvent_Basic(t *testing.T) {
 	testDB.QueryRow("SELECT COUNT(*) FROM payments WHERE provider_payment_id = $1", "pi_test_1").Scan(&paymentCount)
 	if paymentCount != 1 {
 		t.Errorf("expected exactly 1 payments row, got %d", paymentCount)
+	}
+
+	var reservationStatus string
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", orderID).Scan(&reservationStatus)
+	if reservationStatus != "confirmed" {
+		t.Errorf("expected reservation status confirmed, got %q", reservationStatus)
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty != 1 || activeRes != 0 {
+		t.Errorf("expected confirmed_quantity=1 active_reservations=0, got %d/%d", confirmedQty, activeRes)
+	}
+}
+
+// TestRecordWebhookEvent_PaymentFailedDoesNotTouchReservationOrStock verifies
+// a failed payment leaves the reservation and stock exactly as checkout left
+// them — only the order transitions.
+func TestRecordWebhookEvent_PaymentFailedDoesNotTouchReservationOrStock(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID := checkoutOrder(t, activityID, userID)
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	_, transitioned, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_failed",
+		AmountCents: 150000, PaymentStatus: repository.PaymentStatusFailed,
+	})
+	if err != nil {
+		t.Fatalf("RecordWebhookEvent: %v", err)
+	}
+	if !transitioned {
+		t.Error("expected transitioned=true")
+	}
+
+	var orderStatus, reservationStatus string
+	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", orderID).Scan(&orderStatus)
+	if orderStatus != "payment_failed" {
+		t.Errorf("expected order status payment_failed, got %q", orderStatus)
+	}
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", orderID).Scan(&reservationStatus)
+	if reservationStatus != "active" {
+		t.Errorf("expected reservation to stay active, got %q", reservationStatus)
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty != 0 || activeRes != 1 {
+		t.Errorf("expected confirmed_quantity=0 active_reservations=1 (unchanged), got %d/%d", confirmedQty, activeRes)
+	}
+}
+
+// TestRecordWebhookEvent_SucceededAfterExpired_Blocked is the illegal-transition
+// acceptance criterion: once an order is expired, a succeeded event must not
+// move it to paid — the WHERE guard blocks it, not application logic.
+func TestRecordWebhookEvent_SucceededAfterExpired_Blocked(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID := checkoutOrder(t, activityID, userID)
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	if _, err := testDB.Exec("UPDATE orders SET status = 'expired' WHERE id = $1", orderID); err != nil {
+		t.Fatalf("seed expired order: %v", err)
+	}
+
+	_, transitioned, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_late_succeed",
+		AmountCents: 150000, PaymentStatus: repository.PaymentStatusSucceeded,
+	})
+	if err != nil {
+		t.Fatalf("RecordWebhookEvent: %v", err)
+	}
+	if transitioned {
+		t.Error("expected transitioned=false — order already expired")
+	}
+
+	var orderStatus, reservationStatus string
+	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", orderID).Scan(&orderStatus)
+	if orderStatus != "expired" {
+		t.Errorf("expected order to stay expired, got %q", orderStatus)
+	}
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", orderID).Scan(&reservationStatus)
+	if reservationStatus != "active" {
+		t.Errorf("expected reservation untouched (still active), got %q", reservationStatus)
+	}
+}
+
+// TestRecordWebhookEvent_SucceededAfterFailed_DoesNotConfirmReservation covers
+// the most common real-world payment retry flow: a decline followed by a
+// successful retry on the same still-active reservation. The second event
+// must not confirm the reservation or consume stock, since the order can
+// never reach paid once payment_failed has landed. See Decision 24.
+func TestRecordWebhookEvent_SucceededAfterFailed_DoesNotConfirmReservation(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID := checkoutOrder(t, activityID, userID)
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	_, transitioned1, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_decline",
+		AmountCents: 150000, PaymentStatus: repository.PaymentStatusFailed,
+	})
+	if err != nil {
+		t.Fatalf("RecordWebhookEvent (failed): %v", err)
+	}
+	if !transitioned1 {
+		t.Fatal("expected first event to transition order to payment_failed")
+	}
+
+	_, transitioned2, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_retry_succeed",
+		AmountCents: 150000, PaymentStatus: repository.PaymentStatusSucceeded,
+	})
+	if err != nil {
+		t.Fatalf("RecordWebhookEvent (succeeded retry): %v", err)
+	}
+	if transitioned2 {
+		t.Error("expected transitioned=false — order already payment_failed, not pending_payment")
+	}
+
+	var orderStatus, reservationStatus string
+	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", orderID).Scan(&orderStatus)
+	if orderStatus != "payment_failed" {
+		t.Errorf("expected order to stay payment_failed, got %q", orderStatus)
+	}
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", orderID).Scan(&reservationStatus)
+	if reservationStatus != "active" {
+		t.Errorf("expected reservation to stay active (not wrongly confirmed), got %q", reservationStatus)
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty != 0 || activeRes != 1 {
+		t.Errorf("expected stock untouched (confirmed_quantity=0 active_reservations=1), got %d/%d", confirmedQty, activeRes)
 	}
 }
 
@@ -210,5 +353,194 @@ func TestConcurrentRecordWebhookEvent_SameEvent(t *testing.T) {
 	testDB.QueryRow("SELECT COUNT(*) FROM payments WHERE provider_payment_id = $1", "pi_test_concurrent").Scan(&count)
 	if count != 1 {
 		t.Errorf("expected exactly 1 payments row, got %d", count)
+	}
+}
+
+// TestConcurrentExpireAndWebhookSucceeded_NoCorruption is the core R-12
+// acceptance test: races the batch expiration worker against a payment
+// succeeding at the same moment, on the same reservation. Proves the
+// forbidden state (order paid while its stock was already released, or vice
+// versa) is structurally impossible, not just unlikely. See Decision 24.
+func TestConcurrentExpireAndWebhookSucceeded_NoCorruption(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	resRepo := newRepo()
+	payRepo := newPaymentRepo()
+	ctx := context.Background()
+
+	resID, err := resRepo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	checkout, err := resRepo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
+	if err != nil {
+		t.Fatalf("Checkout: %v", err)
+	}
+	orderID := checkout.OrderID
+
+	// Force the payment window to already have lapsed, so the reservation is
+	// immediately eligible for ExpireReservationsBatch, while the webhook side
+	// races to confirm it via the still-pending_payment order.
+	if _, err := testDB.Exec("UPDATE reservations SET expires_at = now() - interval '1 second' WHERE id = $1", resID); err != nil {
+		t.Fatalf("force expiry: %v", err)
+	}
+
+	const goroutinesPerSide = 10
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+
+	for i := 0; i < goroutinesPerSide; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, err := resRepo.ExpireReservationsBatch(ctx, 1); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}()
+		go func(i int) {
+			defer wg.Done()
+			_, _, err := payRepo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+				OrderID:           orderID,
+				Provider:          "mock",
+				ProviderPaymentID: fmt.Sprintf("pi_race_%d", i),
+				AmountCents:       150000,
+				PaymentStatus:     repository.PaymentStatusSucceeded,
+			})
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		t.Errorf("call %d: unexpected error: %v", i, err)
+	}
+
+	var reservationStatus, orderStatus string
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = $1", resID).Scan(&reservationStatus)
+	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", orderID).Scan(&orderStatus)
+
+	if reservationStatus != "confirmed" && reservationStatus != "expired" {
+		t.Fatalf("reservation must reach a terminal state, got %q", reservationStatus)
+	}
+	if orderStatus != "paid" && orderStatus != "expired" {
+		t.Fatalf("order must reach a terminal state, got %q", orderStatus)
+	}
+
+	// The forbidden state: the two must always agree on who won.
+	if reservationStatus == "confirmed" && orderStatus != "paid" {
+		t.Errorf("CORRUPTION: reservation confirmed but order is %q, not paid", orderStatus)
+	}
+	if reservationStatus == "expired" && orderStatus != "expired" {
+		t.Errorf("CORRUPTION: reservation expired but order is %q, not expired", orderStatus)
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty+activeRes > 10 {
+		t.Errorf("stock invariant violated: confirmed=%d active=%d total=10", confirmedQty, activeRes)
+	}
+	switch reservationStatus {
+	case "confirmed":
+		if confirmedQty != 1 || activeRes != 0 {
+			t.Errorf("expected confirmed_quantity=1 active_reservations=0 for the paid outcome, got %d/%d", confirmedQty, activeRes)
+		}
+	case "expired":
+		if confirmedQty != 0 || activeRes != 0 {
+			t.Errorf("expected confirmed_quantity=0 active_reservations=0 for the expired outcome, got %d/%d", confirmedQty, activeRes)
+		}
+	}
+}
+
+// TestConcurrentFailedAndSucceeded_SameOrder_NoCorruption races a failed and a
+// succeeded webhook event for the same order (distinct payment attempts).
+// Exactly one of paid/payment_failed must win, and the reservation/stock must
+// be consistent with whichever did. Exercises the ErrOrderAlreadyResolved
+// rollback path under real concurrency. See Decision 24.
+func TestConcurrentFailedAndSucceeded_SameOrder_NoCorruption(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID := checkoutOrder(t, activityID, userID)
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	const goroutinesPerSide = 10
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+
+	// ErrOrderAlreadyResolved is an expected outcome here, not corruption: it's
+	// the defense-in-depth rollback firing when a succeeded and a failed
+	// attempt both pass their own precondition read before either commits
+	// (Decision 24). In production this maps to a 500 and the provider
+	// redelivers; the redelivery then cleanly no-ops. Any other error is not
+	// expected.
+	for i := 0; i < goroutinesPerSide; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			_, _, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+				OrderID: orderID, Provider: "mock", ProviderPaymentID: fmt.Sprintf("pi_fail_%d", i),
+				AmountCents: 150000, PaymentStatus: repository.PaymentStatusFailed,
+			})
+			if err != nil && !errors.Is(err, appErr.ErrOrderAlreadyResolved) {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}(i)
+		go func(i int) {
+			defer wg.Done()
+			_, _, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+				OrderID: orderID, Provider: "mock", ProviderPaymentID: fmt.Sprintf("pi_succeed_%d", i),
+				AmountCents: 150000, PaymentStatus: repository.PaymentStatusSucceeded,
+			})
+			if err != nil && !errors.Is(err, appErr.ErrOrderAlreadyResolved) {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		t.Errorf("call %d: unexpected error: %v", i, err)
+	}
+
+	var orderStatus, reservationStatus string
+	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", orderID).Scan(&orderStatus)
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", orderID).Scan(&reservationStatus)
+
+	if orderStatus != "paid" && orderStatus != "payment_failed" {
+		t.Fatalf("order must land on paid or payment_failed, got %q", orderStatus)
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+
+	switch orderStatus {
+	case "paid":
+		if reservationStatus != "confirmed" {
+			t.Errorf("CORRUPTION: order paid but reservation is %q, not confirmed", reservationStatus)
+		}
+		if confirmedQty != 1 || activeRes != 0 {
+			t.Errorf("expected confirmed_quantity=1 active_reservations=0, got %d/%d", confirmedQty, activeRes)
+		}
+	case "payment_failed":
+		if reservationStatus != "active" {
+			t.Errorf("CORRUPTION: order payment_failed but reservation is %q, not active", reservationStatus)
+		}
+		if confirmedQty != 0 || activeRes != 1 {
+			t.Errorf("expected confirmed_quantity=0 active_reservations=1 (untouched), got %d/%d", confirmedQty, activeRes)
+		}
 	}
 }

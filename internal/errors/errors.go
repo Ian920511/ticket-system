@@ -27,4 +27,5 @@ var (
 
 	ErrPaymentProviderUnavailable = errors.New("payment provider unavailable")
 	ErrIdempotencyKeyConflict     = errors.New("idempotency key already used for a different order")
+	ErrOrderAlreadyResolved       = errors.New("order already resolved by a concurrent event")
 )

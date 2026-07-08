@@ -1370,3 +1370,177 @@ consumer of the `internal/payment` port introduced in Decision 22. `MockProvider
 stub to a real, tested HMAC implementation. Every order-status transition in the system now flows through
 one of two idempotent, DB-constraint-backed paths (the R-10 checkout upsert, or this webhook's
 insert-then-conditional-update) — R-12 and R-13 build directly on both.
+
+---
+
+## Decision 24: Order State Machine — Webhook-Driven Stock Confirmation and Timeout Expiry, Serialized by Reservation-Row Ownership
+
+### Context
+
+Decision 23 named its own gap explicitly: a webhook could mark an order `paid` while the reservation
+underneath it was still `active`, exposed to `ExpireReservationsBatch` for the entire remainder of the
+payment window. R-12's own roadmap text commits to closing this by moving `ConfirmReservation`'s
+stock-confirming logic to be webhook-driven, and by teaching the existing SKIP LOCKED batch worker about
+`orders` — explicitly without a new worker. The required state machine is `pending_payment → paid |
+payment_failed | expired`, and `paid → refunded` (already implemented by Decision 23's `orderTransitions`
+map, untouched here — R-13's job).
+
+### Problem
+
+Two transactions can legitimately race on the same reservation/order/stock triple: the batch worker's
+timeout sweep (`ExpireReservationsBatch`) and the webhook's payment-succeeded confirmation
+(`RecordWebhookEvent`). Sequencing them naively risks either a deadlock or the specific corruption this
+decision's acceptance criterion names: a reservation that ends up `expired` (stock released) while its order
+ends up `paid`, or the reverse (stock consumed for an order that never reaches `paid`).
+
+A second, more common race surfaced during design, not testing: a payment can legitimately fail and be
+retried. `reservation_service.go`'s `Checkout` calls `paymentProvider.CreatePayment` unconditionally on every
+call — including idempotent repeats — with a comment stating outright that "the client can safely retry
+checkout." Since `payment_failed` (correctly, per R-12's scope) never touches `reservations`, a declined
+card followed by a successful retry on the same still-`active` reservation produces two webhook events for
+one order: `failed` then `succeeded`. A reservation-confirm guard keyed only on `reservations.status='active'`
+would happily confirm the reservation and consume stock on the second event, then discover — too late — that
+the order is `payment_failed`, not `pending_payment`. That strands consumed stock on an order that can never
+reach `paid`, which is worse than the accepted cancel-mid-checkout gap (Decision 22): that gap at least
+releases the stock eventually; this one wouldn't.
+
+### Decision
+
+**`ExpireReservationsBatch`** gains a third CTE arm. `updated` (the existing reservations→`expired` update)
+now also returns the reservation id; a new `orders_expired` arm updates any `orders` row still
+`pending_payment` whose `reservation_id` matches one just expired:
+
+```sql
+WITH picked AS (
+    SELECT id, activity_id FROM reservations
+    WHERE status = 'active' AND expires_at <= now()
+    ORDER BY expires_at FOR UPDATE SKIP LOCKED LIMIT $1
+),
+updated AS (
+    UPDATE reservations r SET status = 'expired'
+    FROM picked p WHERE r.id = p.id
+    RETURNING p.activity_id, r.id AS reservation_id
+),
+orders_expired AS (
+    UPDATE orders o SET status = 'expired'
+    FROM updated u
+    WHERE o.reservation_id = u.reservation_id AND o.status = 'pending_payment'
+    RETURNING o.id
+)
+SELECT activity_id, COUNT(*) AS cnt FROM updated GROUP BY activity_id
+```
+
+`orders_expired` is never read by the final `SELECT` — Postgres still executes a data-modifying CTE to
+completion for its side effect regardless. The pre-existing per-activity `ticket_stock` decrement (a
+separate statement, same transaction) is unconditional on every expired reservation, not just ones with an
+order — most expired reservations never reached checkout at all.
+
+**`RecordWebhookEvent`**'s `succeeded` branch, extracted into `recordSucceededPayment`, replaces the old
+order-only UPDATE with:
+
+```sql
+UPDATE reservations
+SET status = 'confirmed'
+WHERE id = (SELECT reservation_id FROM orders WHERE id = $1 AND status = 'pending_payment')
+  AND status = 'active'
+RETURNING activity_id
+```
+
+— a non-locking scalar subquery, since `reservation_id` is immutable once an order is created and safe to
+read without a lock. Only if this returns a row does the transaction proceed to `confirmTicketStock`
+(extracted from `ConfirmReservation`'s identical existing block: `confirmed_quantity+1`/`active_reservations-1`,
+guarded, `ErrActiveReservationsDrift` on 0 rows) and then `UPDATE orders SET status = 'paid' WHERE id = $1 AND
+status = 'pending_payment'`. `sql.ErrNoRows` on the reservation UPDATE is a deliberate no-op — commit with
+`transitioned=false`, touching neither stock nor `orders` — covering three causes alike: the batch worker
+already expired it, the user cancelled mid-checkout (Decision 22), or an earlier payment attempt on this
+same order already resolved it. `failed`/`refunded` events are untouched: a single guarded `UPDATE orders`,
+exactly as Decision 23 left them.
+
+**Why this can't produce the corrupted state.** Every transaction that transitions a reservation together
+with its `ticket_stock`/`orders` rows — `ConfirmReservation`, `Checkout`, `CancelReservation`,
+`ExpireReservationsBatch`, and now `recordSucceededPayment` — acquires the lock on that reservation's row
+*before* touching its `ticket_stock` or `orders` row, with no exception anywhere in the codebase.
+`ExpireReservationsBatch` acquires it via `FOR UPDATE SKIP LOCKED` — it never blocks: it either gets the row,
+or excludes it from this call's batch entirely, to be picked up next tick. `recordSucceededPayment` acquires
+it via a normal guarded `UPDATE` — it blocks if contended, but only on this one row, holding nothing else at
+that point. Because of this, the two transactions can never simultaneously be "past the reservation gate"
+for the same row: whichever wins commits its own reservation+stock+order transition as one atomic unit
+before the other can observe or act on that row at all, and the loser's own reservation UPDATE deterministically
+matches 0 rows (immediately, if it lost outright, or after unblocking post-commit and re-evaluating its WHERE
+clause). Both sides treat 0 rows as "stop, touch nothing else" — so `ticket_stock`/`orders` are only ever
+mutated by the winner. This was verified by hand-tracing both interleavings (batch-first, webhook-first) for
+both a single contended reservation and the cross-reservation case on a shared `ticket_stock` row, not
+assumed.
+
+One easy-to-misstate detail: the two transactions do **not** use an identical relative order of `orders` vs.
+`ticket_stock`. `ExpireReservationsBatch`'s order is reservations→orders (via the CTE dependency: `orders_expired`
+reads from `updated`, so it necessarily executes after) →ticket_stock (the separate Go-level statement,
+still the same transaction). `recordSucceededPayment`'s order is reservations→ticket_stock→orders. This
+difference does not matter: the invariant that prevents deadlock is "reservation locked first, no
+exceptions," not "identical order of the other two tables everywhere." A cross-transaction cycle would
+require both transactions to simultaneously hold one contended resource while blocking on another — since
+`ExpireReservationsBatch` never blocks on a reservation (SKIP LOCKED), and two different (reservation, order)
+pairs never contend on the same `orders` row, no such cycle can form.
+
+**Deliberately no `expires_at > now()` check** in `recordSucceededPayment`'s reservation guard. `expires_at`
+is a proxy for "has the batch worker swept this yet" — the authoritative signal is `status` itself.
+Re-checking wall-clock time at webhook-processing time would let webhook delivery latency reject a
+genuinely successful payment purely because delivery lagged past the payment window — exactly the
+"charged, no ticket" outcome this feature exists to prevent.
+
+**The payment-retry flaw's fix.** If `recordSucceededPayment`'s reservation-confirm and stock steps both
+succeed, but the final `UPDATE orders SET status='paid' WHERE status='pending_payment'` matches 0 rows (the
+order left `pending_payment` in the narrow window between the subquery's read and this statement — e.g. a
+concurrent `failed` event for a different payment attempt on the same order won first), that is treated as a
+hard error (new sentinel `ErrOrderAlreadyResolved`), not a silent no-op: the deferred `tx.Rollback()` then
+undoes the reservation-confirm and stock adjustment made earlier in the same transaction. This is a
+deliberate deviation from the `failed`/`refunded` branches' "0 rows = safe to commit anyway" pattern — that
+pattern is only safe there because those branches never mutate anything else first. A rolled-back attempt
+(including its `payments` insert) is indistinguishable from a fresh delivery on retry, and the retry's own
+subquery precondition then correctly excludes it.
+
+### Rationale
+
+This is a structural guarantee, verified by exhaustively enumerating both interleavings, not a statistical
+one — consistent with the project's "correctness beats premature optimization" invariant. It reuses the
+exact idioms already established in this codebase (SKIP LOCKED for the batch worker, conditional UPDATE with
+0-rows-is-success for idempotency) rather than inventing new concurrency machinery. The order-aware
+reservation guard is a one-subquery addition, not a new table or lock type.
+
+Extracting `confirmTicketStock` (shared by `ConfirmReservation` and `recordSucceededPayment`) removes the
+one piece of SQL that was genuinely byte-for-byte duplicated; the surrounding reservation-transition
+statements, error classification, and order-mutation logic were left separate in each caller, since unifying
+them would need enough parameters/branches to make the result harder to read than the duplication it
+removes.
+
+### Trade-offs
+
+- **Cancel-mid-checkout (Decision 22) is unchanged, and the new guard makes it strictly safer, not worse.** A
+  cancelled reservation's order still sits at `pending_payment` forever — nothing transitions it away. But
+  where before a late webhook's order-only guard could have wrongly marked such an order `paid`, the new
+  order-aware reservation guard now actively prevents that: the reservation is `cancelled`, not `active`, so
+  the subquery-guarded UPDATE matches 0 rows and the order is left untouched.
+- **`payment_failed` does not proactively release stock.** The reservation stays `active` until its normal
+  TTL lapses and the batch worker reclaims it — deliberate, per R-12's "no new worker" constraint. A
+  known-failed payment still occupies stock for up to the remaining payment window.
+- **Legacy `'created'` orders are entirely outside this state machine.** `ConfirmReservation`'s direct-confirm
+  path (still reachable, untouched by R-12 — no API contract change was requested) still mints fresh
+  `status='created'` orders on every call, and R-12 defines no transition into or out of `'created'`.
+  Decision 21's completion note proposed backfilling these to `'paid'` during R-09's migrate step; that
+  backfill was never implemented. Noted here as a stale, unexecuted suggestion — not a decision made or
+  reopened by R-12.
+- **The narrow concurrent `failed`-vs-`succeeded` race on one order is closed by rollback-and-redeliver, not
+  by preventing the race from occurring.** Acceptable under the same standard Decision 23 already applied:
+  "no illegal state," not "no retry ever needed."
+- Decision 23's own trade-offs (no amount-mismatch validation, out-of-order events dropped rather than
+  queued) are unchanged and still apply.
+
+### Outcome
+
+`ConfirmReservation`'s stock-confirming logic now has two callers, sharing `confirmTicketStock`.
+`ExpireReservationsBatch`'s signature (`(int64, error)`) is unchanged; its side effects gained one guarded
+CTE arm, so `CleanupService` and its `cleanupRepository` interface needed no changes. `PaymentHandler.Webhook`
+needed no changes either — its existing `err != nil → 500` handling already covers the new rollback path,
+and a payment provider's standard webhook retry behavior is exactly what makes that rollback safe. R-13
+(refund) can now rely on `orders.status='paid'` actually meaning the reservation is `confirmed` and stock is
+consumed — that pairing is a real, enforced invariant, not just a hopeful convention.

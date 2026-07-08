@@ -527,6 +527,51 @@ func TestExpireReservationsBatch_NothingToExpire(t *testing.T) {
 	}
 }
 
+// TestExpireReservationsBatch_AlsoExpiresOrder is the R-12 payment-timeout
+// acceptance criterion: a reservation with a pending_payment order (from
+// Checkout) that lapses must have that order marked expired in the same
+// transaction — no new worker, the existing batch cascades to orders too.
+func TestExpireReservationsBatch_AlsoExpiresOrder(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	checkout, err := repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
+	if err != nil {
+		t.Fatalf("Checkout: %v", err)
+	}
+
+	if _, err := testDB.Exec("UPDATE reservations SET expires_at = now() - interval '1 second' WHERE id = $1", resID); err != nil {
+		t.Fatalf("force expiry: %v", err)
+	}
+
+	n, err := repo.ExpireReservationsBatch(ctx, 100)
+	if err != nil {
+		t.Fatalf("ExpireReservationsBatch: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("expected 1 expired, got %d", n)
+	}
+
+	var reservationStatus string
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = $1", resID).Scan(&reservationStatus)
+	if reservationStatus != "expired" {
+		t.Errorf("expected reservation expired, got %q", reservationStatus)
+	}
+
+	var orderStatus string
+	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", checkout.OrderID).Scan(&orderStatus)
+	if orderStatus != "expired" {
+		t.Errorf("expected order expired, got %q", orderStatus)
+	}
+}
+
 // ── Concurrency / Oversell Protection ────────────────────────────────────────
 
 // TestConcurrentCreateReservation_NoOverselling is the primary correctness test.

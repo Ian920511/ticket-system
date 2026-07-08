@@ -121,6 +121,10 @@ func (r *PaymentRepo) RecordWebhookEvent(ctx context.Context, event WebhookEvent
 		return false, false, nil
 	}
 
+	if event.PaymentStatus == PaymentStatusSucceeded {
+		return recordSucceededPayment(ctx, tx, span, event.OrderID)
+	}
+
 	res2, err := tx.ExecContext(ctx,
 		`UPDATE orders SET status = $2 WHERE id = $1 AND status = $3`,
 		event.OrderID, transition.newStatus, transition.guardStatus,
@@ -138,4 +142,77 @@ func (r *PaymentRepo) RecordWebhookEvent(ctx context.Context, event WebhookEvent
 		return true, false, err
 	}
 	return true, rows == 1, nil
+}
+
+// recordSucceededPayment confirms the reservation tied to orderID and moves
+// its stock from active to confirmed, then marks the order paid — all in the
+// caller's transaction. See docs/decisions.md Decision 24 for why the
+// reservation guard is order-status-aware (not just reservation-status) and
+// why a post-confirm loss of the orders guard must roll back the whole
+// transaction instead of silently no-op'ing like the failed/refunded branch.
+func recordSucceededPayment(ctx context.Context, tx *sql.Tx, span trace.Span, orderID int64) (recorded bool, transitioned bool, err error) {
+	var activityID int64
+	err = tx.QueryRowContext(ctx, `
+		UPDATE reservations
+		SET status = 'confirmed'
+		WHERE id = (SELECT reservation_id FROM orders WHERE id = $1 AND status = 'pending_payment')
+		  AND status = 'active'
+		RETURNING activity_id
+	`, orderID).Scan(&activityID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			// Lost the race, or the order already left pending_payment: the
+			// batch worker already expired it, the user cancelled mid-checkout
+			// (known gap, Decision 22), or an earlier payment attempt on this
+			// order already resolved it (Decision 24 — e.g. a decline
+			// followed by a successful retry). Only a successful
+			// reservation-confirm authorizes touching ticket_stock or orders,
+			// so this is a deliberate no-op, not an error.
+			if cerr := tx.Commit(); cerr != nil {
+				span.RecordError(cerr)
+				span.SetStatus(codes.Error, cerr.Error())
+				return true, false, cerr
+			}
+			return true, false, nil
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+
+	if err := confirmTicketStock(ctx, tx, activityID); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE orders SET status = 'paid' WHERE id = $1 AND status = 'pending_payment'`,
+		orderID,
+	)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+	if rows, _ := res.RowsAffected(); rows == 0 {
+		// The order left pending_payment between the precondition read above
+		// and here (a concurrent event on a different payment attempt for
+		// this same order won first). Roll back the reservation-confirm and
+		// stock adjustment already made in this transaction rather than
+		// strand a confirmed reservation on an order that can never reach
+		// paid — the redelivered event will retry cleanly, since the
+		// precondition subquery above will then correctly exclude it.
+		err = fmt.Errorf("%w: order %d", appErr.ErrOrderAlreadyResolved, orderID)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+	return true, true, nil
 }

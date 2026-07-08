@@ -507,6 +507,28 @@ func TestE2E_PaymentWebhookMarksOrderPaid(t *testing.T) {
 	if status != "paid" {
 		t.Errorf("expected order status paid, got %q", status)
 	}
+
+	// R-12: the webhook must also confirm the reservation and move stock
+	// from active to confirmed — not just flip the order's own status.
+	var reservationStatus string
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", checkout.OrderID,
+	).Scan(&reservationStatus); err != nil {
+		t.Fatalf("query reservation status: %v", err)
+	}
+	if reservationStatus != "confirmed" {
+		t.Errorf("expected reservation status confirmed, got %q", reservationStatus)
+	}
+
+	var confirmedQty, activeRes int
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID,
+	).Scan(&confirmedQty, &activeRes); err != nil {
+		t.Fatalf("query ticket_stock: %v", err)
+	}
+	if confirmedQty != 1 || activeRes != 0 {
+		t.Errorf("expected confirmed_quantity=1 active_reservations=0, got %d/%d", confirmedQty, activeRes)
+	}
 }
 
 // TestE2E_SoldOut verifies that when an activity has only 1 ticket and 2 users
