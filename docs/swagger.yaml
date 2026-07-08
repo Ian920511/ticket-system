@@ -526,6 +526,57 @@ paths:
       summary: List orders
       tags:
       - orders
+  /orders/{id}/refund:
+    post:
+      description: Initiates a refund for a paid order. The order/reservation/stock
+        transition happens asynchronously when the provider's refund webhook is delivered.
+      parameters:
+      - description: Order ID
+        example: 1
+        in: path
+        name: id
+        required: true
+        type: integer
+      responses:
+        "202":
+          description: Accepted — refund initiated with the payment provider
+        "400":
+          description: Invalid order id
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Order belongs to a different user
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Order not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "408":
+          description: Request timed out
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "409":
+          description: Order not refundable
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "502":
+          description: Payment provider unavailable
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Refund order
+      tags:
+      - orders
   /payments/webhook:
     post:
       consumes:

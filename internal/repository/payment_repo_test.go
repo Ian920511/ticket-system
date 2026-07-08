@@ -37,6 +37,27 @@ func checkoutOrder(t *testing.T, activityID int64, userID uuid.UUID) int64 {
 	return result.OrderID
 }
 
+// paidOrder is a small helper: reserve + checkout + deliver a succeeded
+// webhook for a user, returning the resulting order ID already in 'paid'
+// state (reservation confirmed, stock moved to confirmed_quantity).
+func paidOrder(t *testing.T, activityID int64, userID uuid.UUID) int64 {
+	t.Helper()
+	ctx := context.Background()
+	orderID := checkoutOrder(t, activityID, userID)
+	payRepo := newPaymentRepo()
+	_, transitioned, err := payRepo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: fmt.Sprintf("pi_paid_%d", orderID),
+		AmountCents: 150000, PaymentStatus: repository.PaymentStatusSucceeded,
+	})
+	if err != nil {
+		t.Fatalf("RecordWebhookEvent (succeeded): %v", err)
+	}
+	if !transitioned {
+		t.Fatalf("expected order %d to transition to paid", orderID)
+	}
+	return orderID
+}
+
 func TestRecordWebhookEvent_Basic(t *testing.T) {
 	truncateAll(t)
 	activityID := insertActivity(t, 10)
@@ -303,6 +324,105 @@ func TestRecordWebhookEvent_OutOfOrderRefund(t *testing.T) {
 	}
 }
 
+// TestRecordWebhookEvent_RefundHappyPath is the R-13 happy path: a refund
+// event arriving when the order genuinely is 'paid' cancels the reservation,
+// releases the confirmed stock, and refunds the order — all atomically.
+func TestRecordWebhookEvent_RefundHappyPath(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID := paidOrder(t, activityID, userID)
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	recorded, transitioned, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_refund_1",
+		AmountCents: 150000, PaymentStatus: repository.PaymentStatusRefunded,
+	})
+	if err != nil {
+		t.Fatalf("RecordWebhookEvent (refund): %v", err)
+	}
+	if !recorded {
+		t.Error("expected recorded=true for a fresh event")
+	}
+	if !transitioned {
+		t.Error("expected transitioned=true")
+	}
+
+	var orderStatus string
+	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", orderID).Scan(&orderStatus)
+	if orderStatus != "refunded" {
+		t.Errorf("expected order status refunded, got %q", orderStatus)
+	}
+
+	var reservationStatus string
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", orderID).Scan(&reservationStatus)
+	if reservationStatus != "cancelled" {
+		t.Errorf("expected reservation status cancelled, got %q", reservationStatus)
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty != 0 || activeRes != 0 {
+		t.Errorf("expected confirmed_quantity=0 active_reservations=0, got %d/%d", confirmedQty, activeRes)
+	}
+}
+
+// TestRecordWebhookEvent_DoubleRefund_DistinctEvents_NoOp verifies repeated
+// refunds are idempotent even when the second delivery uses a distinct
+// provider_payment_id (e.g. the client re-triggered the refund endpoint) —
+// the order-status guard, not literal event replay, is what protects
+// ticket_stock from being decremented twice.
+func TestRecordWebhookEvent_DoubleRefund_DistinctEvents_NoOp(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID := paidOrder(t, activityID, userID)
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	_, transitioned1, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_refund_first",
+		AmountCents: 150000, PaymentStatus: repository.PaymentStatusRefunded,
+	})
+	if err != nil {
+		t.Fatalf("first RecordWebhookEvent (refund): %v", err)
+	}
+	if !transitioned1 {
+		t.Fatal("expected first refund event to transition the order")
+	}
+
+	recorded2, transitioned2, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_refund_second",
+		AmountCents: 150000, PaymentStatus: repository.PaymentStatusRefunded,
+	})
+	if err != nil {
+		t.Fatalf("second RecordWebhookEvent (refund): %v", err)
+	}
+	if !recorded2 {
+		t.Error("expected recorded=true (this is a fresh provider_payment_id, not a literal replay)")
+	}
+	if transitioned2 {
+		t.Error("expected transitioned=false — order already refunded")
+	}
+
+	var orderStatus, reservationStatus string
+	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", orderID).Scan(&orderStatus)
+	if orderStatus != "refunded" {
+		t.Errorf("expected order to stay refunded, got %q", orderStatus)
+	}
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", orderID).Scan(&reservationStatus)
+	if reservationStatus != "cancelled" {
+		t.Errorf("expected reservation to stay cancelled, got %q", reservationStatus)
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty != 0 || activeRes != 0 {
+		t.Errorf("expected confirmed_quantity=0 active_reservations=0 (not double-decremented), got %d/%d", confirmedQty, activeRes)
+	}
+}
+
 // TestConcurrentRecordWebhookEvent_SameEvent is the R-11 acceptance
 // criterion: 100 concurrent deliveries of the same webhook event must result
 // in exactly 1 payments row and exactly 1 order transition.
@@ -353,6 +473,134 @@ func TestConcurrentRecordWebhookEvent_SameEvent(t *testing.T) {
 	testDB.QueryRow("SELECT COUNT(*) FROM payments WHERE provider_payment_id = $1", "pi_test_concurrent").Scan(&count)
 	if count != 1 {
 		t.Errorf("expected exactly 1 payments row, got %d", count)
+	}
+}
+
+// TestConcurrentRecordWebhookEvent_SameRefundEvent mirrors
+// TestConcurrentRecordWebhookEvent_SameEvent for the refund path: 100
+// concurrent deliveries of the identical refund event must result in
+// exactly 1 payments row and exactly 1 order transition.
+func TestConcurrentRecordWebhookEvent_SameRefundEvent(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID := paidOrder(t, activityID, userID)
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	event := repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_refund_concurrent",
+		AmountCents: 150000, PaymentStatus: repository.PaymentStatusRefunded,
+	}
+
+	const goroutines = 100
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var transitionedCount int
+	var errs []error
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, transitioned, err := repo.RecordWebhookEvent(ctx, event)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if transitioned {
+				transitionedCount++
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		t.Errorf("call %d: unexpected error: %v", i, err)
+	}
+	if transitionedCount != 1 {
+		t.Errorf("expected exactly 1 call to transition the order, got %d", transitionedCount)
+	}
+
+	var count int
+	testDB.QueryRow("SELECT COUNT(*) FROM payments WHERE provider_payment_id = $1", "pi_test_refund_concurrent").Scan(&count)
+	if count != 1 {
+		t.Errorf("expected exactly 1 payments row, got %d", count)
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty != 0 || activeRes != 0 {
+		t.Errorf("expected confirmed_quantity=0 active_reservations=0, got %d/%d", confirmedQty, activeRes)
+	}
+}
+
+// TestConcurrentRefund_DistinctEvents_SameOrder_NoCorruption races N
+// concurrent refund attempts, each with a distinct provider_payment_id (as
+// if a client hammered the refund-initiation endpoint), against the same
+// paid order. Exactly one must win; ticket_stock must never go negative or
+// be decremented twice. Unlike
+// TestConcurrentFailedAndSucceeded_SameOrder_NoCorruption, ErrOrderAlreadyResolved
+// is NOT expected here — every concurrent attempt is serialized at the
+// reservation-row lock before any of them could reach the final orders guard
+// (see recordRefundedPayment's doc comment), so any occurrence here is a
+// regression signal, not accepted noise.
+func TestConcurrentRefund_DistinctEvents_SameOrder_NoCorruption(t *testing.T) {
+	truncateAll(t)
+	activityID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID := paidOrder(t, activityID, userID)
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	const goroutines = 10
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var transitionedCount int
+	var errs []error
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, transitioned, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+				OrderID: orderID, Provider: "mock", ProviderPaymentID: fmt.Sprintf("pi_refund_race_%d", i),
+				AmountCents: 150000, PaymentStatus: repository.PaymentStatusRefunded,
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if transitioned {
+				transitionedCount++
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		t.Errorf("call %d: unexpected error (ErrOrderAlreadyResolved should be structurally unreachable here): %v", i, err)
+	}
+	if transitionedCount != 1 {
+		t.Errorf("expected exactly 1 call to transition the order, got %d", transitionedCount)
+	}
+
+	var orderStatus, reservationStatus string
+	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", orderID).Scan(&orderStatus)
+	if orderStatus != "refunded" {
+		t.Errorf("expected order status refunded, got %q", orderStatus)
+	}
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", orderID).Scan(&reservationStatus)
+	if reservationStatus != "cancelled" {
+		t.Errorf("expected reservation status cancelled, got %q", reservationStatus)
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty != 0 || activeRes != 0 {
+		t.Errorf("expected confirmed_quantity=0 active_reservations=0 (not decremented twice), got %d/%d", confirmedQty, activeRes)
 	}
 }
 

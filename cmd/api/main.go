@@ -196,6 +196,7 @@ func main() {
 		paymentProvider,
 		cfg.PaymentTTL,
 	)
+	orderService := service.NewOrderService(orderRepo, paymentProvider)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -218,7 +219,7 @@ func main() {
 	healthHandler := httpHandler.NewHealthHandler(db, &redisPingAdapter{rdb})
 	authHandler := httpHandler.NewAuthHandler(userRepo, cfg.JWTSecret, cfg.JWTExpiry, logger)
 	userHandler := httpHandler.NewUserHandler(userRepo, logger)
-	orderHandler := httpHandler.NewOrderHandler(orderRepo, logger)
+	orderHandler := httpHandler.NewOrderHandler(orderRepo, orderService, cfg.RequestTimeout, logger)
 	paymentHandler := httpHandler.NewPaymentHandler(paymentProvider, paymentRepo, "mock", logger)
 
 	// --- Rate limiter (applied per-route to /login and /register) ---
@@ -294,6 +295,7 @@ func main() {
 			r.Get("/reservations/{id}", reservationHandler.GetReservation)
 			r.Delete("/reservations/{id}", reservationHandler.CancelReservation)
 			r.Get("/orders", orderHandler.GetOrders)
+			r.Post("/orders/{id}/refund", orderHandler.Refund)
 		})
 
 		// Admin-only routes

@@ -142,6 +142,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 	activityRepo := repository.NewActivityRepo(testDB)
 	userRepo := repository.NewUserRepo(testDB)
 	paymentRepo := repository.NewPaymentRepo(testDB)
+	orderRepo := repository.NewOrderRepo(testDB)
 
 	paymentProvider := payment.NewMockProvider(e2ePaymentWebhookSecret)
 	reservationSvc := service.NewReservationService(
@@ -152,6 +153,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 		paymentProvider,
 		time.Minute,
 	)
+	orderSvc := service.NewOrderService(orderRepo, paymentProvider)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -161,6 +163,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 	authHandler := apphttp.NewAuthHandler(userRepo, e2eJWTSecret, e2eJWTExpiry, logger)
 	userHandler := apphttp.NewUserHandler(userRepo, logger)
 	paymentHandler := apphttp.NewPaymentHandler(paymentProvider, paymentRepo, "mock", logger)
+	orderHandler := apphttp.NewOrderHandler(orderRepo, orderSvc, 10*time.Second, logger)
 
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
@@ -183,6 +186,8 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 			r.Post("/reservations/{id}/checkout", reservationHandler.Checkout)
 			r.Get("/users/me", userHandler.GetMe)
+			r.Get("/orders", orderHandler.GetOrders)
+			r.Post("/orders/{id}/refund", orderHandler.Refund)
 		})
 
 		// Admin-only routes
@@ -528,6 +533,140 @@ func TestE2E_PaymentWebhookMarksOrderPaid(t *testing.T) {
 	}
 	if confirmedQty != 1 || activeRes != 0 {
 		t.Errorf("expected confirmed_quantity=1 active_reservations=0, got %d/%d", confirmedQty, activeRes)
+	}
+}
+
+// TestE2E_RefundHappyPath exercises the full refund flow: checkout → payment
+// succeeded webhook → POST /orders/{id}/refund → refund webhook, end to end
+// over HTTP. Asserts the released stock is actually grabbable by another
+// user (the roadmap's own literal R-13 acceptance criterion) and that
+// redelivering the refund webhook is idempotent.
+func TestE2E_RefundHappyPath(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	adminToken := srv.seedAdmin(t)
+	// total_tickets=1 deliberately: proves the refund releases the specific
+	// slot it consumed, not that there happened to be spare capacity.
+	activityID := srv.mustCreateActivity(t, "Refund Concert", 1, adminToken)
+
+	srv.mustRegister(t, "refund-user@e2e.test", "userpass123")
+	userToken := srv.mustLogin(t, "refund-user@e2e.test", "userpass123")
+
+	reservationID := srv.mustCreateReservation(t, activityID, userToken)
+
+	checkoutResp := srv.post(t, "/v1/reservations/"+reservationID+"/checkout", "", userToken)
+	if checkoutResp.StatusCode != http.StatusCreated {
+		checkoutResp.Body.Close()
+		t.Fatalf("checkout: expected 201, got %d", checkoutResp.StatusCode)
+	}
+	var checkout struct {
+		OrderID     int64 `json:"order_id"`
+		AmountCents int64 `json:"amount_cents"`
+	}
+	decodeBody(t, checkoutResp, &checkout)
+
+	sendWebhook := func(payload []byte) *http.Response {
+		t.Helper()
+		mac := hmac.New(sha256.New, []byte(e2ePaymentWebhookSecret))
+		mac.Write(payload)
+		signature := hex.EncodeToString(mac.Sum(nil))
+
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/payments/webhook", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("new webhook request: %v", err)
+		}
+		req.Header.Set("X-Webhook-Signature", signature)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST webhook: %v", err)
+		}
+		return resp
+	}
+
+	// Payment succeeds: order reaches paid, reservation confirmed, stock consumed.
+	succeededPayload := []byte(fmt.Sprintf(
+		`{"id":"evt_refund_e2e_paid","type":"payment_intent.succeeded","payment_id":"pi_refund_e2e_1","order_id":%d,"amount_cents":%d}`,
+		checkout.OrderID, checkout.AmountCents,
+	))
+	succeededResp := sendWebhook(succeededPayload)
+	defer succeededResp.Body.Close()
+	if succeededResp.StatusCode != http.StatusOK {
+		t.Fatalf("succeeded webhook: expected 200, got %d", succeededResp.StatusCode)
+	}
+
+	// Initiate the refund.
+	refundResp := srv.post(t, fmt.Sprintf("/v1/orders/%d/refund", checkout.OrderID), "", userToken)
+	defer refundResp.Body.Close()
+	if refundResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("refund: expected 202, got %d", refundResp.StatusCode)
+	}
+
+	// The provider's refund webhook arrives — a distinct payment_id from the
+	// original succeeded event, since provider_payment_id is UNIQUE.
+	refundedPayload := []byte(fmt.Sprintf(
+		`{"id":"evt_refund_e2e_refunded","type":"charge.refunded","payment_id":"re_refund_e2e_1","order_id":%d,"amount_cents":%d}`,
+		checkout.OrderID, checkout.AmountCents,
+	))
+	refundedResp := sendWebhook(refundedPayload)
+	defer refundedResp.Body.Close()
+	if refundedResp.StatusCode != http.StatusOK {
+		t.Fatalf("refund webhook: expected 200, got %d", refundedResp.StatusCode)
+	}
+
+	var orderStatus string
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT status FROM orders WHERE id = $1", checkout.OrderID,
+	).Scan(&orderStatus); err != nil {
+		t.Fatalf("query order status: %v", err)
+	}
+	if orderStatus != "refunded" {
+		t.Errorf("expected order status refunded, got %q", orderStatus)
+	}
+
+	var reservationStatus string
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT status FROM reservations WHERE id = (SELECT reservation_id FROM orders WHERE id = $1)", checkout.OrderID,
+	).Scan(&reservationStatus); err != nil {
+		t.Fatalf("query reservation status: %v", err)
+	}
+	if reservationStatus != "cancelled" {
+		t.Errorf("expected reservation status cancelled, got %q", reservationStatus)
+	}
+
+	var confirmedQty, activeRes int
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID,
+	).Scan(&confirmedQty, &activeRes); err != nil {
+		t.Fatalf("query ticket_stock: %v", err)
+	}
+	if confirmedQty != 0 || activeRes != 0 {
+		t.Errorf("expected confirmed_quantity=0 active_reservations=0, got %d/%d", confirmedQty, activeRes)
+	}
+
+	// R-13 acceptance criterion: the freed slot must be grabbable by another user.
+	srv.mustRegister(t, "second-user@e2e.test", "userpass123")
+	secondToken := srv.mustLogin(t, "second-user@e2e.test", "userpass123")
+	secondReserveResp := srv.post(t, "/v1/reservations", fmt.Sprintf(`{"activity_id":%d}`, activityID), secondToken)
+	defer secondReserveResp.Body.Close()
+	if secondReserveResp.StatusCode != http.StatusCreated {
+		t.Errorf("second user reservation after refund: expected 201, got %d", secondReserveResp.StatusCode)
+	}
+
+	// Idempotency: redelivering the same refund webhook is a safe no-op — it
+	// must not touch the second user's now-legitimate active reservation.
+	replayResp := sendWebhook(refundedPayload)
+	defer replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusOK {
+		t.Errorf("replayed refund webhook: expected 200, got %d", replayResp.StatusCode)
+	}
+	var confirmedQtyAfterReplay, activeResAfterReplay int
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID,
+	).Scan(&confirmedQtyAfterReplay, &activeResAfterReplay); err != nil {
+		t.Fatalf("query ticket_stock after replay: %v", err)
+	}
+	if confirmedQtyAfterReplay != 0 || activeResAfterReplay != 1 {
+		t.Errorf("expected confirmed_quantity=0 active_reservations=1 after replay (second user's reservation untouched), got %d/%d", confirmedQtyAfterReplay, activeResAfterReplay)
 	}
 }
 

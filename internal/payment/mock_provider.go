@@ -28,6 +28,8 @@ type MockProvider struct {
 	// proceeding. Context-aware: a cancelled/deadline-exceeded ctx returns
 	// ctx.Err() immediately rather than ignoring cancellation.
 	Delay time.Duration
+	// RefundErr, if set, is returned by Refund instead of a successful refund.
+	RefundErr error
 }
 
 var _ Provider = (*MockProvider)(nil)
@@ -90,5 +92,5 @@ func (p *MockProvider) VerifyWebhook(payload []byte, signature string) (Event, e
 }
 
 func (p *MockProvider) Refund(_ context.Context, _ string) error {
-	return errors.New("mock provider: Refund not implemented (R-13)")
+	return p.RefundErr
 }

@@ -166,6 +166,28 @@ func confirmTicketStock(ctx context.Context, tx *sql.Tx, activityID int64) error
 	return nil
 }
 
+// releaseConfirmedTicketStock reverses one unit of confirmed_quantity for
+// activityID, inside the caller's transaction. Mirror image of
+// confirmTicketStock, used by PaymentRepo.RecordWebhookEvent's refunded
+// path. Only confirmed_quantity moves — a refund cancels the reservation, it
+// does not resurrect active_reservations.
+func releaseConfirmedTicketStock(ctx context.Context, tx *sql.Tx, activityID int64) error {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE ticket_stock
+		SET confirmed_quantity = confirmed_quantity - 1
+		WHERE activity_id = $1
+		  AND confirmed_quantity > 0
+	`, activityID)
+	if err != nil {
+		return err
+	}
+	rows, _ := res.RowsAffected()
+	if rows == 0 {
+		return appErr.ErrConfirmedQuantityDrift
+	}
+	return nil
+}
+
 func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.ConfirmReservation",
 		trace.WithSpanKind(trace.SpanKindClient),

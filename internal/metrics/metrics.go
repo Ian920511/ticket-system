@@ -121,6 +121,17 @@ var (
 	)
 )
 
+// Refund metrics
+var (
+	RefundTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "refund_total",
+			Help: "Total refund initiation attempts by result.",
+		},
+		[]string{"result"},
+	)
+)
+
 // Payment webhook metrics
 var (
 	WebhookEventsTotal = prometheus.NewCounterVec(
@@ -226,6 +237,9 @@ func init() {
 
 		// Checkout
 		CheckoutTotal,
+
+		// Refund
+		RefundTotal,
 
 		// Payment webhook
 		WebhookEventsTotal,

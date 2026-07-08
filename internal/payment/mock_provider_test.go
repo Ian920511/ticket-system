@@ -120,9 +120,19 @@ func TestMockProvider_VerifyWebhook_MalformedPayload(t *testing.T) {
 	}
 }
 
-func TestMockProvider_Refund_NotImplemented(t *testing.T) {
+func TestMockProvider_Refund_Success(t *testing.T) {
 	p := payment.NewMockProvider(testWebhookSecret)
-	if err := p.Refund(context.Background(), "pi_mock_x"); err == nil {
-		t.Error("expected an error since Refund is not implemented until R-13")
+	if err := p.Refund(context.Background(), "pi_mock_x"); err != nil {
+		t.Errorf("expected no error, got %v", err)
+	}
+}
+
+func TestMockProvider_Refund_ConfiguredError(t *testing.T) {
+	wantErr := errors.New("gateway down")
+	p := &payment.MockProvider{RefundErr: wantErr}
+
+	err := p.Refund(context.Background(), "pi_mock_x")
+	if !errors.Is(err, wantErr) {
+		t.Errorf("expected %v, got %v", wantErr, err)
 	}
 }

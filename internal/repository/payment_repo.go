@@ -121,8 +121,11 @@ func (r *PaymentRepo) RecordWebhookEvent(ctx context.Context, event WebhookEvent
 		return false, false, nil
 	}
 
-	if event.PaymentStatus == PaymentStatusSucceeded {
+	switch event.PaymentStatus {
+	case PaymentStatusSucceeded:
 		return recordSucceededPayment(ctx, tx, span, event.OrderID)
+	case PaymentStatusRefunded:
+		return recordRefundedPayment(ctx, tx, span, event.OrderID)
 	}
 
 	res2, err := tx.ExecContext(ctx,
@@ -203,6 +206,74 @@ func recordSucceededPayment(ctx context.Context, tx *sql.Tx, span trace.Span, or
 		// strand a confirmed reservation on an order that can never reach
 		// paid — the redelivered event will retry cleanly, since the
 		// precondition subquery above will then correctly exclude it.
+		err = fmt.Errorf("%w: order %d", appErr.ErrOrderAlreadyResolved, orderID)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+	return true, true, nil
+}
+
+// recordRefundedPayment cancels the reservation tied to orderID and reverses
+// its stock from confirmed back to available, then marks the order
+// refunded — all in the caller's transaction. Mirror image of
+// recordSucceededPayment: the reservation guard is order-status-aware for
+// the same reason (see Decision 24), and a post-cancel loss of the orders
+// guard rolls back the whole transaction rather than silently no-op'ing.
+func recordRefundedPayment(ctx context.Context, tx *sql.Tx, span trace.Span, orderID int64) (recorded bool, transitioned bool, err error) {
+	var activityID int64
+	err = tx.QueryRowContext(ctx, `
+		UPDATE reservations
+		SET status = 'cancelled'
+		WHERE id = (SELECT reservation_id FROM orders WHERE id = $1 AND status = 'paid')
+		  AND status = 'confirmed'
+		RETURNING activity_id
+	`, orderID).Scan(&activityID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			// The order already left 'paid' (an earlier refund event already
+			// resolved it) or the reservation already left 'confirmed'.
+			// Deliberate no-op — this is the double-refund idempotency path.
+			if cerr := tx.Commit(); cerr != nil {
+				span.RecordError(cerr)
+				span.SetStatus(codes.Error, cerr.Error())
+				return true, false, cerr
+			}
+			return true, false, nil
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+
+	if err := releaseConfirmedTicketStock(ctx, tx, activityID); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE orders SET status = 'refunded' WHERE id = $1 AND status = 'paid'`,
+		orderID,
+	)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+	if rows, _ := res.RowsAffected(); rows == 0 {
+		// The order left 'paid' between the precondition read above and here.
+		// Roll back the reservation-cancel and stock adjustment already made
+		// in this transaction rather than strand a cancelled reservation on
+		// an order that never reaches refunded — the redelivered event will
+		// retry cleanly, since the precondition subquery above will then
+		// correctly exclude it.
 		err = fmt.Errorf("%w: order %d", appErr.ErrOrderAlreadyResolved, orderID)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())

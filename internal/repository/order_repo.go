@@ -11,6 +11,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
 
+	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/tracing"
 )
 
@@ -79,4 +80,55 @@ func (r *OrderRepo) GetOrders(ctx context.Context, userID uuid.UUID, limit, offs
 		result = []Order{}
 	}
 	return result, total, nil
+}
+
+// RefundableOrder is the payment info needed to execute a refund for one order.
+type RefundableOrder struct {
+	ProviderPaymentID string
+}
+
+// GetRefundableOrder looks up orderID, verifying it belongs to userID and is
+// currently 'paid', returning the provider_payment_id of its succeeded
+// payment. A LEFT JOIN (not INNER) is deliberate: it must still find the
+// orders row — to correctly report not-found vs. forbidden vs.
+// not-refundable — even in the (per Decision 24, should-be-impossible) case
+// where a 'paid' order has no matching succeeded payment.
+func (r *OrderRepo) GetRefundableOrder(ctx context.Context, orderID int64, userID uuid.UUID) (*RefundableOrder, error) {
+	ctx, span := orderTracer.Start(ctx, "OrderRepo.GetRefundableOrder",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.Int64("order.id", orderID),
+		),
+	)
+	defer span.End()
+
+	var ownerID uuid.UUID
+	var status string
+	var providerPaymentID sql.NullString
+	err := r.db.QueryRowContext(ctx, `
+		SELECT o.user_id, o.status, p.provider_payment_id
+		FROM orders o
+		LEFT JOIN payments p ON p.order_id = o.id AND p.status = 'succeeded'
+		WHERE o.id = $1
+	`, orderID).Scan(&ownerID, &status, &providerPaymentID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, appErr.ErrOrderNotFound
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	if ownerID != userID {
+		span.RecordError(appErr.ErrForbidden)
+		span.SetStatus(codes.Error, appErr.ErrForbidden.Error())
+		return nil, appErr.ErrForbidden
+	}
+	if status != "paid" || !providerPaymentID.Valid {
+		span.RecordError(appErr.ErrOrderNotRefundable)
+		span.SetStatus(codes.Error, appErr.ErrOrderNotRefundable.Error())
+		return nil, appErr.ErrOrderNotRefundable
+	}
+	return &RefundableOrder{ProviderPaymentID: providerPaymentID.String}, nil
 }

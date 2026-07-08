@@ -28,4 +28,8 @@ var (
 	ErrPaymentProviderUnavailable = errors.New("payment provider unavailable")
 	ErrIdempotencyKeyConflict     = errors.New("idempotency key already used for a different order")
 	ErrOrderAlreadyResolved       = errors.New("order already resolved by a concurrent event")
+
+	ErrOrderNotFound          = errors.New("order not found")
+	ErrOrderNotRefundable     = errors.New("order not refundable")
+	ErrConfirmedQuantityDrift = errors.New("confirmed quantity drift detected")
 )
