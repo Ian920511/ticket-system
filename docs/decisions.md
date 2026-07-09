@@ -1882,3 +1882,93 @@ existing repository concurrency tests remain green; `TestCreateReservation_NoOve
 replaced by `_DriftedCounterTooHigh_UndersellsNotOversells` to assert the direction the new design actually
 still guarantees. R-16, originally scoped as Phase 2 work after R-14, landed in the same session once R-14's
 own manual verification surfaced the concrete race it was meant to prevent.
+
+---
+
+## Decision 28: In-Process TTL Cache for RequireActive's User-Status Check
+
+### Context
+
+`RequireActive` middleware queried `users.status` from Postgres on every authenticated request
+(`middleware/auth.go:101`, `UserRepo.GetUserStatus`). Under sustained concurrent traffic this is a fixed
+per-request DB round trip purely for ban enforcement — the request's actual work (reservation, order, etc.)
+needs no other read from `users` at all. R-15 was scoped to reduce this load without weakening ban
+enforcement below an explicit, stated bound.
+
+### Problem
+
+Cutting the check outright isn't an option: it's the mechanism that makes a ban take effect on a user's
+*next* request rather than only at their next login (JWT tokens carry no live status and are not
+re-validated against the DB elsewhere in the request path). Any fix has to keep the "banned users get
+rejected promptly" property, just make "promptly" bounded and explicit rather than "on literally every
+request."
+
+### Decision
+
+Added `UserStatusCache` (`internal/http/middleware/status_cache.go`), a decorator satisfying the same
+`UserStatusChecker` interface `RequireActive` already depends on — `RequireActive`'s own code and tests are
+untouched; only the concrete implementation passed to it at construction time changes (`cmd/api/main.go`).
+Shape mirrors the existing `RateLimiter` (map + mutex + injectable clock + background cleanup goroutine),
+with one deliberate divergence: `RateLimiter.Allow` holds its lock for its whole body because it's pure
+arithmetic, but `GetUserStatus` on a cache miss has to perform a real DB round trip — the lock is released
+before that call and re-acquired only to read/write the map, so concurrent misses for different users never
+serialize behind each other.
+
+TTL defaults to 30s (`AUTH_STATUS_CACHE_TTL`, `config.go`), the shorter end of the roadmap's stated 30–60s
+range. Cache hits/misses are counted via `auth_status_cache_total{result}`. Errors from the wrapped checker
+— including `ErrUserNotFound` — are never cached, so a transient DB blip or a not-found lookup is always
+retried on the next request rather than being pinned for a full TTL.
+
+The three in-transaction ban re-checks in `reservation_repo.go` (`CreateReservation`, `ConfirmReservation`,
+`Checkout`) are unchanged. They are what actually bounds the blast radius of a stale cache read: a banned
+user can still pass `RequireActive` for up to `AUTH_STATUS_CACHE_TTL`, but every write path re-verifies
+status inside its own transaction before mutating `ticket_stock`/`reservations`/`orders`, so no state change
+is ever caused by a stale cache entry.
+
+### Rationale
+
+- **Passive TTL expiry, not active invalidation.** `BanUser`/`UnbanUser` (`user_handler.go`) do not notify
+  other instances. The roadmap explicitly frames Redis pub/sub invalidation as an optional bonus, and the
+  SLO this decision commits to — "ban takes effect within ≤ `AUTH_STATUS_CACHE_TTL`" — is already satisfied
+  by TTL expiry alone. Pub/sub would only improve the common-case latency, not the worst-case bound (a
+  missed/late pub/sub message still falls back to the same TTL), so it would add a new failure surface
+  (subscribe/reconnect handling, message-loss recovery) without changing the actual guarantee being made.
+- **In-process map, not Redis.** Each instance caching independently is acceptable specifically because the
+  SLO is stated per-instance-tolerant from the start; a shared Redis-backed cache would trade a Postgres
+  round trip for a Redis one without changing the fundamental shape of the problem, for a check this cheap.
+- **No `singleflight`/stampede protection for concurrent misses on the same just-expired key.**
+  `golang.org/x/sync` is only an indirect dependency today; pulling in `singleflight` would make it direct
+  for a problem the roadmap's 30–60s/per-instance framing already treats as acceptable — a handful of
+  redundant, self-healing reads in a narrow race window.
+- **Errors uncached, not error-TTL'd separately.** Byte-for-byte identical behavior to pre-R-15 on every
+  error path was preferable to inventing a second TTL policy for a case (DB blip, deleted user) the roadmap
+  never asked to optimize.
+
+### Trade-offs
+
+- **The SLO is a ceiling, not a guarantee of freshness.** A ban can take up to `AUTH_STATUS_CACHE_TTL` to be
+  observed by `RequireActive` on a given instance — this is the explicit, accepted cost of the DB-load
+  reduction, not an oversight. `runbook.md` states it as an operational fact for whoever bans a user next.
+- **Read-path leniency, write-path strictness are asymmetric by design.** A stale-active banned user can
+  still, e.g., list activities or view their own profile through the cache window; they cannot
+  create/confirm/checkout a reservation, because those paths never consult the cache at all. This asymmetry
+  is the whole point — see Context above — not a gap.
+- **Same problem, deliberately separate solution, as R-26.** JWT role/claims freshness (`RequireAdmin`
+  trusts the JWT's `role` claim until token expiry, with no cache or re-check at all today) is the same
+  "authentication state can be stale" shape, but R-26 is scoped independently — this decision does not
+  attempt to solve JWT revocation.
+
+### Outcome
+
+`internal/http/middleware/status_cache.go` + `status_cache_test.go` (8 cases): miss→hit transition, TTL
+expiry, the core SLO proof (`TestUserStatusCache_StaleWithinTTL_ThenFreshAfterBanAndExpiry`), errors never
+cached, per-user isolation, concurrent-safety under `-race`, metric increments, and
+`TestUserStatusCache_RequireActive_StaleActivePassesThenForbiddenAfterTTL` — the middleware-composed test
+that most directly matches the roadmap's acceptance-criteria wording. The existing
+`TestCreateReservation_BannedUser` / `TestConfirmReservation_BannedUser` / `TestCheckout_BannedUser`
+repository tests needed zero changes, since the in-tx checks they exercise are entirely independent of this
+cache — together these two test groups prove the full acceptance criterion without a single end-to-end
+test, which was ruled out on inspection: `RequireActive`'s middleware-level rejection and all three in-tx
+`ErrUserBanned` rejections map to the identical HTTP 403, so no HTTP-level test could distinguish which
+layer actually blocked a given request. k6 before/after results: see `experiments.md`, "RequireActive TTL
+Status Cache — Auth Throughput and DB Load (R-15)".

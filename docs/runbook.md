@@ -142,6 +142,7 @@ openssl rand -hex 32
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `JWT_EXPIRY` | `24h` | JWT token lifetime |
+| `AUTH_STATUS_CACHE_TTL` | `30s` | TTL for RequireActive's in-process user-status cache (ban delay SLO) |
 
 ### Logging
 
@@ -559,6 +560,11 @@ http_requests_in_flight
 http_rate_limited_requests_total{path}
 ```
 
+**Auth**
+```
+auth_status_cache_total{result}                    # result: hit | miss
+```
+
 **Queue**
 ```
 queue_depth                                        # tokens currently waiting
@@ -918,7 +924,7 @@ curl -X DELETE http://localhost:8080/v1/users/{id}/ban \
   -H "Authorization: Bearer <admin_token>"
 ```
 
-Banned users are rejected at the `RequireActive` middleware on every request (live DB check, not JWT-cached).
+Banned users are rejected at the `RequireActive` middleware, backed by an in-process TTL cache (`AUTH_STATUS_CACHE_TTL`, default 30s) rather than a live DB check on every request. **SLO: a ban takes effect for `RequireActive` within at most `AUTH_STATUS_CACHE_TTL`** — a request may still pass the middleware on a stale "active" read during that window. Writes are protected regardless of cache staleness: `CreateReservation`, `ConfirmReservation`, and `Checkout` each re-check status inside their own transaction (`reservation_repo.go`) before mutating state, so a banned user cannot create/confirm/checkout even during the cache's staleness window.
 
 ### Rotating JWT Secret
 

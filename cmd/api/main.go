@@ -240,6 +240,10 @@ func main() {
 		rateLimiter.StartCleanup(ctx, 5*time.Minute)
 	}
 
+	// --- Auth status cache (RequireActive) ---
+	statusCache := appmiddleware.NewUserStatusCache(userRepo, cfg.AuthStatusCacheTTL)
+	statusCache.StartCleanup(ctx, 5*time.Minute)
+
 	// --- Router ---
 	r := chi.NewRouter()
 	// otelchi must be first: starts the root span and propagates W3C trace context.
@@ -287,7 +291,7 @@ func main() {
 		// Authenticated routes (active users only)
 		r.Group(func(r chi.Router) {
 			r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
-			r.Use(appmiddleware.RequireActive(userRepo))
+			r.Use(appmiddleware.RequireActive(statusCache))
 			if rlMiddleware != nil {
 				r.With(rlMiddleware).Post("/reservations", reservationHandler.CreateReservation)
 				r.With(rlMiddleware).Get("/users/me", userHandler.GetMe)
@@ -306,7 +310,7 @@ func main() {
 		// Admin-only routes
 		r.Group(func(r chi.Router) {
 			r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
-			r.Use(appmiddleware.RequireActive(userRepo))
+			r.Use(appmiddleware.RequireActive(statusCache))
 			r.Use(appmiddleware.RequireAdmin)
 			r.Post("/activities", activityHandler.CreateActivity)
 			r.Put("/activities/{id}", activityHandler.UpdateActivity)

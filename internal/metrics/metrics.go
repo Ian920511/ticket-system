@@ -57,6 +57,17 @@ var (
 	)
 )
 
+// Auth metrics
+var (
+	AuthStatusCacheTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auth_status_cache_total",
+			Help: "Total RequireActive user-status cache lookups by result (hit, miss).",
+		},
+		[]string{"result"},
+	)
+)
+
 // Queue metrics
 var (
 	QueueDepth = prometheus.NewGauge(
@@ -224,6 +235,9 @@ func init() {
 		HTTPRequestDuration,
 		HTTPRequestsInFlight,
 		HTTPResponseSizeBytes,
+
+		// Auth
+		AuthStatusCacheTotal,
 
 		// Queue
 		QueueDepth,

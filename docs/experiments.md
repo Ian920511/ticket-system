@@ -1299,3 +1299,115 @@ affected request and synchronized the retry herd on a 5s clock. Jittered exponen
 backoff converts the same saturation into sub-1.4s rejections with a statistically
 flat retry distribution, at the honest cost of surfacing more 429s for clients to
 pace themselves with `Retry-After`. R-05 acceptance criteria are met.
+
+---
+
+## Experiment: RequireActive TTL Status Cache — Auth Throughput and DB Load (R-15)
+
+### Objective
+
+Quantify the effect of putting a 30s in-process TTL cache (`AUTH_STATUS_CACHE_TTL`) in front of
+`RequireActive`'s per-request `SELECT status FROM users WHERE id=$1` lookup, on the two things the
+roadmap's acceptance criteria name:
+
+1. **DB load** on the `users` table — must drop, and
+2. **auth-endpoint throughput** — must increase.
+
+Measured on `GET /v1/users/me`, chosen because its handler (`GetMe`) reads only the `reservations`
+and `orders` tables — so the *only* `users`-table access per request is `RequireActive`'s own status
+check, isolating the cache's effect on that table with no confounding queries.
+
+### Environment
+
+- Apple Silicon (darwin/arm64), API run as a host binary (not containerized)
+- `before` / `after` are **not two commits** — R-15 is uncommitted at measurement time, so the two
+  binaries are built from the same working tree with the R-15 changes `git stash push -u`'d away for
+  `before` and restored for `after`. (This document's first experiment likewise compared by git tag
+  rather than commit; the comparison mechanism follows what's practical at measurement time.)
+- DB: tmpfs `postgres-test` (5433); between runs the six domain tables are truncated and the `users`
+  table + index stat counters are reset via `pg_stat_reset_single_table_counters` so `idx_scan`/
+  `seq_scan` start at 0. Redis: local.
+- Config for both runs: rate limiting off (so setup()'s serial registration isn't throttled),
+  `LOG_LEVEL=warn`; `after` additionally has the shipped `AUTH_STATUS_CACHE_TTL=30s` default.
+- Load: k6 v1.6.1. Two profiles:
+  - **paced** — `loadtest/status-cache.js`, `constant-vus` 100 for 5m with `sleep(0.1)` per iteration
+    (10× the 30s TTL, so steady-state hit ratio spans ~10 cache cycles); all 100 VUs registered and
+    logged in once in `setup()`, so the measured window excludes bcrypt register/login cost.
+  - **burst** — no think-time, `constant-vus` 200 for 30s, to drive the server to its throughput
+    ceiling (the paced profile is demand-bound below the ceiling, so it cannot show a throughput
+    delta on its own — see Interpretation).
+- DB-load signal: `users`-table `seq_scan + idx_scan` from `pg_stat_user_tables` after each paced run
+  (Postgres plans this 100-row table as a Seq Scan, so the table-level sum — not any single index —
+  is the ground truth for "how many times the row was read"). Hit ratio: after-only, from
+  `auth_status_cache_total{result}` at `:9090/metrics`.
+
+### Results — DB load on the `users` table (paced, 5m)
+
+| Metric | before (no cache) | after (30s TTL cache) | change |
+|---|---|---|---|
+| `users`-table reads (`seq_scan + idx_scan`) | **279,395** | **1,164** | **−99.6% (240×)** |
+| GetMe iterations completed | 279,292 | 284,173 | ~equal offered load |
+| reads per iteration | ~1.00 | ~0.004 | 1 status query/req → ~1 per 240 req |
+
+Before, the `users`-table read count tracks the iteration count almost exactly (279,395 vs 279,292) —
+one status lookup per request, as expected. After, the 1,164 reads are the 1,000 cache misses (100
+users × ~10 TTL cycles over 5 minutes) plus setup's 100 logins and background health/stat noise.
+
+### Results — cache hit ratio (after-only, paced)
+
+| `auth_status_cache_total` | count |
+|---|---|
+| `result="hit"` | 283,173 |
+| `result="miss"` | 1,000 |
+| hit ratio | **99.65%** |
+
+The 1,000 misses match the analytic prediction exactly: 100 distinct users, each entry expiring once
+per 30s TTL across a 300s run = 100 × 10 = 1,000 cold lookups; everything else is served from cache.
+
+### Results — throughput and latency
+
+Paced (100 VUs, `sleep(0.1)` — realistic think-time, demand-bound):
+
+| Metric | before | after |
+|---|---|---|
+| throughput (req/s) | 899.7 | 915.3 |
+| latency med / p95 / p99 | 4.57 / 18.8 / 27.4 ms | 3.22 / 15.4 / 26.6 ms |
+
+Burst (200 VUs, no think-time — driven to the server's ceiling):
+
+| Metric | before | after | change |
+|---|---|---|---|
+| throughput (req/s) | **2,450** | **3,523** | **+43.8%** |
+| latency med | 43.4 ms | 28.6 ms | −34.1% |
+| latency p95 / p99 | 95.5 / 127.2 ms | 74.7 / 103.4 ms | −18.7% p99 |
+
+### Interpretation
+
+1. **Acceptance met on both counts.** `users`-table DB load dropped 240× (−99.6%) at a 99.65% cache
+   hit ratio, and saturated throughput rose 43.8% (2,450 → 3,523 req/s) with lower latency across the
+   distribution.
+2. **The paced profile shows no throughput delta by design, and that's the honest reading, not a null
+   result.** At 100 VUs × 100ms think-time the offered load (~1,000 req/s) sits below the server's
+   ceiling, so both builds serve it in full — throughput is demand-bound, not server-bound, and the
+   two numbers (899.7 vs 915.3) are within noise. The cache's win at this load level is entirely the
+   DB-load reduction; it converts a per-request DB round trip into headroom. The burst profile exists
+   precisely to cash that headroom out as throughput by removing the think-time and pushing past the
+   ceiling.
+3. **Why the throughput gain is 44% and not 240×.** The DB-load metric is scoped to the `users` table,
+   which the cache eliminates almost entirely. But `GetMe` still issues its two other queries
+   (`reservations`, `orders`) on every request regardless of the cache — those are unchanged. So the
+   cache removes one of three DB round trips per request; the ~44% saturated-throughput gain is
+   consistent with lifting roughly a third of the per-request DB work off the hot path.
+4. **A machine-suspend event invalidated a first burst run and was discarded.** The laptop slept
+   mid-probe (30s test, 15m+ wall clock, a single request with `max=15m1s`); the reported burst
+   numbers are from a clean re-run with the machine awake. Noted for honesty about the measurement
+   process, not as a result.
+
+### Conclusion
+
+Caching `RequireActive`'s status lookup for 30s removes essentially all of the `users`-table read load
+it generated (240× fewer reads, 99.65% hit) and, once the server is actually saturated, converts that
+freed DB work into a 43.8% throughput gain with lower latency. At realistic think-time load the gain is
+latent (demand-bound) and shows up purely as DB headroom — the burst profile is what demonstrates it
+becomes throughput under pressure. The cost is a bounded ban-enforcement delay (≤ TTL), which the in-tx
+write-path check makes irrelevant to stock safety (see Decision 28). R-15 acceptance criteria are met.

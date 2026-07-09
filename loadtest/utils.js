@@ -56,3 +56,10 @@ export function confirmReservation(resId, token) {
     { headers: { Authorization: `Bearer ${token}` } },
   );
 }
+
+export function getMe(token) {
+  return http.get(`${BASE_URL}/v1/users/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+    tags: { name: 'get_me' },
+  });
+}

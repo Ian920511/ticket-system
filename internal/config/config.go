@@ -52,6 +52,8 @@ type Config struct {
 	JWTSecret string
 	JWTExpiry time.Duration
 
+	AuthStatusCacheTTL time.Duration
+
 	PaymentWebhookSecret string
 
 	RateLimitEnabled    bool
@@ -142,6 +144,8 @@ func Load() Config {
 
 		JWTSecret: jwtSecret,
 		JWTExpiry: getEnvDuration("JWT_EXPIRY", 24*time.Hour),
+
+		AuthStatusCacheTTL: getEnvDuration("AUTH_STATUS_CACHE_TTL", 30*time.Second),
 
 		PaymentWebhookSecret: webhookSecret,
 
