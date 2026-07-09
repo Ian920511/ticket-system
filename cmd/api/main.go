@@ -183,7 +183,12 @@ func main() {
 	defer rdb.Close()
 
 	// --- Queue (metrics → traced decorator stack) ---
-	rawQueue := queue.NewRedisQueue(rdb, cfg.QueueSize, cfg.QueueTimeout)
+	var rawQueue queue.Queue
+	if cfg.QueueZSetEnabled {
+		rawQueue = queue.NewRedisZSetQueue(rdb, cfg.QueueSize, cfg.QueueAdmissionWindow, cfg.QueueWaitLeaseTTL, cfg.QueueProcessingSlotTTL)
+	} else {
+		rawQueue = queue.NewRedisQueue(rdb, cfg.QueueSize, cfg.QueueTimeout)
+	}
 	instrumentedQueue := queue.NewTracedQueue(queue.NewMetricsQueue(rawQueue))
 
 	// --- Services ---

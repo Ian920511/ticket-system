@@ -407,16 +407,35 @@ GROUP BY activity_id;
 
 ## 7. Queue Operations
 
+Two implementations coexist behind `QUEUE_ZSET_ENABLED` (default `false`): the legacy dispatcher-based
+`RedisQueue`, and the ZSET position-polling `RedisZSetQueue` (R-14, Decision 26). The config flag picks one
+at startup — they do not run simultaneously, and their key namespaces are disjoint by design so flipping the
+flag across deploys cannot cross-contaminate state.
+
 ### Redis Key Schema
+
+**Legacy (`QUEUE_ZSET_ENABLED=false`, default):**
 
 | Key | Type | Purpose |
 |-----|------|---------|
 | `ticket:queue:list` | List | FIFO queue (LPUSH head, BLMOVE tail) |
-| `ticket:queue:processing` | String | Single in-flight token (crash recovery) |
+| `ticket:queue:processing` | List | Single in-flight token (crash recovery) |
 | `ticket:queue:user:{userID}` | String | Dedup: one token per user (SETNX, auto-expiry) |
 | `ticket:queue:token:{token}` | String | Reverse lookup token → userID |
 
+**ZSET (`QUEUE_ZSET_ENABLED=true`):**
+
+| Key | Type | Purpose |
+|-----|------|---------|
+| `ticket:queue:v2:z` | ZSET | Waiting set, scored by a global monotonic `seq` (FIFO order) |
+| `ticket:queue:v2:processing` | ZSET | Admitted/in-flight set, scored by admission timestamp |
+| `ticket:queue:v2:seq` | String (counter) | `INCR`-based source of the `seq` score above |
+| `ticket:queue:v2:user:{userID}` | String | Dedup: one token per user (SETNX, refreshed each poll) |
+| `ticket:queue:v2:token:{token}` | String | Reverse lookup + liveness/heartbeat lease (refreshed each poll) |
+
 ### Token Lifecycle
+
+**Legacy:**
 
 ```
 Enqueue → LPUSH list + SETNX dedup key
@@ -431,7 +450,25 @@ WaitTurn (blocks in Go channel until dispatcher signals)
                 └─ Leave → DEL dedup keys, signal dispatcher
 ```
 
+**ZSET:**
+
+```
+Enqueue → ZADD z <seq> <token> + SETNX dedup key
+    │
+    ▼
+WaitTurn (polls own ZRANK at an adaptive interval; each poll also
+          opportunistically GCs dead entries ahead of it)
+    │
+    ├─ rank < W AND processing count < W → ZREM z, ZADD processing → CreateReservation
+    │                                                                       │
+    │                                                                       └─ Leave → ZREM both sets, DEL dedup keys
+    │
+    └─ ctx cancelled → ZREM z, DEL dedup keys → 408
+```
+
 ### Queue Health Checks
+
+**Legacy:**
 
 ```bash
 # Current queue depth
@@ -444,19 +481,59 @@ redis-cli GET ticket:queue:processing
 redis-cli KEYS "ticket:queue:user:*"
 ```
 
+**ZSET:**
+
+```bash
+# Current queue depth / in-flight (admitted) count
+redis-cli ZCARD ticket:queue:v2:z
+redis-cli ZCARD ticket:queue:v2:processing
+
+# Front of the waiting set (lowest score = next to be admitted)
+redis-cli ZRANGE ticket:queue:v2:z 0 9 WITHSCORES
+
+# A specific token's current position
+redis-cli ZRANK ticket:queue:v2:z <token>
+
+# All dedup keys / current sequence counter
+redis-cli KEYS "ticket:queue:v2:user:*"
+redis-cli GET ticket:queue:v2:seq
+```
+
 ### Crash Recovery
 
-On startup, `recoverOrphans()` runs synchronously:
+**Legacy:** on startup, `recoverOrphans()` runs synchronously:
 1. Reads `ticket:queue:processing`
 2. If a token exists, it was in-flight when the server crashed
 3. Moves it back to the head of the queue or discards (token TTL check)
 4. This is automatic — no operator action required
 
-### Distributed Limitation
+**ZSET:** no synchronous startup routine — recovery is continuous and lazy, piggybacked on every admission
+attempt by any caller:
+1. **Crashed after admission** — a processing entry whose slot TTL (`QUEUE_PROCESSING_SLOT_TTL`) has elapsed
+   is evicted by score (`ZREMRANGEBYSCORE`) before the next admission is granted.
+2. **Crashed before admission** — a waiting entry whose liveness key
+   (`ticket:queue:v2:token:{token}`, TTL `QUEUE_WAIT_LEASE_TTL`) has expired is dropped the next time any
+   caller's admission attempt scans the front of the queue. This is a case the legacy `recoverOrphans` never
+   handled either (it only ever inspected the processing list).
+3. Both mechanisms self-heal continuously; there is nothing to run manually and no startup ordering to reason
+   about.
 
-**The in-process `WaitTurn` signaling only works on a single instance.** Running multiple API replicas without sticky routing will result in tokens being dispatched to the wrong instance (the signal will never arrive). Options:
-- Use sticky routing (e.g., IP hash, session affinity) in front of multiple replicas
-- Or accept single-instance deployment until Redis Pub/Sub per-token signaling is implemented
+### Multi-Instance Support
+
+**Legacy (`QUEUE_ZSET_ENABLED=false`) remains single-instance-only.** `WaitTurn` signaling is in-process Go
+channels — running multiple API replicas on this path without sticky routing will result in tokens being
+dispatched to the wrong instance (the signal will never arrive, and the waiting caller hangs until its own
+request times out). Do not scale replicas while this flag is off. Options if you must:
+- Use sticky routing (e.g., IP hash, session affinity) in front of multiple replicas — but this only narrows
+  the failure window (a rolling update or scale-down that kills the pinned instance strands the waiter the
+  same way).
+- Or accept single-instance deployment until switching to the ZSET path below.
+
+**ZSET (`QUEUE_ZSET_ENABLED=true`) is multi-instance safe by construction** — there is no in-process signal
+to lose in the first place, since every instance polls shared Redis state directly for its own tokens (see
+Decision 26). Honest remaining costs: Redis read volume scales with replica count × poll rate (mitigated by
+the adaptive interval); both Lua scripts assume a single-node Redis (`redis.NewClient`), not
+`redis.ClusterClient` — a future Cluster migration would need to redesign them.
 
 ---
 

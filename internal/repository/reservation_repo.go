@@ -96,18 +96,19 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 		return uuid.Nil, appErr.ErrAlreadyPurchased
 	}
 
-	// 檢查 availability：使用實際 reservation 行數而非計數器，避免計數器漂移造成超賣
+	// 檢查 availability：counter-based guard (Decision 27). A cross-table
+	// COUNT(*) subquery here would be re-evaluated by PostgreSQL's
+	// EvalPlanQual against a stale snapshot when this UPDATE has to wait on
+	// a concurrent writer's row lock — confirmed by a deterministic
+	// pg_sleep repro (TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck).
+	// Referencing only this row's own columns keeps the re-check correct,
+	// since EvalPlanQual always re-fetches the current row itself.
 	var newActive int
 	err = tx.QueryRowContext(ctx, `
 		UPDATE ticket_stock
 		SET active_reservations = active_reservations + 1
 		WHERE activity_id = $1
-		  AND (
-		    total_quantity - confirmed_quantity - (
-		      SELECT COUNT(*) FROM reservations r
-		      WHERE r.activity_id = $1 AND r.status = 'active'
-		    )
-		  ) > 0
+		  AND (total_quantity - confirmed_quantity - active_reservations) > 0
 		RETURNING active_reservations
 	`, activityID).Scan(&newActive)
 

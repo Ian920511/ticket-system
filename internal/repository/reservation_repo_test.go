@@ -55,6 +55,15 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		log.Fatalf("sql.Open: %v", err)
 	}
+	// Bounded pool, shared for the whole package's test run: several tests
+	// in this package (and payment_repo_test.go, same binary) drive 100+
+	// concurrent goroutines against testDB. An unbounded pool lets those
+	// spikes approach the test Postgres container's max_connections (100),
+	// and a temporary per-test limit doesn't help either -- connections it
+	// opens can stay idle-but-open past that test, eating into the next
+	// high-concurrency test's headroom. One permanent, conservative cap
+	// avoids both.
+	db.SetMaxOpenConns(50)
 	if err := db.Ping(); err != nil {
 		log.Fatalf("db.Ping: %v", err)
 	}
@@ -625,6 +634,175 @@ func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
 	t.Logf("tickets=%d  succeeded=%d  active=%d  confirmed=%d", total, successCount, active, confirmed)
 }
 
+// TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck is a
+// deterministic (not timing-luck) reproduction of a race the availability
+// check must not have: a transaction blocked on another's row lock must not
+// pass a stale check once unblocked. This is the exact scenario that proved
+// the old COUNT(*)-subquery form unsafe — PostgreSQL's EvalPlanQual, on
+// re-checking the WHERE clause for an UPDATE that had to wait on a
+// concurrent writer's row lock, does not force a fresh read of a correlated
+// subquery against a different table, so it could see a stale count and let
+// active_reservations exceed the CHECK constraint (caught by Postgres, but
+// surfaced as a raw 500 instead of a clean ErrSoldOut). See Decision 27.
+func TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck(t *testing.T) {
+	truncateAll(t)
+
+	activityID := insertActivity(t, 2) // total_quantity=2
+	existingUser := insertUser(t)
+	blockerUser := insertUser(t)
+	victimUser := insertUser(t)
+
+	// Pre-existing active reservation leaves exactly 1 slot.
+	if _, err := testDB.Exec(
+		`INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
+		 VALUES ($1, $2, $3, 'active', now() + interval '5 minutes')`,
+		uuid.New(), activityID, existingUser,
+	); err != nil {
+		t.Fatalf("seed existing reservation: %v", err)
+	}
+	if _, err := testDB.Exec(
+		`UPDATE ticket_stock SET active_reservations = 1 WHERE activity_id = $1`, activityID,
+	); err != nil {
+		t.Fatalf("seed active_reservations: %v", err)
+	}
+
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Blocker: runs CreateReservation's exact conditional UPDATE directly
+	// (not through the repo) so the test controls exactly when it commits,
+	// forcing the victim call below to block on the same row lock.
+	tx, err := testDB.Begin()
+	if err != nil {
+		t.Fatalf("begin blocker tx: %v", err)
+	}
+	var newActive int
+	err = tx.QueryRow(`
+		UPDATE ticket_stock
+		SET active_reservations = active_reservations + 1
+		WHERE activity_id = $1
+		  AND (total_quantity - confirmed_quantity - active_reservations) > 0
+		RETURNING active_reservations
+	`, activityID).Scan(&newActive)
+	if err != nil {
+		t.Fatalf("blocker update: %v", err)
+	}
+
+	blockerDone := make(chan struct{})
+	go func() {
+		defer close(blockerDone)
+		if _, err := tx.Exec(`SELECT pg_sleep(1)`); err != nil {
+			t.Errorf("blocker sleep: %v", err)
+			return
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
+			 VALUES ($1, $2, $3, 'active', now() + interval '5 minutes')`,
+			uuid.New(), activityID, blockerUser,
+		); err != nil {
+			t.Errorf("blocker insert: %v", err)
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			t.Errorf("blocker commit: %v", err)
+		}
+	}()
+
+	// The row lock is already held (acquired synchronously above); this just
+	// gives the background goroutine a moment to start its pg_sleep.
+	time.Sleep(100 * time.Millisecond)
+
+	// Victim: the real CreateReservation call. It must block on the
+	// blocker's row lock and, once unblocked, see a fresh (not stale)
+	// availability check -- the fix under test.
+	_, err = repo.CreateReservation(ctx, activityID, victimUser, 30*time.Second)
+
+	<-blockerDone
+
+	if !errors.Is(err, appErr.ErrSoldOut) {
+		t.Fatalf("expected ErrSoldOut once the real slot was taken by the blocker, got %v", err)
+	}
+
+	var active, confirmed, total int
+	testDB.QueryRow(
+		"SELECT total_quantity, confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1",
+		activityID,
+	).Scan(&total, &confirmed, &active)
+	if active+confirmed > total {
+		t.Fatalf("OVERSELL: active=%d + confirmed=%d > total=%d", active, confirmed, total)
+	}
+	if active != 2 {
+		t.Fatalf("expected exactly 2 active reservations (existing + blocker), got %d", active)
+	}
+}
+
+// TestCreateReservation_HighConcurrency_SingleActivity_NoOversell is R-16's
+// own acceptance criterion: 500 concurrent callers racing for a modest
+// ticket pool on one activity, stress-testing the counter-based availability
+// check (not the COUNT(*) form the smaller TestConcurrentCreateReservation_
+// NoOverselling above already covered at 100 goroutines).
+func TestCreateReservation_HighConcurrency_SingleActivity_NoOversell(t *testing.T) {
+	truncateAll(t)
+
+	const totalTickets = 20
+	const goroutines = 500
+
+	activityID := insertActivity(t, totalTickets)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// 500 concurrent callers share testDB's package-wide bounded pool (see
+	// TestMain) -- excess callers queue for a connection rather than each
+	// trying to open their own, mirroring how production actually runs
+	// (DB_MAX_OPEN_CONNS, default 25).
+	users := make([]uuid.UUID, goroutines)
+	for i := range users {
+		users[i] = insertUser(t)
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var successCount int
+	var unexpectedErrs int
+
+	start := make(chan struct{})
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(uid uuid.UUID) {
+			defer wg.Done()
+			<-start
+			_, err := repo.CreateReservation(ctx, activityID, uid, 30*time.Second)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				successCount++
+			} else if !errors.Is(err, appErr.ErrSoldOut) {
+				unexpectedErrs++
+				t.Logf("unexpected error: %v", err)
+			}
+		}(users[i])
+	}
+	close(start)
+	wg.Wait()
+
+	var active, confirmed, total int
+	testDB.QueryRow(
+		"SELECT total_quantity, confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1",
+		activityID,
+	).Scan(&total, &confirmed, &active)
+
+	if active+confirmed > total {
+		t.Errorf("OVERSELL: active=%d + confirmed=%d > total=%d", active, confirmed, total)
+	}
+	if successCount != totalTickets {
+		t.Errorf("expected exactly %d successful reservations, got %d", totalTickets, successCount)
+	}
+	if unexpectedErrs > 0 {
+		t.Errorf("%d callers got an error other than ErrSoldOut (this is exactly the regression this test guards against)", unexpectedErrs)
+	}
+	t.Logf("goroutines=%d tickets=%d succeeded=%d unexpectedErrs=%d active=%d confirmed=%d", goroutines, total, successCount, unexpectedErrs, active, confirmed)
+}
+
 // TestConcurrentConfirmReservation_NoOverselling creates N reservations then
 // confirms all concurrently; confirmed_tickets must not exceed total_tickets.
 func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
@@ -796,41 +974,44 @@ func TestConcurrentCancelAndConfirm_SameReservation(t *testing.T) {
 // counter is manually zeroed to simulate drift. Without the COUNT-based check
 // a second reservation would succeed (counter=0 → "space available") causing
 // an oversell. With the fix it must fail with ErrSoldOut.
-func TestCreateReservation_NoOversellWithDriftedCounter(t *testing.T) {
+// TestCreateReservation_DriftedCounterTooHigh_UndersellsNotOversells covers
+// the one drift direction the counter-based check (Decision 27) still must
+// be safe against: if active_reservations somehow reads ABOVE the true
+// count, the availability check becomes more conservative than reality, not
+// less -- undersell, never oversell. This replaces the pre-Decision-27
+// version of this test, which asserted the opposite direction (counter
+// drifted BELOW the true count) was also caught here, using the ground-truth
+// COUNT(*) the old query ran. That guarantee was intentionally given up at
+// this layer as part of the switch to a counter-based check -- it is not an
+// oversight. Under-counting is now the periodic ReconcileCounters job's
+// responsibility (see TestReconcileCounters_FixesDrift), not CreateReservation's.
+func TestCreateReservation_DriftedCounterTooHigh_UndersellsNotOversells(t *testing.T) {
 	truncateAll(t)
 
-	activityID := insertActivity(t, 1)
-	existingUser := insertUser(t)
+	activityID := insertActivity(t, 1) // one real ticket
 	newUser := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	// Create the first reservation normally (counter becomes 1).
-	_, err := repo.CreateReservation(ctx, activityID, existingUser, 30*time.Second)
-	if err != nil {
-		t.Fatalf("first CreateReservation: %v", err)
-	}
-
-	// Simulate counter drift: force active_reservations back to 0.
+	// Simulate positive drift: the counter says the one ticket is already
+	// taken, even though zero reservation rows actually exist.
 	if _, err := testDB.Exec(
-		"UPDATE ticket_stock SET active_reservations = 0 WHERE activity_id = $1", activityID,
+		"UPDATE ticket_stock SET active_reservations = 1 WHERE activity_id = $1", activityID,
 	); err != nil {
-		t.Fatalf("manual counter reset: %v", err)
+		t.Fatalf("simulate positive drift: %v", err)
 	}
 
-	// A second user must still be blocked despite the zeroed counter.
-	_, err = repo.CreateReservation(ctx, activityID, newUser, 30*time.Second)
+	_, err := repo.CreateReservation(ctx, activityID, newUser, 30*time.Second)
 	if !errors.Is(err, appErr.ErrSoldOut) {
-		t.Errorf("expected ErrSoldOut with drifted counter, got %v", err)
+		t.Errorf("expected ErrSoldOut (undersell, the safe direction) with an over-counted drifted counter, got %v", err)
 	}
 
-	// Verify: only 1 active reservation row exists.
 	var activeRows int
 	testDB.QueryRow(
 		"SELECT COUNT(*) FROM reservations WHERE activity_id = $1 AND status = 'active'", activityID,
 	).Scan(&activeRows)
-	if activeRows != 1 {
-		t.Errorf("expected 1 active reservation row, got %d", activeRows)
+	if activeRows != 0 {
+		t.Errorf("expected 0 active reservation rows (rejected), got %d", activeRows)
 	}
 }
 

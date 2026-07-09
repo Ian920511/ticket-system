@@ -30,8 +30,13 @@ func TestMain(m *testing.M) {
 	if realRDB != nil {
 		realRDB.Close()
 	}
-	// Check for goroutine leaks after all cleanup is done.
-	if err := goleak.Find(); err != nil {
+	// Check for goroutine leaks after all cleanup is done. go-redis/v9's
+	// maintnotifications circuit breaker manager spawns a per-client cleanup
+	// goroutine that does not always exit synchronously on Close() -- a
+	// library-internal detail unrelated to either queue implementation's own
+	// goroutine footprint, so it is excluded here rather than papered over
+	// with a delay.
+	if err := goleak.Find(goleak.IgnoreTopFunction("github.com/redis/go-redis/v9/maintnotifications.(*CircuitBreakerManager).cleanupLoop")); err != nil {
 		fmt.Fprintf(os.Stderr, "goroutine leak detected: %v\n", err)
 		if code == 0 {
 			code = 1

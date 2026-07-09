@@ -9,26 +9,30 @@ import (
 )
 
 type Config struct {
-	DatabaseURL       string
-	ServerAddr        string
-	DBMaxOpenConns    int
-	DBMaxIdleConns    int
-	DBConnMaxLifetime time.Duration
-	QueueSize         int
-	QueueTimeout      time.Duration
-	ReservationTTL    time.Duration
-	PaymentTTL        time.Duration
-	CleanupInterval   time.Duration
-	CleanupBatchSize  int
-	CleanupRunTimeout time.Duration
-	ShutdownTimeout   time.Duration
-	LogLevel          string
-	LogFormat         string
-	MetricsAddr       string
-	TracingEnabled    bool
-	OTELEndpoint      string
-	OTELServiceName   string
-	OTELSamplingRatio float64
+	DatabaseURL            string
+	ServerAddr             string
+	DBMaxOpenConns         int
+	DBMaxIdleConns         int
+	DBConnMaxLifetime      time.Duration
+	QueueSize              int
+	QueueTimeout           time.Duration
+	QueueZSetEnabled       bool
+	QueueAdmissionWindow   int
+	QueueWaitLeaseTTL      time.Duration
+	QueueProcessingSlotTTL time.Duration
+	ReservationTTL         time.Duration
+	PaymentTTL             time.Duration
+	CleanupInterval        time.Duration
+	CleanupBatchSize       int
+	CleanupRunTimeout      time.Duration
+	ShutdownTimeout        time.Duration
+	LogLevel               string
+	LogFormat              string
+	MetricsAddr            string
+	TracingEnabled         bool
+	OTELEndpoint           string
+	OTELServiceName        string
+	OTELSamplingRatio      float64
 
 	ReadTimeout    time.Duration
 	WriteTimeout   time.Duration
@@ -96,26 +100,30 @@ func Load() Config {
 	}
 
 	cfg := Config{
-		DatabaseURL:       dbURL,
-		ServerAddr:        getEnv("SERVER_ADDR", ":8080"),
-		DBMaxOpenConns:    getEnvInt("DB_MAX_OPEN_CONNS", 25),
-		DBMaxIdleConns:    getEnvInt("DB_MAX_IDLE_CONNS", 10),
-		DBConnMaxLifetime: getEnvDuration("DB_CONN_MAX_LIFETIME", 30*time.Minute),
-		QueueSize:         getEnvInt("QUEUE_SIZE", 1000),
-		QueueTimeout:      getEnvDuration("QUEUE_TIMEOUT", 500*time.Millisecond),
-		ReservationTTL:    getEnvDuration("RESERVATION_TTL", 30*time.Second),
-		PaymentTTL:        getEnvDuration("PAYMENT_TTL", 5*time.Minute),
-		CleanupInterval:   getEnvDuration("CLEANUP_INTERVAL", 5*time.Second),
-		CleanupBatchSize:  getEnvInt("CLEANUP_BATCH_SIZE", 100),
-		CleanupRunTimeout: getEnvDuration("CLEANUP_RUN_TIMEOUT", 4*time.Second),
-		ShutdownTimeout:   getEnvDuration("SHUTDOWN_TIMEOUT", 10*time.Second),
-		LogLevel:          getEnv("LOG_LEVEL", "info"),
-		LogFormat:         getEnv("LOG_FORMAT", "json"),
-		MetricsAddr:       getEnv("METRICS_ADDR", ":9090"),
-		TracingEnabled:    getEnvBool("TRACING_ENABLED", false),
-		OTELEndpoint:      getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4317"),
-		OTELServiceName:   getEnv("OTEL_SERVICE_NAME", "ticket-system"),
-		OTELSamplingRatio: getEnvFloat64("OTEL_SAMPLING_RATIO", 1.0),
+		DatabaseURL:            dbURL,
+		ServerAddr:             getEnv("SERVER_ADDR", ":8080"),
+		DBMaxOpenConns:         getEnvInt("DB_MAX_OPEN_CONNS", 25),
+		DBMaxIdleConns:         getEnvInt("DB_MAX_IDLE_CONNS", 10),
+		DBConnMaxLifetime:      getEnvDuration("DB_CONN_MAX_LIFETIME", 30*time.Minute),
+		QueueSize:              getEnvInt("QUEUE_SIZE", 1000),
+		QueueTimeout:           getEnvDuration("QUEUE_TIMEOUT", 500*time.Millisecond),
+		QueueZSetEnabled:       getEnvBool("QUEUE_ZSET_ENABLED", false),
+		QueueAdmissionWindow:   getEnvInt("QUEUE_ADMISSION_WINDOW", 8),
+		QueueWaitLeaseTTL:      getEnvDuration("QUEUE_WAIT_LEASE_TTL", 6*time.Second),
+		QueueProcessingSlotTTL: getEnvDuration("QUEUE_PROCESSING_SLOT_TTL", 10*time.Second),
+		ReservationTTL:         getEnvDuration("RESERVATION_TTL", 30*time.Second),
+		PaymentTTL:             getEnvDuration("PAYMENT_TTL", 5*time.Minute),
+		CleanupInterval:        getEnvDuration("CLEANUP_INTERVAL", 5*time.Second),
+		CleanupBatchSize:       getEnvInt("CLEANUP_BATCH_SIZE", 100),
+		CleanupRunTimeout:      getEnvDuration("CLEANUP_RUN_TIMEOUT", 4*time.Second),
+		ShutdownTimeout:        getEnvDuration("SHUTDOWN_TIMEOUT", 10*time.Second),
+		LogLevel:               getEnv("LOG_LEVEL", "info"),
+		LogFormat:              getEnv("LOG_FORMAT", "json"),
+		MetricsAddr:            getEnv("METRICS_ADDR", ":9090"),
+		TracingEnabled:         getEnvBool("TRACING_ENABLED", false),
+		OTELEndpoint:           getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4317"),
+		OTELServiceName:        getEnv("OTEL_SERVICE_NAME", "ticket-system"),
+		OTELSamplingRatio:      getEnvFloat64("OTEL_SAMPLING_RATIO", 1.0),
 
 		ReadTimeout:    getEnvDuration("SERVER_READ_TIMEOUT", 30*time.Second),
 		WriteTimeout:   getEnvDuration("SERVER_WRITE_TIMEOUT", 60*time.Second),
@@ -156,6 +164,21 @@ func Load() Config {
 		}
 		if cfg.RateLimitWindow <= 0 {
 			slog.Error("RATE_LIMIT_WINDOW must be > 0 when rate limiting is enabled", "value", cfg.RateLimitWindow)
+			os.Exit(1)
+		}
+	}
+
+	if cfg.QueueZSetEnabled {
+		if cfg.QueueAdmissionWindow <= 0 {
+			slog.Error("QUEUE_ADMISSION_WINDOW must be > 0 when QUEUE_ZSET_ENABLED is true", "value", cfg.QueueAdmissionWindow)
+			os.Exit(1)
+		}
+		if cfg.QueueWaitLeaseTTL <= 0 {
+			slog.Error("QUEUE_WAIT_LEASE_TTL must be > 0 when QUEUE_ZSET_ENABLED is true", "value", cfg.QueueWaitLeaseTTL)
+			os.Exit(1)
+		}
+		if cfg.QueueProcessingSlotTTL <= 0 {
+			slog.Error("QUEUE_PROCESSING_SLOT_TTL must be > 0 when QUEUE_ZSET_ENABLED is true", "value", cfg.QueueProcessingSlotTTL)
 			os.Exit(1)
 		}
 	}

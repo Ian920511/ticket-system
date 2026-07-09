@@ -1647,3 +1647,238 @@ remain the final net and this path cannot violate them (`confirmed_quantity > 0`
 the first service-layer consumer of `OrderRepo`; `MockProvider.Refund` graduated from stub to controllable
 implementation (`RefundErr`). Phase 1's user journey is closed end to end: register → reserve → checkout →
 pay → refund → someone else buys the seat.
+
+---
+
+## Decision 26: ZSET Position-Polling Queue for Cross-Instance Admission
+
+### Context
+
+Decision 19 externalized the FIFO queue's ordering, dedup, and crash-recovery state to Redis, but left
+`WaitTurn` signaling as in-process Go channels, explicitly deferring multi-instance support to "replace
+in-process channel signaling with Redis Pub/Sub." R-14 is that deferred item, and the roadmap's own
+dependency graph (§4) makes it a hard prerequisite for Phase 3 (R-20, multi-replica deployment): shipping a
+second API replica before this lands would starve users, not scale the system.
+
+### Problem
+
+`RedisQueue`'s dispatcher goroutine (`dispatchOnce`) pops the next token via `BLMOVE` and looks it up in
+`q.waiters`, an in-process `map[Token]*waitEntry` populated by that same process's `Enqueue`/`WaitTurn`
+calls. Running two API instances against one Redis list means each instance's dispatcher will eventually
+`BLMOVE` a token the *other* instance's caller is blocking on — the local map lookup misses, and
+`dispatchOnce`'s `entry == nil` branch silently discards it as "abandoned." The real caller, on the other
+instance, hangs until its own request context times out. A structural side effect of the same design:
+because the dispatcher only advances to the next token after the current one's `entry.done` closes (via
+`Leave`, a 3×timeout safety net, or shutdown), the whole system processes exactly one admission at a time
+regardless of instance count — "durable and horizontally scalable" from Decision 19's title was only half
+true.
+
+### Decision
+
+Replace `RedisQueue`'s dispatcher + in-process waiter map with `RedisZSetQueue`
+(`internal/queue/redis_zset_queue.go`), coexisting behind `QUEUE_ZSET_ENABLED` (default `false`) until a
+later k6 A/B validation retires the legacy path — mirroring the existing `TracingEnabled`/`RateLimitEnabled`
+toggle shape.
+
+**Ordering**: `ZADD ticket:queue:v2:z <seq> <token>`, `seq` from `INCR ticket:queue:v2:seq` — a global
+monotonic sequence, not per-process state.
+
+**Admission**: `WaitTurn` polls its own `ZRANK` via a single atomic Lua script (`zsetAdmitScript`), at an
+interval that adapts to how far from the front the token currently is (100ms near the front, up to 2s deep
+in the queue). Admission requires **both** `rank < W` (fairness — you're within the admission window) **and**
+live processing count `< W` (a hard concurrency cap via `ZCARD` on a second ZSET,
+`ticket:queue:v2:processing`, scored by admission time). The second condition is not in the roadmap's
+original one-line sketch (`rank < W` triggers admission via `ZREM`+`SET`) — rank alone does not bound
+concurrency, because an admitted token leaves the waiting set immediately, letting the next batch satisfy
+`rank < W` before the prior batch has even called `Leave`. Combining both conditions in one atomic script
+gives an actual bound on how many callers can be concurrently attempting a reservation, not just a fairness
+ordering.
+
+**Self-healing, no reaper**: every admission attempt opportunistically garbage-collects both failure
+directions before checking its own rank — `ZREMRANGEBYSCORE` lazily expires processing entries whose slot
+TTL elapsed (crash *after* admission, replacing `recoverOrphans` entirely: no synchronous startup sweep), and
+a bounded front-of-queue scan (`ZRANGE 0 gcBatch-1` + `EXISTS` on each candidate's liveness key) drops
+waiting entries whose owner crashed *before* admission (a case `recoverOrphans` never handled either, since
+it only ever inspected the processing list). Cleanup piggybacks on whoever polls next; nothing runs on a
+timer.
+
+**Zero background goroutines**: no dispatcher, no per-Enqueue auto-expiry goroutine. `WaitTurn`'s own poll
+loop handles giving up on context cancellation inline, and `Close()` is just a `context.CancelFunc` call —
+every in-flight poll independently selects on the same cancelled context, so there is no shared channel to
+broadcast through and no dispatcher to join.
+
+**Dual-instance validation**: `TestRedisZSetQueue_DualProcess_NoStarvation` re-execs the test binary as two
+independent OS processes (`GO_WANT_QUEUE_WORKER=1` sentinel, the same idiom the Go stdlib uses for its own
+`os/exec` tests) sharing one real Redis, and asserts no starvation, intra-worker FIFO order, and the hard
+concurrency cap — all across genuinely separate processes, not two `Queue` objects in one Go runtime. This
+deliberately does not build the docker-compose load-balancer + k6 dual-replica setup from R-14's original
+acceptance criteria: this project's committed deployment target is R-20's k3s + kustomize, not
+docker-compose + nginx, and standing up a throwaway load balancer now would likely be discarded when R-20
+lands. That validation is deferred to the later k6 A/B task that also retires the legacy implementation.
+
+### Rationale
+
+- **Why polling, not Pub/Sub** (the path Decision 19 deferred to): Redis Pub/Sub is fire-and-forget — a
+  message published while a subscriber is disconnected is lost permanently, so a polling fallback is required
+  *regardless* of whether Pub/Sub is used. Adding Pub/Sub on top would mean maintaining three mechanisms
+  (signal layer, polling fallback, cross-instance done-reporting) for a latency win measured in one polling
+  interval. Pure polling with an adaptive interval is the simpler system for the same practical latency.
+- **Why not sticky routing** (the other stopgap `runbook.md` documented): pinning a user's requests to the
+  instance that admitted their token turns a code defect into an infrastructure constraint. A rolling update
+  or HPA scale-down that kills that instance strands the waiter exactly the same way the original bug did —
+  it doesn't fix starvation, it just narrows the window.
+- **Why the admission window is looser than strict one-at-a-time, and why that's fine**: CLAUDE.md's
+  architectural premise is that PostgreSQL's conditional `UPDATE` is the correctness gate against oversell;
+  the queue is traffic shaping. `W` (`QUEUE_ADMISSION_WINDOW`, default 8) intentionally allows several
+  concurrent reservation attempts instead of exactly one — a real throughput gain, not just a bug fix —
+  because widening the gate cannot cause an oversell regardless of how wide it is.
+- **Why two new TTLs instead of reusing `QUEUE_TIMEOUT`**: the old value was calibrated for a different
+  design (dedup TTL + a 3×timeout dispatcher safety net). Legitimate waits in the new design can be much
+  longer than 500ms (a deep queue polls at up to 2s intervals), so reusing it would evict still-waiting
+  callers. `QUEUE_WAIT_LEASE_TTL` (6s, 3× the slowest poll tier) and `QUEUE_PROCESSING_SLOT_TTL` (10s,
+  generous because a stuck holder only occupies one of `W` slots, not the system's only slot) are sized for
+  their own failure modes.
+
+### Trade-offs
+
+- Polling increases Redis read volume versus a pushed signal; the adaptive interval keeps it bounded
+  (far-back waiters poll every 2s, not continuously).
+- Admission latency can add up to one polling interval versus the old dispatcher's immediate signal.
+- `W > 1` means admission order is approximately FIFO, not strict — accepted per the rationale above.
+- Both Lua scripts construct some key names dynamically inside the script rather than declaring every key via
+  `KEYS[]`; this is only safe on a single-node Redis (`redis.NewClient`, confirmed in `cmd/api/main.go`), not
+  `redis.ClusterClient`. A future Cluster migration would need to redesign these scripts.
+- Dual-instance validation here is two real OS processes sharing Redis, not a full k6 run across two API
+  containers behind a load balancer — R-14's original acceptance criteria's k6 item remains open, tracked
+  against the later legacy-retirement task.
+- The legacy `RedisQueue` and its 27 existing tests are untouched and still the default
+  (`QUEUE_ZSET_ENABLED=false`); this decision does not yet retire anything, it adds a second, coexisting
+  implementation.
+
+### Outcome
+
+`internal/queue/redis_zset_queue.go` (332 lines) implements `Queue` with zero background goroutines, down
+from one dispatcher plus up to `maxSize` concurrent auto-expiry goroutines. 29 new test functions across
+three files: `redis_zset_queue_test.go` (23, miniredis — general behavior ported from the legacy suite,
+`FIFO_Order`/`Leave_UnlocksNext` re-run at `admissionWindow=1` to exercise the strict degenerate case,
+crash-recovery tests replaced with self-expiry equivalents, plus new coverage for the hard concurrency cap,
+dead-entry GC, never-waited lease expiry, the adaptive poll schedule, and a `goleak`-verified zero-goroutine
+claim), `redis_zset_queue_integration_test.go` (4, real Redis), `redis_zset_queue_dualprocess_test.go` (2,
+including the dual-OS-process starvation test). Two tests from the legacy suite have no analogue and were
+not ported: `CrashRecovery_PartialKeys` (no multi-key recovery routine exists to test) and
+`DispatcherRecoversFromPanic` (no dispatcher goroutine exists to panic) — the latter is a direct, concrete
+instance of the "~200 lines of channel orchestration deleted" the roadmap anticipated. The decorator chain
+(`MetricsQueue`, `TracedQueue`), `internal/service/reservation_service.go`, and
+`internal/http/reservation_handler.go` needed zero changes, confirming the `Queue` interface was the correct
+integration seam. Cross-instance starvation — R-14's actual target defect — is proven gone by two independent
+OS processes exchanging admission fairly over one shared Redis with zero wait errors.
+
+---
+
+## Decision 27: Trust the Counter — Switching `CreateReservation`'s Availability Check off `COUNT(*)`
+
+### Context
+
+`reservation_repo.go`'s conditional UPDATE for creating a reservation validated availability with a
+correlated subquery — `total_quantity - confirmed_quantity - (SELECT COUNT(*) FROM reservations WHERE
+activity_id=$1 AND status='active') > 0` — a deliberate choice over the row-local `active_reservations`
+counter, on the stated premise that the counter might drift (the code comment at the time: "使用實際
+reservation 行數而非計數器，避免計數器漂移造成超賣"). R-16 already scoped the counter switch as its own
+roadmap item, explicitly gated behind first auditing all four counter mutation paths for drift — "先讓
+counter 不再漂移，再切換" — specifically to avoid trading one oversell risk for another.
+
+This surfaced sooner than R-16's own sequencing intended. While manually smoke-testing Decision 26 (R-14),
+15 concurrent authenticated users racing for 3 tickets on `QUEUE_ADMISSION_WINDOW=2` produced 3×201, 11×409,
+and **1×500** — the first time genuine concurrent HTTP writes to the same activity's `ticket_stock` row had
+ever happened via the normal request path, because the legacy queue's dispatcher serialized all admission to
+exactly one at a time, system-wide, as a side effect of its design (not an intentional safeguard). That
+serialization had been accidentally shielding this exact SQL from concurrent execution.
+
+### Problem
+
+The 500 was `pq: new row for relation "ticket_stock" violates check constraint
+"chk_ts_active_plus_confirmed_le_total"`. Reproduced **deterministically** (not timing-luck) with two `psql`
+sessions and `pg_sleep`: T1 acquires the row lock via its UPDATE, holds it open, inserts its reservation, and
+commits. T2, blocked on the same lock, unblocks post-commit and has its WHERE clause re-checked by
+PostgreSQL's EvalPlanQual — but the *correlated subquery* against `reservations` reuses the pre-block
+snapshot, not a fresh one. T2 passes a stale availability check, attempts to write a value that violates the
+CHECK constraint, and Postgres correctly rejects that one transaction — no oversell ever occurred, but the
+rejection fell through to a generic wrapped error → 500 instead of `ErrSoldOut` → 409. This was always
+reachable via raw concurrent repo calls (exactly what `TestConcurrentCreateReservation_NoOverselling`'s 100
+goroutines already do), but that test only asserts `active+confirmed <= total` and `successCount <=
+totalTickets`, never the *error type* losing callers get — so it always passed regardless.
+
+### Decision
+
+Audited all four `active_reservations` mutation paths in `reservation_repo.go` before switching anything:
+
+1. **Create** (+1): same transaction as the `reservations` INSERT; a failed INSERT rolls back the increment.
+2. **Confirm** (`confirmTicketStock`, -1 active / +1 confirmed): same transaction as `reservations.status →
+   'confirmed'`; guarded by `active_reservations > 0`, returning `ErrActiveReservationsDrift` on 0 rows.
+3. **Cancel** (-1): same transaction as `reservations.status → 'cancelled'`; same drift guard.
+4. **Expire, batch** (`ExpireReservationsBatch`, -N): `FOR UPDATE SKIP LOCKED` picks expired rows (the one
+   CLAUDE.md-sanctioned use of SKIP LOCKED), transitions them to `'expired'`, groups by `activity_id`, and
+   decrements by the exact per-activity count — all in the same transaction, same drift guard.
+
+All four are correctly atomic with their corresponding `reservations.status` transition — none can move the
+counter without the underlying row actually changing state. Confirmed `ReconcileCounters`
+(`reservation_repo.go`) already exists and is already wired into `CleanupService`'s periodic tick (R-24, not
+new), recomputing `active_reservations` from a ground-truth `COUNT(*)` and emitting
+`counter_drift_reconcile_total` whenever it corrects anything.
+
+With that audited, switched the WHERE clause to `(total_quantity - confirmed_quantity - active_reservations)
+> 0` — referencing only columns on the row being updated. Verified the fix against the exact same
+deterministic T1/T2 repro: the blocked transaction's re-check now correctly sees the fresh, post-commit value
+of `active_reservations` (EvalPlanQual does re-fetch the row being updated itself — that was never in
+question; only the cross-table subquery was stale), and returns 0 rows affected — a clean sold-out, not a
+constraint violation.
+
+### Rationale
+
+- **Why this specific fix closes the race, not just hides it**: the staleness was specific to the *subquery*
+  reading a different table. Removing the subquery removes the mechanism, not just the symptom — confirmed
+  by re-running the identical repro against the new SQL and observing `UPDATE 0` instead of a constraint
+  violation.
+- **Why not `SELECT FOR UPDATE`/`FOR SHARE` on the `reservations` rows instead**: would force a fresh
+  correlated read, but CLAUDE.md explicitly disallows `SELECT FOR UPDATE` in this hot path, and `FOR SHARE`
+  carries the same blocking-read contention risk the conditional-UPDATE pattern exists to avoid. The
+  counter-based fix needs no row locking beyond what the conditional UPDATE already does.
+- **Why this doesn't need `SERIALIZABLE` isolation**: that would add serialization-failure retry handling
+  project-wide for one query — a much larger change than the audited counter switch, unneeded here.
+- **The safe-direction argument still holds**: if `active_reservations` ever reads too *high* (the only
+  drift direction not already excluded by the audit above), the check becomes more conservative, not less —
+  undersell, never oversell. `TestCreateReservation_DriftedCounterTooHigh_UndersellsNotOversells` (replacing
+  the old `_NoOversellWithDriftedCounter`, which asserted the *opposite* direction using the now-removed
+  `COUNT(*)` ground truth) covers exactly this.
+
+### Trade-offs
+
+- **Protection against negative counter drift moved out of `CreateReservation` itself.** The old
+  `COUNT(*)`-based check was immune to `active_reservations` reading too *low* by construction — it never
+  trusted the counter at all. That specific guarantee is now `ReconcileCounters`'s job (already running every
+  `CleanupInterval` tick, not a new mechanism). If a *future* bug in one of the four audited paths ever
+  introduces negative drift, `CreateReservation` would not catch it between reconcile ticks — a deliberate,
+  documented bet that the four paths audited above are correct, not a claim that drift is now structurally
+  impossible.
+- **k6 before/after throughput comparison deferred.** `experiments.md:797` already measured this same
+  COUNT(*)-vs-counter swap in isolation at 575× (51.21ms → 0.089ms); re-measuring it in this exact end-to-end
+  path is left to the same follow-up validation task as R-14's deferred k6 dual-replica run, for the same
+  reason — it's a performance validation activity distinct from the correctness fix itself.
+- **Surfaced, unrelated test-infrastructure fix bundled in**: the new 500-goroutine single-activity stress
+  test (R-16's own acceptance criterion) exhausted the test Postgres container's `max_connections=100`,
+  because `testDB` had no pool bound and a temporary per-test bound left idle connections that ate into the
+  next high-concurrency test's headroom. Fixed with one permanent `db.SetMaxOpenConns(50)` in this package's
+  shared `TestMain`, mirroring production's `DB_MAX_OPEN_CONNS`.
+
+### Outcome
+
+`reservation_repo.go`'s `CreateReservation` no longer runs a correlated subquery per attempt, closing a
+genuine (if previously unreachable via HTTP) concurrency bug: `TestCreateReservation_
+ConcurrentBlockedUpdate_NoStaleAvailabilityCheck` is a permanent, deterministic (not timing-dependent)
+regression test for the exact race, using the same blocked-transaction technique as the original `psql`
+reproduction. `TestCreateReservation_HighConcurrency_SingleActivity_NoOversell` (500 goroutines, one
+activity) is R-16's own stress-test acceptance criterion, passing with zero unexpected errors. All 30+
+existing repository concurrency tests remain green; `TestCreateReservation_NoOversellWithDriftedCounter` was
+replaced by `_DriftedCounterTooHigh_UndersellsNotOversells` to assert the direction the new design actually
+still guarantees. R-16, originally scoped as Phase 2 work after R-14, landed in the same session once R-14's
+own manual verification surfaced the concrete race it was meant to prevent.
