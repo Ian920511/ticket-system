@@ -16,8 +16,6 @@ type Config struct {
 	DBConnMaxLifetime      time.Duration
 	DBConnMaxIdleTime      time.Duration
 	QueueSize              int
-	QueueTimeout           time.Duration
-	QueueZSetEnabled       bool
 	QueueAdmissionWindow   int
 	QueueWaitLeaseTTL      time.Duration
 	QueueProcessingSlotTTL time.Duration
@@ -110,8 +108,6 @@ func Load() Config {
 		DBConnMaxLifetime:      getEnvDuration("DB_CONN_MAX_LIFETIME", 30*time.Minute),
 		DBConnMaxIdleTime:      getEnvDuration("DB_CONN_MAX_IDLE_TIME", 5*time.Minute),
 		QueueSize:              getEnvInt("QUEUE_SIZE", 1000),
-		QueueTimeout:           getEnvDuration("QUEUE_TIMEOUT", 500*time.Millisecond),
-		QueueZSetEnabled:       getEnvBool("QUEUE_ZSET_ENABLED", false),
 		QueueAdmissionWindow:   getEnvInt("QUEUE_ADMISSION_WINDOW", 8),
 		QueueWaitLeaseTTL:      getEnvDuration("QUEUE_WAIT_LEASE_TTL", 6*time.Second),
 		QueueProcessingSlotTTL: getEnvDuration("QUEUE_PROCESSING_SLOT_TTL", 10*time.Second),
@@ -174,19 +170,17 @@ func Load() Config {
 		}
 	}
 
-	if cfg.QueueZSetEnabled {
-		if cfg.QueueAdmissionWindow <= 0 {
-			slog.Error("QUEUE_ADMISSION_WINDOW must be > 0 when QUEUE_ZSET_ENABLED is true", "value", cfg.QueueAdmissionWindow)
-			os.Exit(1)
-		}
-		if cfg.QueueWaitLeaseTTL <= 0 {
-			slog.Error("QUEUE_WAIT_LEASE_TTL must be > 0 when QUEUE_ZSET_ENABLED is true", "value", cfg.QueueWaitLeaseTTL)
-			os.Exit(1)
-		}
-		if cfg.QueueProcessingSlotTTL <= 0 {
-			slog.Error("QUEUE_PROCESSING_SLOT_TTL must be > 0 when QUEUE_ZSET_ENABLED is true", "value", cfg.QueueProcessingSlotTTL)
-			os.Exit(1)
-		}
+	if cfg.QueueAdmissionWindow <= 0 {
+		slog.Error("QUEUE_ADMISSION_WINDOW must be > 0", "value", cfg.QueueAdmissionWindow)
+		os.Exit(1)
+	}
+	if cfg.QueueWaitLeaseTTL <= 0 {
+		slog.Error("QUEUE_WAIT_LEASE_TTL must be > 0", "value", cfg.QueueWaitLeaseTTL)
+		os.Exit(1)
+	}
+	if cfg.QueueProcessingSlotTTL <= 0 {
+		slog.Error("QUEUE_PROCESSING_SLOT_TTL must be > 0", "value", cfg.QueueProcessingSlotTTL)
+		os.Exit(1)
 	}
 
 	return cfg

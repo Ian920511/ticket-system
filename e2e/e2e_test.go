@@ -136,7 +136,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 
-	rawQueue := queue.NewRedisQueue(rdb, 100, 2*time.Second)
+	rawQueue := queue.NewRedisZSetQueue(rdb, 100, 8, 6*time.Second, 10*time.Second)
 
 	reservationRepo := repository.NewReservationRepo(testDB)
 	activityRepo := repository.NewActivityRepo(testDB)

@@ -201,6 +201,98 @@ func TestDBPoolOverrides(t *testing.T) {
 	}
 }
 
+func TestQueueDefaults(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+
+	cfg := config.Load()
+	if cfg.QueueSize != 1000 {
+		t.Errorf("expected QueueSize=1000, got %d", cfg.QueueSize)
+	}
+	if cfg.QueueAdmissionWindow != 8 {
+		t.Errorf("expected QueueAdmissionWindow=8, got %d", cfg.QueueAdmissionWindow)
+	}
+	if cfg.QueueWaitLeaseTTL != 6*time.Second {
+		t.Errorf("expected QueueWaitLeaseTTL=6s, got %v", cfg.QueueWaitLeaseTTL)
+	}
+	if cfg.QueueProcessingSlotTTL != 10*time.Second {
+		t.Errorf("expected QueueProcessingSlotTTL=10s, got %v", cfg.QueueProcessingSlotTTL)
+	}
+}
+
+func TestQueueOverrides(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+	t.Setenv("QUEUE_SIZE", "250")
+	t.Setenv("QUEUE_ADMISSION_WINDOW", "3")
+	t.Setenv("QUEUE_WAIT_LEASE_TTL", "9s")
+	t.Setenv("QUEUE_PROCESSING_SLOT_TTL", "21s")
+
+	cfg := config.Load()
+	if cfg.QueueSize != 250 {
+		t.Errorf("expected QueueSize=250, got %d", cfg.QueueSize)
+	}
+	if cfg.QueueAdmissionWindow != 3 {
+		t.Errorf("expected QueueAdmissionWindow=3, got %d", cfg.QueueAdmissionWindow)
+	}
+	if cfg.QueueWaitLeaseTTL != 9*time.Second {
+		t.Errorf("expected QueueWaitLeaseTTL=9s, got %v", cfg.QueueWaitLeaseTTL)
+	}
+	if cfg.QueueProcessingSlotTTL != 21*time.Second {
+		t.Errorf("expected QueueProcessingSlotTTL=21s, got %v", cfg.QueueProcessingSlotTTL)
+	}
+}
+
+// The three queue parameters below are validated unconditionally: since the
+// ZSET queue became the only implementation, a zero window or TTL is always a
+// boot-blocking misconfiguration, not a legacy-mode don't-care.
+
+func TestQueueAdmissionWindowZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("QUEUE_ADMISSION_WINDOW", "0")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
+func TestQueueWaitLeaseTTLZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("QUEUE_WAIT_LEASE_TTL", "0s")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
+func TestQueueProcessingSlotTTLZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("QUEUE_PROCESSING_SLOT_TTL", "0s")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
 func assertExitCode(t *testing.T, err error, want int) {
 	t.Helper()
 	if err == nil {
