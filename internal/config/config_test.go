@@ -155,6 +155,52 @@ func TestRedisOverrides(t *testing.T) {
 	}
 }
 
+func TestDBPoolDefaults(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+
+	cfg := config.Load()
+	if cfg.DBMaxOpenConns != 50 {
+		t.Errorf("expected DBMaxOpenConns=50, got %d", cfg.DBMaxOpenConns)
+	}
+	if cfg.DBMaxIdleConns != 10 {
+		t.Errorf("expected DBMaxIdleConns=10, got %d", cfg.DBMaxIdleConns)
+	}
+	if cfg.DBConnMaxLifetime != 30*time.Minute {
+		t.Errorf("expected DBConnMaxLifetime=30m, got %v", cfg.DBConnMaxLifetime)
+	}
+	if cfg.DBConnMaxIdleTime != 5*time.Minute {
+		t.Errorf("expected DBConnMaxIdleTime=5m, got %v", cfg.DBConnMaxIdleTime)
+	}
+}
+
+func TestDBPoolOverrides(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+	t.Setenv("DB_MAX_OPEN_CONNS", "75")
+	t.Setenv("DB_MAX_IDLE_CONNS", "50")
+	t.Setenv("DB_CONN_MAX_LIFETIME", "15m")
+	t.Setenv("DB_CONN_MAX_IDLE_TIME", "2m")
+
+	cfg := config.Load()
+	if cfg.DBMaxOpenConns != 75 {
+		t.Errorf("expected DBMaxOpenConns=75, got %d", cfg.DBMaxOpenConns)
+	}
+	if cfg.DBMaxIdleConns != 50 {
+		t.Errorf("expected DBMaxIdleConns=50, got %d", cfg.DBMaxIdleConns)
+	}
+	if cfg.DBConnMaxLifetime != 15*time.Minute {
+		t.Errorf("expected DBConnMaxLifetime=15m, got %v", cfg.DBConnMaxLifetime)
+	}
+	if cfg.DBConnMaxIdleTime != 2*time.Minute {
+		t.Errorf("expected DBConnMaxIdleTime=2m, got %v", cfg.DBConnMaxIdleTime)
+	}
+}
+
 func assertExitCode(t *testing.T, err error, want int) {
 	t.Helper()
 	if err == nil {

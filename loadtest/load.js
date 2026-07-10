@@ -2,29 +2,46 @@
  * Load test — two concurrent scenarios, ~5 minutes.
  *
  * Scenarios:
- *   browse           — 1000 constant VUs browsing activity listings (read-heavy)
- *   reservation_flow — ramp 0→333→333→0 VUs running the full reservation flow (write-heavy)
+ *   browse           — BROWSE_VUS constant VUs browsing activity listings (read-heavy)
+ *   reservation_flow — ramp 0→RESERVATION_VUS→RESERVATION_VUS→0 running the full
+ *                      reservation flow (write-heavy)
+ *
+ * VU counts default to a light local sanity-check load. Override via env vars to
+ * reproduce the pool-saturation scenario in experiments.md's DB Connection Pool
+ * Sizing experiment (R-18).
  *
  * Thresholds:
  *   browse p95 < 300 ms, reservation_flow p95 < 1 000 ms, error rate < 5 %
+ *   (at pool-saturation scale these are expected to fail for undersized pools —
+ *   that's the phenomenon under measurement, not a broken script)
  *
  * Required env vars:
  *   BASE_URL        (default: http://localhost:8080)
  *   ADMIN_EMAIL     (default: admin@loadtest.test)
  *   ADMIN_PASSWORD  (default: AdminLoad123!)
  *
- * Run:
+ * Optional env vars:
+ *   BROWSE_VUS       constant VUs for the browse scenario   (default: 30)
+ *   RESERVATION_VUS  peak ramp target for reservation_flow  (default: 10)
+ *
+ * Run (default light load):
  *   k6 run loadtest/load.js
+ *
+ * Run (reproduce the 1,333-VU pool-saturation scenario):
+ *   BROWSE_VUS=1000 RESERVATION_VUS=333 k6 run loadtest/load.js
  */
 import { check, sleep } from 'k6';
 import http from 'k6/http';
 import { BASE_URL, login, createActivity, register, createReservation, confirmReservation } from './utils.js';
 
+const BROWSE_VUS = Number(__ENV.BROWSE_VUS) || 30;
+const RESERVATION_VUS = Number(__ENV.RESERVATION_VUS) || 10;
+
 export const options = {
   scenarios: {
     browse: {
       executor: 'constant-vus',
-      vus: 30,
+      vus: BROWSE_VUS,
       duration: '5m',
       exec: 'browseActivities',
     },
@@ -32,9 +49,9 @@ export const options = {
       executor: 'ramping-vus',
       startVUs: 0,
       stages: [
-        { duration: '1m', target: 10 },  // ramp up
-        { duration: '3m', target: 10 },  // hold
-        { duration: '1m', target: 0 },    // ramp down
+        { duration: '1m', target: RESERVATION_VUS },  // ramp up
+        { duration: '3m', target: RESERVATION_VUS },  // hold
+        { duration: '1m', target: 0 },                  // ramp down
       ],
       exec: 'reservationFlow',
     },
@@ -97,7 +114,7 @@ export function reservationFlow(data) {
   const password = 'TestPass123!';
 
   const regRes = register(email, password);
-  if (!check(regRes, { 'register 200': (r) => r.status === 200 })) {
+  if (!check(regRes, { 'register 201': (r) => r.status === 201 })) {
     sleep(1);
     return;
   }

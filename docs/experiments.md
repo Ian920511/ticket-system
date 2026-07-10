@@ -1492,3 +1492,206 @@ materialization, ~12–28 ms uniformly across offsets at 50k rows) to a query th
 of position (~0.02–0.03 ms, bounded by `limit+1` rows through an existing index). No new index was
 required for either table. R-17's acceptance criterion — `EXPLAIN ANALYZE` evidence of the O(offset) →
 O(page) shift — is met for both endpoints.
+
+---
+
+## Experiment: DB Connection Pool Sizing — 25 vs 50 vs 100 (R-18)
+
+### Sizing Formula — Starting Point
+
+Two starting-point lenses, per the roadmap's instruction to begin from a formula rather than guessing:
+
+1. **Core-count formula** (`connections ≈ cores × 2 + effective_spindle_count`): the local test machine
+   has 8 cores (`sysctl -n hw.ncpu`); for SSD/NVMe storage, effective spindle count is conventionally
+   ~1. This gives **8×2+1 = 17** — a number *lower* than the already-proven-insufficient default of 25.
+   This undershoot is diagnostic, not a formula error: the formula estimates the point past which more
+   connections mostly add CPU context-switching overhead for queries *concurrently executing* on the DB
+   server. It says nothing about client-side request-queueing depth, which is this system's actual
+   bottleneck — 1,333 concurrent HTTP callers queueing for a much smaller number of short-lived
+   connections, as the original experiment above already established. The formula is a reasonable
+   starting anchor per the roadmap's instruction, but it is not expected to be the right answer here, and
+   it wasn't.
+
+2. **Budget-allocation lens** (the roadmap's stated alternative): Postgres's `max_connections=100`
+   (image default, unmodified) with `superuser_reserved_connections=3` leaves a ~97-connection ceiling
+   for a single instance before Postgres itself starts refusing connections.
+
+25/50/100 was chosen to bracket both lenses: below the core-count formula's neighborhood, at a plausible
+middle value, and at the practical ceiling of the budget-allocation lens.
+
+### Setup
+
+- Tool: k6, same two scenarios as the original Load Test Scaling experiment above, reused via
+  `loadtest/load.js` (now parameterized: `BROWSE_VUS`/`RESERVATION_VUS` env vars, added by this task;
+  defaults unchanged at 30/10 for light local runs).
+- `BROWSE_VUS=1000 RESERVATION_VUS=333` — reproduces the original experiment's 1,333-total-VU
+  pool-saturation scale.
+- Containerized api via `docker compose up -d --force-recreate api` between runs, with
+  `DB_MAX_OPEN_CONNS`/`DB_MAX_IDLE_CONNS`/`DB_CONN_MAX_LIFETIME`/`DB_CONN_MAX_IDLE_TIME` passed through
+  as environment overrides. (`docker-compose.yml` previously did not pass any of these through at all —
+  the containerized api always used the Go-level defaults regardless of `.env`; fixed as part of this
+  task, since otherwise the tuning work would be inert under docker-compose.)
+- `DB_MAX_IDLE_CONNS` held fixed at **10** across all three runs — deliberate. Under the sustained
+  saturation this sweep creates, a returned connection is immediately reacquired by the next queued
+  goroutine before it idles long enough to hit the idle cap, so this keeps the sweep a genuine
+  single-variable experiment on `DB_MAX_OPEN_CONNS` (confirmed by the pool metrics below: `idle=0`
+  throughout peak load in every run).
+- Rate limiter disabled (`RATE_LIMIT_ENABLED=false`).
+- Postgres `max_connections=100`, `superuser_reserved_connections=3` — image defaults, untouched.
+- Activity: 17,000 tickets (unchanged from the original experiment; `load.js`'s `setup()`).
+
+**Methodology correction found during this experiment.** `loadtest/load.js`'s `reservationFlow()`
+checked the register response for HTTP `200`, but `POST /v1/register` actually returns `201 Created`
+(matching its own Swagger annotation and `ConfirmReservation`'s sibling check, which correctly expects
+`201`). Since that check gated whether the function continued, the `reservation_flow` scenario had —
+since the commit that reduced its VU counts for local testing — never once reached login/reserve/confirm;
+it only ever retried `register()` in a loop, sleeping 1s between attempts. `git blame` confirms this
+predates this task. It was fixed (`200` → `201`) here because it directly blocks this experiment's own
+goal of measuring the real write path; a discarded pre-fix N=25 run showed a 0% pass rate on that check
+for 100% of `reservation_flow` iterations (23,057 out of 23,057), confirming the bug was total, not
+partial. **The original "Load Test Scaling — 30 VU vs 1,000 VU" experiment's `reservation_flow` numbers
+above almost certainly have the same flaw** — those figures should be read as register-retry-loop
+latency, not full register→login→reserve→confirm latency. This also means the results below are not
+directly comparable to that experiment's table: this sweep's `browse` p95 is measurably worse at the same
+`DB_MAX_OPEN_CONNS=25` (1.20s here vs. 534ms there) because this run has genuine reserve/confirm write
+traffic competing for the same connections, which the original run never actually generated. This sweep
+is the more realistic measurement of the two.
+
+### Load Parameters
+
+| Parameter              | N=25 Run | N=50 Run | N=100 Run |
+|-------------------------|----------|----------|-----------|
+| DB_MAX_OPEN_CONNS        | 25       | 50       | 100       |
+| DB_MAX_IDLE_CONNS        | 10       | 10       | 10        |
+| browse VUs               | 1,000    | 1,000    | 1,000     |
+| reservation VUs (peak)   | 333      | 333      | 333       |
+| Total max VUs            | 1,333    | 1,333    | 1,333     |
+| Duration                 | 5 min    | 5 min    | 5 min     |
+| Tickets (activity)       | 17,000   | 17,000   | 17,000    |
+
+### Results
+
+#### Thresholds
+
+| Metric                 | Threshold | N=25      | N=50      | N=100     |
+|--------------------------|-----------|-----------|-----------|-----------|
+| browse p(95)              | < 300ms   | ✗ 1.20s   | ✗ 629ms   | ✗ 582ms   |
+| reservation_flow p(95)    | < 1,000ms | ✗ 10.75s  | ✗ 10.47s  | ✗ 10.46s  |
+| error rate                 | < 5%      | ✓ 0.71%   | ✓ 0.53%   | ✓ 0.58%   |
+
+#### HTTP Latency
+
+| Metric | N=25 browse | N=50 browse | N=100 browse | N=25 reservation | N=50 reservation | N=100 reservation |
+|--------|-------------|-------------|---------------|-------------------|--------------------|----------------------|
+| avg    | 279ms       | 159ms       | 179ms         | 2.48s             | 2.17s              | 2.51s                |
+| med    | 80.5ms      | 58.4ms      | 81.4ms        | 655ms             | 558ms              | 667ms                |
+| p90    | 766ms       | 397ms       | 388ms         | 10.35s            | 10.23s             | 10.26s               |
+| p95    | 1.20s       | 629ms       | 582ms         | 10.75s            | 10.47s             | 10.46s               |
+
+#### Throughput
+
+| Metric              | N=25    | N=50      | N=100   |
+|----------------------|---------|-----------|---------|
+| Total HTTP requests   | 727,635 | 1,002,368 | 940,982 |
+| RPS                   | 2,420   | 3,244     | 3,055   |
+| http_req_failed       | 0.71%   | 0.53%     | 0.58%   |
+| Data received         | 1.1 GB  | 1.6 GB    | 1.6 GB  |
+
+#### DB Pool Metrics at Peak Load
+
+Sampled from `:9090/metrics` (`db_connections_*`, backed by `sql.DB.Stats()`) every 30s during each run.
+
+| N   | db_connections_open (steady state) | db_connections_idle | db_connections_waited_total (run delta) | Notable |
+|-----|--------------------------------------|----------------------|--------------------------------------------|---------|
+| 25  | 25, pinned                           | 0                    | 521K → 1.07M (+549K)                       | Fully saturated the entire run |
+| 50  | 50, one brief dip to 36              | 0 (dip: 4)           | 98K → 841K (+743K)                         | Fully saturated almost the entire run |
+| 100 | 100, brief dips to 47/59/75          | 0 (dips always held exactly 10 idle) | 34K → 775K (+741K)       | Fully saturated most of the run; **a concurrent admin `psql` connection was refused — `sorry, too many clients already`** — while the api's own pool held exactly 100 connections, confirming zero headroom left in Postgres's `max_connections=100` |
+
+#### ConnMaxIdleTime Reclaim (post-N=100 run, no further load)
+
+| t+     | db_connections_open / idle |
+|--------|------------------------------|
+| 0 min  | 10 / 10                      |
+| 3 min  | 10 / 10                      |
+| 6 min  | 1 / 1                         |
+
+`SetConnMaxIdleTime(5m)` — new in this task, previously absent from the codebase entirely — measurably
+reclaims connections: the drop from 10→1 lands after the 5-minute idle threshold (between t+3 and t+6),
+not before, confirming real behavior rather than a compiling no-op. (The immediate 100→10 drop at t+0 is
+`MaxIdleConns=10` capping the steady-state idle pool the instant load stops — a separate, pre-existing
+mechanism, not evidence of `ConnMaxIdleTime`.)
+
+### Observation
+
+- **`browse` (read-only) scales predictably with pool size, with clear diminishing returns.** 25→50
+  connections cuts browse p95 by 48% (1.20s → 629ms); 50→100 cuts it by only 7.5% further
+  (629ms → 582ms). This is the inflection point the roadmap asked this sweep to find: the first 25
+  additional connections buy most of the available improvement, and the next 50 buy comparatively little.
+
+- **`reservation_flow` does not respond to pool size at all** — p95 stays inside a 3% band (10.75s →
+  10.47s → 10.46s) across all three runs. `POST /v1/register` (`bcrypt.GenerateFromPassword`) and
+  `POST /v1/login` (`bcrypt.CompareHashAndPassword`) both run at `bcrypt.DefaultCost` — CPU-bound work,
+  independent of DB connections. With up to 333 concurrent `reservation_flow` VUs each generating a
+  fresh user and logging in every iteration, and only 8 CPU cores on the test machine, this is consistent
+  with bcrypt hashing — not DB connection availability — dominating that scenario's tail latency.
+  Increasing `DB_MAX_OPEN_CONNS` further would not be expected to help this scenario; that is a separate
+  CPU-capacity question outside this item's scope.
+
+- **Throughput does not improve monotonically past 50.** RPS rises 25→50 (2,420 → 3,244, +34%) but
+  *dips* 50→100 (3,244 → 3,055, −5.8%). Connections past the useful point add Postgres-side bookkeeping
+  overhead (connection/lock-manager contention) without a corresponding benefit — a concrete instance of
+  the general "more connections ≠ more throughput past a point" caution behind connection-pooling
+  guidance.
+
+- **100 connections leaves zero headroom in Postgres's own budget.** At `DB_MAX_OPEN_CONNS=100` under
+  peak load, the api's pool alone reached exactly 100 open connections — precisely Postgres's
+  `max_connections=100` — and a concurrent admin `psql` connection attempt was refused outright. This is
+  the risk the roadmap's own phrasing anticipated ("Postgres 端 max_connections 的預算分配") and it is now
+  empirically confirmed rather than theoretical: running at 100 is unsafe in practice, since it starves
+  out any other legitimate connection (migrations, monitoring, a second replica).
+
+### Dual-Replica Connection Budget
+
+Formula: `per-replica DB_MAX_OPEN_CONNS ≈ (max_connections - headroom) / N`, where `headroom` reserves
+`superuser_reserved_connections` (3, default) plus a margin for admin/migration/monitoring connections
+(`migrate-test`, `psql`, health tooling) — call it 10 total.
+
+| Replicas (N) | Effective budget = (100 − 10) / N | vs. this sweep's empirical sweet spot (50) |
+|--------------|--------------------------------------|-----------------------------------------------|
+| 1            | 90                                   | Untested at this sweep; the 100-run's throughput dip suggests 90 may not help much over 50 either — the sweep's own 50 recommendation stands for N=1 |
+| 2            | 45                                   | Close to 50 — reassuring alignment between the formula and the empirical result |
+| 3            | 30                                   | Between this sweep's 25 and 50 runs — expect some of the 25-run's pool pressure (browse p95 ≈ 1s territory) to reappear |
+
+This is documented math, not a live multi-replica k6 run — out of scope for this S-sized item. R-18's own
+acceptance criteria is an experiments.md section plus a `.env.example` update, not a live dual-replica
+sweep; that belongs to Phase 2's overall done-definition (2 replicas + full k6 suite), likely a dedicated
+later task once a second replica is actually stood up (R-20-adjacent).
+
+### Conclusion
+
+1. The default `DB_MAX_OPEN_CONNS=25` is confirmed, again, as an unnecessarily tight ceiling for
+   `browse`-style read traffic at high concurrency — but it is not the root cause of `reservation_flow`'s
+   tail latency, which is dominated by bcrypt CPU cost instead.
+
+2. **`DB_MAX_OPEN_CONNS=50`** is the recommended value. It captures the large majority of the available
+   pool-related latency improvement (the 25→50 step delivers a 48% browse p95 reduction; 50→100 delivers
+   only 7.5% more), without 100's throughput regression or its complete consumption of Postgres's
+   connection budget.
+
+3. **`DB_MAX_IDLE_CONNS=10`** is unchanged. The sweep held it fixed by design (see Setup), and since all
+   three runs saturate the pool during load (`idle=0`), this dimension wasn't exercised by the sweep
+   itself — 10 remains a reasonable steady-state floor for post-load idle capacity.
+
+4. **`DB_CONN_MAX_IDLE_TIME=5m`** (new setting, added by this task) is confirmed working empirically:
+   idle connections measurably reclaim after the 5-minute window (10 → 1 between t+3min and t+6min
+   post-load).
+
+5. For a future multi-replica deployment, start from the Dual-Replica Connection Budget table above, but
+   re-sweep rather than assume the formula holds exactly — this experiment only validates the
+   single-instance case.
+
+6. Separately from pool sizing: `loadtest/load.js`'s `reservationFlow()` had a latent register-status
+   check bug (expected `200`, actual `201`) that silently prevented the scenario from ever exercising
+   login/reserve/confirm since the commit that reduced its VU counts. Fixed here as a prerequisite for
+   this experiment; also affects how the original Load Test Scaling experiment's `reservation_flow`
+   numbers should be read (see Setup above).

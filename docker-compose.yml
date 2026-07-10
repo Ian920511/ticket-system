@@ -11,6 +11,10 @@ services:
         condition: service_started
     environment:
       DATABASE_URL: "postgres://${POSTGRES_USER:-ticket}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ticketdb}?sslmode=disable"
+      DB_MAX_OPEN_CONNS: "${DB_MAX_OPEN_CONNS:-50}"
+      DB_MAX_IDLE_CONNS: "${DB_MAX_IDLE_CONNS:-10}"
+      DB_CONN_MAX_LIFETIME: "${DB_CONN_MAX_LIFETIME:-30m}"
+      DB_CONN_MAX_IDLE_TIME: "${DB_CONN_MAX_IDLE_TIME:-5m}"
       REDIS_URL: "redis:6379"
       TRACING_ENABLED: "true"
       OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger:4317"
@@ -23,6 +27,7 @@ services:
       RATE_LIMIT_ENABLED: "${RATE_LIMIT_ENABLED:-true}"
     ports:
       - "8080:8080"
+      - "9090:9090"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]

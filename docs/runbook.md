@@ -117,9 +117,10 @@ openssl rand -hex 32
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DB_MAX_OPEN_CONNS` | `25` | Max open connections |
+| `DB_MAX_OPEN_CONNS` | `50` | Max open connections |
 | `DB_MAX_IDLE_CONNS` | `10` | Max idle connections |
 | `DB_CONN_MAX_LIFETIME` | `30m` | Connection max lifetime |
+| `DB_CONN_MAX_IDLE_TIME` | `5m` | Idle connection reclaim window |
 
 ### Queue (traffic shaping)
 
@@ -833,7 +834,10 @@ GitHub Actions runs on every push/PR:
 **Cause:** All `DB_MAX_OPEN_CONNS` connections are in use.
 
 **Resolution:**
-1. Increase `DB_MAX_OPEN_CONNS` (default 25) — monitor PostgreSQL `max_connections`
+1. Increase `DB_MAX_OPEN_CONNS` (default 50) — monitor PostgreSQL `max_connections`; a k6 sweep
+   (docs/experiments.md, R-18) found diminishing latency returns and a throughput dip past 50, and
+   confirmed 100 leaves zero headroom against the default `max_connections=100` — re-sweep before
+   raising further rather than assuming linear improvement
 2. Identify slow queries holding connections (check `pg_stat_activity`)
 3. Reduce request concurrency via queue tuning
 

@@ -318,17 +318,26 @@ docker compose --profile loadtest run --rm k6 run /loadtest/smoke.js
 
 Thresholds: p95 < 500ms, error rate < 1%
 
-#### Load Test — sustained concurrent load (up to 1,333 VUs, 5 min)
+#### Load Test — sustained concurrent load (5 min)
 
 Two concurrent scenarios:
 
 | Scenario | VUs | Pattern | Thresholds |
 |----------|-----|---------|------------|
-| `browse` | 1,000 constant | GET /activities + detail | p95 < 300ms |
-| `reservation_flow` | 0→333→0 (ramp) | register → login → reserve → confirm | p95 < 1,000ms |
+| `browse` | 30 constant (default) | GET /activities + detail | p95 < 300ms |
+| `reservation_flow` | 0→10→0 (ramp, default) | register → login → reserve → confirm | p95 < 1,000ms |
 
 ```bash
 docker compose --profile loadtest run --rm k6 run /loadtest/load.js
+```
+
+VU counts default to a light sanity check. Override `BROWSE_VUS`/`RESERVATION_VUS` to
+reproduce the pool-saturation scenario (up to 1,333 VUs) documented in
+`docs/experiments.md`'s DB Connection Pool Sizing experiment:
+
+```bash
+BROWSE_VUS=1000 RESERVATION_VUS=333 \
+  docker compose --profile loadtest run --rm -e BROWSE_VUS -e RESERVATION_VUS k6 run /loadtest/load.js
 ```
 
 Overall error rate threshold: < 5% (409 sold-out responses are excluded).

@@ -127,6 +127,7 @@ func mustConnectDB(cfg config.Config, logger *slog.Logger) *sql.DB {
 	db.SetMaxOpenConns(cfg.DBMaxOpenConns)
 	db.SetMaxIdleConns(cfg.DBMaxIdleConns)
 	db.SetConnMaxLifetime(cfg.DBConnMaxLifetime)
+	db.SetConnMaxIdleTime(cfg.DBConnMaxIdleTime)
 
 	if err := db.Ping(); err != nil {
 		logger.Error("failed to ping db", "error", err)

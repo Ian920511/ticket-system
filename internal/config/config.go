@@ -14,6 +14,7 @@ type Config struct {
 	DBMaxOpenConns         int
 	DBMaxIdleConns         int
 	DBConnMaxLifetime      time.Duration
+	DBConnMaxIdleTime      time.Duration
 	QueueSize              int
 	QueueTimeout           time.Duration
 	QueueZSetEnabled       bool
@@ -104,9 +105,10 @@ func Load() Config {
 	cfg := Config{
 		DatabaseURL:            dbURL,
 		ServerAddr:             getEnv("SERVER_ADDR", ":8080"),
-		DBMaxOpenConns:         getEnvInt("DB_MAX_OPEN_CONNS", 25),
+		DBMaxOpenConns:         getEnvInt("DB_MAX_OPEN_CONNS", 50),
 		DBMaxIdleConns:         getEnvInt("DB_MAX_IDLE_CONNS", 10),
 		DBConnMaxLifetime:      getEnvDuration("DB_CONN_MAX_LIFETIME", 30*time.Minute),
+		DBConnMaxIdleTime:      getEnvDuration("DB_CONN_MAX_IDLE_TIME", 5*time.Minute),
 		QueueSize:              getEnvInt("QUEUE_SIZE", 1000),
 		QueueTimeout:           getEnvDuration("QUEUE_TIMEOUT", 500*time.Millisecond),
 		QueueZSetEnabled:       getEnvBool("QUEUE_ZSET_ENABLED", false),
