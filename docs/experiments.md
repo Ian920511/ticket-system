@@ -1695,3 +1695,170 @@ later task once a second replica is actually stood up (R-20-adjacent).
    login/reserve/confirm since the commit that reduced its VU counts. Fixed here as a prerequisite for
    this experiment; also affects how the original Load Test Scaling experiment's `reservation_flow`
    numbers should be read (see Setup above).
+
+## Experiment: Reservations Overlapping Index Cleanup (R-19)
+
+### Objective
+
+`reservations` is the hottest write table in the system, but carried three heavily overlapping partial
+indexes — all leading with `user_id`, all `WHERE status = 'active'` — added by three separate migrations:
+
+| Index | Definition | Migration |
+|---|---|---|
+| `idx_reservations_user_active` | `(user_id, expires_at) WHERE status='active'` | `20260225000001` |
+| `idx_reservations_user_activity_active` | `(user_id, activity_id) WHERE status='active'` | `20260225000002` |
+| `idx_reservations_user_active_created` | `(user_id, created_at DESC) WHERE status='active'` | `20260304000002` |
+
+Every reservation state transition (create/confirm/cancel/expire) pays the write cost of maintaining all
+three. The roadmap explicitly forbids deciding which to drop by inspection alone: measure
+`pg_stat_user_indexes.idx_scan` after a k6 run, drop only what shows zero usage, and use
+`DROP INDEX CONCURRENTLY` since this table cannot tolerate a blocking lock.
+
+### Setup
+
+- Tool: k6, `loadtest/load.js`, same `BROWSE_VUS=1000 RESERVATION_VUS=333` scale as R-18 (reused for
+  consistency and because it's already proven to generate substantial write volume).
+- **Script change**: `reservationFlow()` previously never called `GET /v1/users/me` — the query backing
+  `idx_reservations_user_active_created` per that migration's own comment. Added a `getMe(token)` call
+  (already exported, unused, in `loadtest/utils.js`) right after `createReservation` succeeds and before
+  `confirmReservation`, so the measurement actually exercises all three candidate indexes' real access
+  patterns instead of silently missing one.
+- Environment: docker-compose `postgres` (5432, `ticketdb`), `DB_MAX_OPEN_CONNS=50` (R-18 default),
+  `RESERVATION_TTL=30s` (code default, not overridden by docker-compose.yml).
+- `pg_stat_reset()` run immediately before each measurement pass for a clean `idx_scan` baseline.
+
+### Methodology problem found during this experiment
+
+A first pass — `pg_stat_reset()` then one `BROWSE_VUS=1000 RESERVATION_VUS=333` run of the (now-fixed)
+script — reported **zero** `idx_scan` for all three candidates, including
+`idx_reservations_user_active_created`, even though the `get_me 200` check confirmed `GET /v1/users/me`
+was called 5,659 times successfully. Taken at face value, the literal roadmap instruction ("one k6 pass,
+zero-scan → drop") would say to drop all three, including the one a migration comment explicitly says is
+required.
+
+Root cause, confirmed via direct inspection: `reservations` after that run held 16,540 rows but only
+1,888 kB (≈236 pages) — and, more importantly, all four `WHERE status='active'` partial indexes
+(including the out-of-scope `idx_reservations_active_expires_at`, used by batch expiry) only ever index
+the *currently-active* subset, not full table history. With `RESERVATION_TTL=30s` and `load.js`'s flow
+confirming almost immediately after creating, the concurrently-active population at any instant during
+the run was only a handful of rows — far too small for Postgres's planner to prefer any of the
+`user_id`-led partial indexes over a trivially-cheap alternative. This is a **data-scale confound in the
+measurement, not evidence of true production usage** — exactly the kind of mistake the roadmap's
+"measure, don't guess" instruction exists to prevent, just one level deeper than expected (the *first*
+measurement was misleading too).
+
+Verified directly with `EXPLAIN ANALYZE` against a real, matching row:
+
+```
+-- 1 concurrently-active row in the whole table
+Sort  (cost=8.16..8.16 rows=1 width=40) (actual rows=1 loops=1)
+  ->  Index Scan using idx_reservations_active_expires_at on reservations
+        Index Cond: (expires_at > now())
+        Filter: (user_id = '...'::uuid)
+```
+
+— `GetActiveReservations` reached for the *other*, out-of-scope `expires_at`-led active index instead of
+any of the three candidates, purely because the active subset was tiny.
+
+**Fix**: rebuilt the measurement at a realistic concurrently-active scale (~15,000 rows, matching the
+order of magnitude the pre-R-16 `experiments.md` entries needed before bitmap/index scans started
+winning over sequential scans for this table). Two ways this was done, both verified to leave
+`ticket_stock` byte-for-byte consistent afterward (`confirmed_quantity`/`active_reservations` checked
+before and after against `SELECT COUNT(*) ... WHERE status='active'`):
+
+1. A combined k6 script (`register → login → createReservation → getMe → createReservation-again`,
+   deliberately never confirming) run against real user accounts, exercising both target query shapes
+   while genuinely concurrent — real API calls only, so `ticket_stock.active_reservations` stays
+   consistent and self-heals via the normal expire path once `RESERVATION_TTL` elapses. This bracketed
+   the crossover point (~700–1,000 concurrent active rows was still not enough to flip the plan choice).
+2. A direct bulk `INSERT ... SELECT DISTINCT user_id ... LIMIT 15000` of genuinely `'active'` rows
+   (verified against real, existing, FK-valid `user_id`s) to reach realistic scale immediately, followed
+   by `ANALYZE`, then real query executions (not just `EXPLAIN`) against 200 real user IDs from that
+   batch, then immediate cleanup (`DELETE ... WHERE status='active'`) and a `ticket_stock` consistency
+   check. This path never touches `ticket_stock` (it isn't in the write path for a raw `INSERT`), so the
+   before/after check confirms no drift was introduced.
+
+### Results — `idx_scan` at small scale (single default-scale k6 run, ~16.5k total rows, active population ≈ 0–5 concurrently)
+
+| Index | idx_scan |
+|---|---|
+| `idx_reservations_user_active` | 0 |
+| `idx_reservations_user_activity_active` | 0 |
+| `idx_reservations_user_active_created` | 0 |
+| `idx_reservations_active_expires_at` (out of scope) | 16,155 |
+| `idx_reservations_activity_status` (out of scope) | 893 |
+
+### Results — `idx_scan` at realistic scale (15,000 concurrently-active rows, 200 real executions of both target query shapes)
+
+| Index | idx_scan |
+|---|---|
+| `idx_reservations_user_active` | **0** |
+| `idx_reservations_user_activity_active` | **0** |
+| `idx_reservations_user_active_created` | **400** (200 × `GetActiveReservations` + 200 × `CreateReservation`'s EXISTS check, via `BitmapOr`) |
+| `idx_reservations_user_activity_confirmed` (out of scope) | 200 |
+
+`EXPLAIN ANALYZE` at this scale confirms the plan choice directly:
+
+```
+-- GetActiveReservations, 15,000 concurrently-active rows
+Index Scan using idx_reservations_user_active_created on reservations
+  Index Cond: (user_id = '...'::uuid)
+  Filter: (expires_at > now())
+
+-- CreateReservation's one-ticket-per-activity EXISTS check, same scale
+Bitmap Heap Scan on reservations
+  Recheck Cond: ((user_id=... AND activity_id=20 AND status='confirmed')
+                 OR (user_id=... AND status='active'))
+  ->  BitmapOr
+        ->  Bitmap Index Scan on idx_reservations_user_activity_confirmed
+        ->  Bitmap Index Scan on idx_reservations_user_active_created
+```
+
+Notably, `idx_reservations_user_activity_active` — the index whose columns `(user_id, activity_id)` look
+like the most literal match for the EXISTS check — is *not* the one the planner picks for the active leg
+even at this scale. `idx_reservations_user_active_created` covers it instead via `BitmapOr`, leaving
+`idx_reservations_user_activity_active` with zero scans in every scenario tested (0, 1, ~700–1,000, and
+15,000 concurrently-active rows).
+
+### Results — write-path p95, before vs. after dropping the two unused indexes
+
+Same `BROWSE_VUS=1000 RESERVATION_VUS=333` k6 run, before migration vs. after `docker compose up -d
+--build api` picked up the new migration (rebuild required — `migrations/` is baked into the image at
+build time, so `--force-recreate` alone is not sufficient, unlike R-18's env-var-only changes).
+
+| Metric | Before (8 indexes) | After (6 indexes) | Δ |
+|---|---|---|---|
+| `reservation_flow` p95 | 10,434.5ms | 10,413.5ms | −21ms (flat, within noise) |
+| `reservation_flow` p90 | 10,100.2ms | 10,061.3ms | flat |
+| `reservation_flow` med | 454.9ms | 444.2ms | flat |
+| `browse` p95 | 946.0ms | 945.4ms | flat |
+| `http_req_failed` | 0.508% | 0.499% | flat |
+| `get_me 200` check | 5,659/5,659 pass | present, passing | — |
+
+No regression — the flat-to-slightly-improved numbers are consistent with removing two indexes' write
+maintenance cost against a write path whose latency is otherwise dominated by `bcrypt.DefaultCost` (per
+R-18), not index count.
+
+### Conclusion
+
+1. **Dropped** (zero `idx_scan` at every tested scale, including a realistic 15,000-row concurrently-active
+   population): `idx_reservations_user_active` and `idx_reservations_user_activity_active`. Migration:
+   `migrations/20260710084116_drop_unused_reservations_indexes.sql`, using `DROP INDEX CONCURRENTLY` (and
+   `-- +goose NO TRANSACTION`, this repo's first use of both — required since `CONCURRENTLY` cannot run
+   inside a transaction block).
+
+2. **Kept**: `idx_reservations_user_active_created` — confirmed necessary at realistic scale for both
+   `GetActiveReservations` (`GET /v1/users/me`) directly and as `CreateReservation`'s EXISTS-check active
+   leg via `BitmapOr`. A single small-scale k6 pass alone would have wrongly flagged this one too; the
+   fix was recognizing that `WHERE status='active'` partial indexes on this table are sized by
+   *concurrently*-active reservation count, not total historical row count, and `RESERVATION_TTL=30s`
+   combined with `load.js`'s immediate-confirm flow keeps that population too small to matter unless
+   deliberately built up for the measurement.
+
+3. **Methodological note for future index-cleanup work on this table**: "one k6 pass, check `idx_scan`"
+   is necessary but not sufficient when the index in question is a `WHERE status='active'`-style partial
+   index gated by a short TTL — the measurement must independently ensure the *concurrently-active*
+   population reaches a realistic order of magnitude, not just that overall request volume is high.
+
+4. All existing tests (`make test-all`) pass unchanged after the drop — expected, since no application
+   SQL text or transaction logic changed, only which existing, already-correct index the planner picks.

@@ -32,7 +32,7 @@
  */
 import { check, sleep } from 'k6';
 import http from 'k6/http';
-import { BASE_URL, login, createActivity, register, createReservation, confirmReservation } from './utils.js';
+import { BASE_URL, login, createActivity, register, createReservation, confirmReservation, getMe } from './utils.js';
 
 const BROWSE_VUS = Number(__ENV.BROWSE_VUS) || 30;
 const RESERVATION_VUS = Number(__ENV.RESERVATION_VUS) || 10;
@@ -131,6 +131,9 @@ export function reservationFlow(data) {
     sleep(1);
     return;
   }
+
+  const meRes = getMe(token);
+  check(meRes, { 'get_me 200': (r) => r.status === 200 });
 
   const confirmRes = confirmReservation(resId, token);
   check(confirmRes, { 'confirm 200': (r) => r.status === 200 });
