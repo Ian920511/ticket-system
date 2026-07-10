@@ -69,12 +69,12 @@ Client Request
 POST /v1/reservations
         │
         ▼
- Enqueue(userID) ──► Redis FIFO list (LPUSH)
+ Enqueue(userID) ──► Redis waiting ZSET (ZADD, seq-scored FIFO)
         │                     │
-        │              Dispatcher pops from tail
-        │              (BLMOVE → processing slot)
+        │              admission: rank < W AND
+        │              admitted count < W (shared Lua)
         ▼
- WaitTurn(token) ◄── ready signal (Go channel)
+ WaitTurn(token) ──── polls own ZRANK (adaptive interval)
         │
         ▼
  CreateReservation (DB)
@@ -297,6 +297,10 @@ make test-all
 ```
 
 > The target runs with `-p 1`, required to prevent parallel `TRUNCATE` conflicts between packages that share the test database, and to serialize the first-run migrations each package's `TestMain` applies.
+>
+> It also forces `-count=1`: without it, an unchanged source tree makes `go test` replay cached
+> `ok` results without touching the database at all — which silently defeats the point of a full
+> verification run (e.g. against a freshly recreated test DB).
 
 ### E2E Tests
 
@@ -340,7 +344,37 @@ BROWSE_VUS=1000 RESERVATION_VUS=333 \
   docker compose --profile loadtest run --rm -e BROWSE_VUS -e RESERVATION_VUS k6 run /loadtest/load.js
 ```
 
-Overall error rate threshold: < 5% (409 sold-out responses are excluded).
+Overall error rate threshold: < 5%. Note that k6's `http_req_failed` counts every 4xx —
+including expected 409 sold-out/duplicate responses; the default scenario stays under the
+threshold by giving each iteration a fresh user against a large-stock activity, not by
+excluding 409s.
+
+#### Single-activity hot-row / sellout scenarios
+
+`loadtest/hotspot.js` drives every request at ONE activity with pre-registered users
+(bcrypt kept out of the measurement window). `MODE=churn` (default) loops reserve→cancel for
+hot-row throughput measurements; `MODE=sellout` has each user attempt exactly one
+reserve-and-hold, for oversell/starvation acceptance:
+
+```bash
+k6 run loadtest/hotspot.js
+MODE=sellout POOL=400 TOTAL_TICKETS=200 k6 run loadtest/hotspot.js
+```
+
+#### Dual-replica runs
+
+`docker-compose.dual.yml` adds a second API replica (8081/9091) sharing the same Postgres and
+Redis. `BASE_URL` accepts a comma-separated host list; VUs are spread across hosts:
+
+```bash
+DB_MAX_OPEN_CONNS=45 docker compose -f docker-compose.yml -f docker-compose.dual.yml \
+  up -d --force-recreate api api2
+BASE_URL=http://localhost:8080,http://localhost:8081 \
+  BROWSE_VUS=1000 RESERVATION_VUS=333 k6 run loadtest/load.js
+```
+
+(45 = the per-replica pool budget `(max_connections − headroom) / 2`; see
+`docs/experiments.md`'s Dual-Replica Connection Budget.)
 
 #### Against a custom host
 
@@ -411,7 +445,7 @@ Enable tracing by setting `TRACING_ENABLED=true` in docker-compose or your envir
 
 Traces cover the full request path: HTTP handler → queue enqueue/wait → repository operations. Log lines include `trace_id` and `span_id` fields for cross-signal correlation.
 
-The queue decorator chain (`RedisQueue → MetricsQueue → TracedQueue`) wraps each queue operation with spans.
+The queue decorator chain (`RedisZSetQueue → MetricsQueue → TracedQueue`) wraps each queue operation with spans.
 
 ### Structured Logging
 
@@ -484,8 +518,8 @@ This creates: `admin@ticket.test` / `Admin123!` (admin), `user1-3@ticket.test` /
 
 Redis sits on the queue and rate-limit hot paths, so the client uses explicit
 timeouts: a slow or unreachable Redis fails fast (429/503) instead of hanging
-requests. Blocking queue commands (`BLMOVE`) get their own deadline from
-go-redis and are not limited by `REDIS_READ_TIMEOUT`.
+requests. The queue never issues blocking Redis commands — waiters poll at an
+adaptive interval — so every command is bounded by `REDIS_READ_TIMEOUT`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -499,14 +533,22 @@ go-redis and are not limited by `REDIS_READ_TIMEOUT`.
 
 ### Queue
 
-The queue is a Redis-backed FIFO gate that serializes concurrent reservation requests. Tune these to control how aggressively traffic is shaped.
+The queue is a Redis ZSET position-polling admission gate, multi-instance safe by construction
+(see `docs/decisions.md` Decision 26). Waiters poll their own rank; admission requires both
+`rank < W` and a global admitted-count `< W`, so `W` caps concurrency across all replicas
+combined. Tune these to control how aggressively traffic is shaped.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `QUEUE_SIZE` | `1000` | Max tokens waiting (returns 429 when full) |
-| `QUEUE_TIMEOUT` | `500ms` | Max time a token waits before 408 timeout |
+| `QUEUE_SIZE` | `1000` | Max waiting+admitted tokens (returns 429 when full) |
+| `QUEUE_ADMISSION_WINDOW` | `8` | Global concurrent-admission cap `W` |
+| `QUEUE_WAIT_LEASE_TTL` | `6s` | Waiter liveness lease; dead waiters are lazily GC'd |
+| `QUEUE_PROCESSING_SLOT_TTL` | `10s` | Admitted-slot lease; crashed holders are evicted |
 
-**Effect of `QUEUE_TIMEOUT`:** Setting this lower reduces tail latency but increases 408 errors under load. Setting it higher allows more requests through but increases P99 latency. See `docs/experiments.md` for measurements.
+**Effect of `QUEUE_ADMISSION_WINDOW`:** higher admits more concurrent reservations (better
+throughput, more DB hot-row contention); `1` degenerates to strict one-at-a-time admission.
+How long a caller keeps waiting is bounded by the request budget (`REQUEST_TIMEOUT`), not by a
+queue-side timeout. See `docs/experiments.md` for measurements.
 
 ### Reservation
 

@@ -1773,9 +1773,19 @@ instance of the "~200 lines of channel orchestration deleted" the roadmap antici
 integration seam. Cross-instance starvation — R-14's actual target defect — is proven gone by two independent
 OS processes exchanging admission fairly over one shared Redis with zero wait errors.
 
----
+### Addendum (2026-07-10): legacy implementation retired
 
-## Decision 27: Trust the Counter — Switching `CreateReservation`'s Availability Check off `COUNT(*)`
+The k6 A/B this decision planned ("validate via k6 A/B, then retire the legacy path") ran on
+2026-07-10 — see experiments.md "Legacy vs ZSET Queue A/B + Dual-Replica k6". At the same
+1,333-VU load the ZSET queue produced +9% total RPS, **+98.6% successful reservations, 12× fewer
+queue timeouts**, and passed the dual-replica acceptance (starvation = 0, oversell = 0, both
+replicas served ~54/46). The legacy `RedisQueue` (dispatcher/BLMOVE) was removed the same day:
+`redis_queue.go` and its two test files deleted; the package `TestMain` + real-Redis helpers +
+goleak setup moved to `main_test.go`; `QUEUE_TIMEOUT` and `QUEUE_ZSET_ENABLED` config removed
+(the ZSET parameters are now validated unconditionally); e2e's server harness switched to
+`NewRedisZSetQueue`. `RedisZSetQueue` is now the only queue implementation, still behind the
+unchanged `queue.Queue` seam. `ErrQueueFull` semantics survive retirement — both implementations
+capped `waiting+processing` at `QUEUE_SIZE`.
 
 ### Context
 

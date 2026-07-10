@@ -1862,3 +1862,156 @@ R-18), not index count.
 
 4. All existing tests (`make test-all`) pass unchanged after the drop — expected, since no application
    SQL text or transaction logic changed, only which existing, already-correct index the planner picks.
+
+---
+
+## Experiment: Legacy vs ZSET Queue A/B + Dual-Replica k6 — Phase 2 Done Definition (R-14/R-18 closure)
+
+Date: 2026-07-10
+
+### Objective
+
+Close the three deferred acceptance items that R-14, R-16 and R-18 all pointed at "a later A/B task":
+
+1. Full k6 suite against **two API replicas sharing one Redis and one Postgres** (Phase 2 done definition).
+2. **starvation = 0, oversell = 0** under two replicas.
+3. **1-vs-2 replica throughput comparison**, plus the legacy-vs-ZSET A/B that gates retiring the
+   legacy `RedisQueue` (Decision 26 planned "A/B, then retire").
+
+### Setup
+
+- Machine: Apple M3 MacBook Air — API container(s), Postgres 16, Redis 7 and the k6 host binary
+  (v1.6.1) all share this one machine. This bounds what "throughput scaling" can even mean here;
+  see Caveats.
+- API: docker-compose containers against the compose `postgres` (5432 `ticketdb`) — same convention
+  as the R-18 pool sweep. Replica 2 comes from `docker-compose.dual.yml` (new): same image/env,
+  published on 8081/9091.
+- Pools: single-replica runs `DB_MAX_OPEN_CONNS=50` (R-18 result); dual-replica runs **45 per
+  replica**, the live validation of R-18's documented budget `(max_connections − headroom)/N =
+  (100 − 10)/2`.
+- Queue config: defaults (`QUEUE_SIZE=1000`, `QUEUE_ADMISSION_WINDOW=8`, lease 6s, slot 10s);
+  `RATE_LIMIT_ENABLED=false`; `REQUEST_TIMEOUT=10s` (default).
+- Scripts: `load.js` at the R-18 scale (`BROWSE_VUS=1000 RESERVATION_VUS=333`, 5m) for runs 1–3;
+  new `hotspot.js MODE=sellout` for run 4. Dual-replica traffic is spread by VU across
+  `BASE_URL=http://localhost:8080,http://localhost:8081` (new comma-list support in `utils.js`;
+  `setup()` stays pinned to the first host).
+- Each run creates its own fresh activity; queue/DB state checked after each run.
+
+### Results — Run 1–3: load.js, 1,333 VUs
+
+| | Run 1: legacy, 1 replica | Run 2: ZSET, 1 replica | Run 3: ZSET, 2 replicas |
+|---|---|---|---|
+| Total RPS | 3,146.5 | 3,428.8 (+9.0% vs R1) | 3,517.2 (+2.6% vs R2) |
+| browse p95 | 645.3 ms | 628.7 ms | **483.9 ms (−23% vs R2)** |
+| reservation_flow p95 | 10.53 s | 9.05 s | 10.29 s |
+| http_req_failed | 0.51% (4,826) | **0.05% (555)** | 0.26% (2,772) |
+| reservations created | 3,995 | **7,933 (+98.6%)** | 4,077 (2,215 + 1,862) |
+| `queue_timeout` results | 4,823 | 402 | 1,031 (443 + 588) |
+| `error` results (500) | 3 | 161 | 1,740 (840 + 900) |
+| post-run integrity | — | counters == rows, invariant 0, queues drained | counters == rows (4,077), invariant 0, queues drained |
+
+Legacy-vs-ZSET (Run 1 vs 2, the retirement gate): ZSET admits `W=8` concurrently instead of the
+dispatcher's strict one-at-a-time, so at the same offered load it **doubles successful
+reservations, cuts queue timeouts 12×, and still improves total RPS** — a clear pass.
+
+1-vs-2 replicas (Run 2 vs 3): total RPS barely moves (+2.6%) because both replicas share one
+M3's CPU and the write path is bcrypt-bound (already established in R-18) — two replicas on one
+laptop cannot demonstrate capacity scaling, only **correctness under two replicas**, which is the
+Phase 2 gate. What does move: browse p95 improves 23% (two Go runtimes for the read path), and
+the reservation successes split 54/46 across replicas — both replicas' waiters are admitted from
+the shared queue with **no single-replica starvation**, the exact failure mode the legacy queue
+would have produced here.
+
+### Results — Run 4: hotspot.js sellout, 2 replicas (400 users, 200 tickets)
+
+| Outcome | Count |
+|---|---|
+| 201 Created | **200** (== stock, exactly) |
+| 409 sold out | **200** (== the rest, exactly) |
+| 429 / 408 / 500 / hung (status 0) | **0 / 0 / 0 / 0** |
+| iterations completed | 400 / 400 |
+| create_reservation p95 | 1.32 s (includes queue wait at W=8) |
+
+SQL verification (the experiments-file convention: counters vs actual rows): the activity ended
+with exactly **200 reservation rows ever created** for 200 tickets; after their 30s TTL expired,
+`ticket_stock` returned to `confirmed=0 active=0` with 200 `expired` rows — counters consistent
+through the full lifecycle. Global invariant violations: 0. Both `ticket:queue:v2:z` and
+`:processing` ZCARD = 0 after every run (no stranded waiters).
+
+**Phase 2 done definition: all three items pass.** (FIFO-within-window semantics are additionally
+pinned by the deterministic two-OS-process test `TestRedisZSetQueue_DualProcess_NoStarvation`.)
+
+### Caveat: the 500s under saturation are an error-mapping gap, not a queue defect
+
+The `error` column (3 → 161 → 1,740) is worth being honest about. Every sampled case is a
+request-level `REQUEST_TIMEOUT` (10s) firing **mid-transaction** once the system is saturated:
+the context cancellation surfaces as `pq: canceling statement due to user request` or
+`sql: transaction has already been committed or rolled back`, neither of which the handler maps,
+so the user sees 500 instead of the clean 408/429 they'd get if the same budget expired while
+queueing. The legacy queue "hid" this by rejecting most of those requests earlier
+(`queue_timeout`: 4,823); ZSET lets them reach the DB, where dying is uglier. Transactions roll
+back cleanly (integrity checks above), but this reclassification is now the dominant saturation
+failure mode — concrete, quantified input for **R-27 (unified error mapping)**: map
+context-cancellation-shaped DB errors on the create path to 408.
+
+Second honest note: reservation_flow p95 pinning at ~10s in runs 1 and 3 is the REQUEST_TIMEOUT
+ceiling acting as the de-facto saturation limiter, not a latency measurement of healthy service.
+
+---
+
+## Experiment: Single-Activity Hot Row — COUNT(*) vs Counter WHERE at the HTTP Level (R-16 closure)
+
+Date: 2026-07-10
+
+### Objective
+
+R-16 switched `CreateReservation`'s availability check from a cross-table
+`COUNT(*)` subquery to the `ticket_stock` counter for **correctness** (Decision 27's EvalPlanQual
+race), deferring the promised k6 before/after. This closes it: same HEAD binary vs a scratch
+worktree binary with only the WHERE clause surgically reverted (1 file, +6/−1), so the comparison
+isolates the SQL change from every other Phase 2 improvement.
+
+### Setup
+
+- Host binaries against the 5433 tmpfs test DB (the R-05/R-15 convention), fresh
+  migrate + seed per run; ZSET queue in both binaries.
+- Hot-row regime: one activity (100k stock) pre-populated with **15,000 concurrently-active
+  reservations** in a single transaction that keeps `active_reservations` == row count (so the
+  reconcile safety net has nothing to "fix") with `expires_at = now()+30m` (so the cleanup worker
+  leaves them alone). Population size follows the R-19 lesson: the COUNT cost is a function of
+  the *concurrently-active* population, which a default-TTL k6 run keeps near zero.
+- Load: new `hotspot.js MODE=churn` — pre-registered users loop reserve→cancel on the one
+  activity (bcrypt kept out of the measurement window; both statements hit the same stock row).
+
+### Methodology trap (kept per house convention)
+
+The first attempt ran `POOL=50` VUs against `W=8` admission and measured the **opposite** sign
+(counter version slower). Two compounding artifacts: (a) with 42 of 50 VUs always waiting,
+HTTP-level latency is dominated by WaitTurn's adaptive polling quantization, not by SQL; (b) the
+runs were sequential after four heavy 1,333-VU runs on a fanless laptop — thermal/order effects
+of the same magnitude as the signal. Fix: `POOL=8` == `W` (every VU admitted immediately; request
+latency ≈ processing time) and **interleaved rounds** (head → old → head → old).
+
+### Results (POOL=8, 60s per run, two interleaved rounds)
+
+| binary | create avg | create p95 | create max | iterations/s |
+|---|---|---|---|---|
+| counter (HEAD) r1 | 11.05 ms | 16.52 ms | 77.8 ms | 480.6 |
+| counter (HEAD) r2 | 10.73 ms | 16.20 ms | 63.4 ms | 494.1 |
+| COUNT(*) r1 | 12.82 ms | 23.05 ms | 171.3 ms | 422.3 |
+| COUNT(*) r2 | 13.02 ms | 20.21 ms | 261.1 ms | 416.4 |
+
+Counter WHERE: **+14–19% reservation throughput, p95 −20–28%, and max tail 3–4× shorter**, stable
+across rounds. Zero API errors and zero failed requests in all four runs; cancel (which never had
+a COUNT) is flat ~12ms p95 in both binaries — the delta is the availability check itself.
+
+### Interpretation — consistent with the earlier 575× microbench, not a contradiction
+
+The per-request COUNT penalty here is ≈ +2 ms — far from the microbench's 51 ms — because the
+cost is **O(N_active)** and the regimes differ: the microbench measured ~200,000 active rows
+(heap fetches ≈ 200k); this run holds 15,000 (≈ 51 ms × 15/200 ≈ 3.8 ms theoretical, index-assisted
+in practice). The k6-level numbers say: at a *moderate* hot-activity population the switch already
+buys double-digit throughput; at microbench-scale populations the old query's per-request cost
+alone would exceed this system's entire p95 budget. The switch's primary justification remains
+the deterministic correctness fix (Decision 27); this experiment prices the performance side at
+two population scales.

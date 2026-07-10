@@ -83,7 +83,7 @@ queue_wait_duration_seconds_count 5
 | `queue_enqueue_total{result="success"}` | 成功進入隊列的次數 |
 | `queue_enqueue_total{result="queue_full"}` | 隊列滿、被拒絕的次數 |
 | `queue_enqueue_total{result="queue_closed"}` | Server 關閉時被拒絕的次數 |
-| `queue_wait_duration_seconds` | 從 Enqueue 到輪到自己（WaitTurn 回傳）的時間分布 |
+| `queue_wait_duration_seconds` | 從 Enqueue 到輪到自己（WaitTurn 回傳）的時間分布。語意註記：2026-07-10 舊 dispatcher queue 退役後，「輪到自己」= ZSET admission（rank 與全域在製數皆 < W），不再是 dispatcher 發訊；指標名稱與標籤不變，但跨退役日比較直方圖時應知道分母行為不同（見 Decision 26 Addendum） |
 
 ---
 

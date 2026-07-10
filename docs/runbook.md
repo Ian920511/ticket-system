@@ -67,8 +67,8 @@ Operational guide for deploying, monitoring, troubleshooting, and maintaining th
 2. OTel middleware starts span
 3. Auth middleware validates JWT, checks user status in DB
 4. Handler calls ReservationService.CreateReservation
-5. Queue.Enqueue: LPUSH token to Redis list (head), SETNX dedup key
-6. Queue.WaitTurn: blocks until dispatcher signals ready or timeout
+5. Queue.Enqueue: ZADD token into waiting ZSET (seq-scored), SETNX dedup key
+6. Queue.WaitTurn: polls own ZRANK until admitted (rank < W and admitted count < W) or ctx timeout
 7. Repository.CreateReservation: INSERT reservation row, UPDATE activity counter
 8. Response 201 {"reservation_id": "..."}
 9. Client has RESERVATION_TTL (default 30s) to POST .../confirm
@@ -126,8 +126,10 @@ openssl rand -hex 32
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `QUEUE_SIZE` | `1000` | Max waiting tokens; 429 when full |
-| `QUEUE_TIMEOUT` | `500ms` | Max wait before 408 timeout |
+| `QUEUE_SIZE` | `1000` | Max waiting+admitted tokens; 429 when full |
+| `QUEUE_ADMISSION_WINDOW` | `8` | Global concurrent-admission cap `W` (across all replicas) |
+| `QUEUE_WAIT_LEASE_TTL` | `6s` | Waiter liveness lease; expired waiters are GC'd |
+| `QUEUE_PROCESSING_SLOT_TTL` | `10s` | Admitted-slot lease; crashed holders are evicted |
 
 ### Reservation Lifecycle
 
@@ -321,7 +323,7 @@ All routes are prefixed with `/v1`. Authentication uses `Authorization: Bearer <
 |------|---------|---------|
 | 201 | Created | Reservation or activity created |
 | 204 | No Content | Reservation cancelled |
-| 408 | Request Timeout | Token waited > `QUEUE_TIMEOUT` |
+| 408 | Request Timeout | Request budget (`REQUEST_TIMEOUT`) exhausted while waiting in queue |
 | 409 | Conflict | Sold out, duplicate reservation, or already ordered |
 | 410 | Gone | Reservation expired or already cancelled |
 | 429 | Too Many Requests | Queue at `QUEUE_SIZE` capacity or rate limited |
@@ -409,23 +411,14 @@ GROUP BY activity_id;
 
 ## 7. Queue Operations
 
-Two implementations coexist behind `QUEUE_ZSET_ENABLED` (default `false`): the legacy dispatcher-based
-`RedisQueue`, and the ZSET position-polling `RedisZSetQueue` (R-14, Decision 26). The config flag picks one
-at startup — they do not run simultaneously, and their key namespaces are disjoint by design so flipping the
-flag across deploys cannot cross-contaminate state.
+The queue is the ZSET position-polling `RedisZSetQueue` (R-14, Decision 26) — since 2026-07-10 the
+only implementation. The legacy dispatcher-based `RedisQueue` was retired after the k6 A/B and
+dual-replica acceptance (Decision 26 Addendum; experiments.md "Legacy vs ZSET Queue A/B +
+Dual-Replica k6"). If you are operating a pre-retirement build, use a runbook from that revision —
+the legacy `ticket:queue:list`/`ticket:queue:processing` List keys and the `QUEUE_TIMEOUT` /
+`QUEUE_ZSET_ENABLED` settings no longer exist here.
 
 ### Redis Key Schema
-
-**Legacy (`QUEUE_ZSET_ENABLED=false`, default):**
-
-| Key | Type | Purpose |
-|-----|------|---------|
-| `ticket:queue:list` | List | FIFO queue (LPUSH head, BLMOVE tail) |
-| `ticket:queue:processing` | List | Single in-flight token (crash recovery) |
-| `ticket:queue:user:{userID}` | String | Dedup: one token per user (SETNX, auto-expiry) |
-| `ticket:queue:token:{token}` | String | Reverse lookup token → userID |
-
-**ZSET (`QUEUE_ZSET_ENABLED=true`):**
 
 | Key | Type | Purpose |
 |-----|------|---------|
@@ -437,26 +430,9 @@ flag across deploys cannot cross-contaminate state.
 
 ### Token Lifecycle
 
-**Legacy:**
-
-```
-Enqueue → LPUSH list + SETNX dedup key
-    │
-    ▼
-WaitTurn (blocks in Go channel until dispatcher signals)
-    │
-    ├─ timeout → LREM from list, DEL dedup keys → 408
-    │
-    └─ ready → CreateReservation
-                │
-                └─ Leave → DEL dedup keys, signal dispatcher
-```
-
-**ZSET:**
-
 ```
 Enqueue → ZADD z <seq> <token> + SETNX dedup key
-    │
+    │       (rejected with ErrQueueFull when waiting+admitted ≥ QUEUE_SIZE)
     ▼
 WaitTurn (polls own ZRANK at an adaptive interval; each poll also
           opportunistically GCs dead entries ahead of it)
@@ -469,21 +445,6 @@ WaitTurn (polls own ZRANK at an adaptive interval; each poll also
 ```
 
 ### Queue Health Checks
-
-**Legacy:**
-
-```bash
-# Current queue depth
-redis-cli LLEN ticket:queue:list
-
-# Current in-flight token (should be empty most of the time)
-redis-cli GET ticket:queue:processing
-
-# All dedup keys
-redis-cli KEYS "ticket:queue:user:*"
-```
-
-**ZSET:**
 
 ```bash
 # Current queue depth / in-flight (admitted) count
@@ -503,39 +464,30 @@ redis-cli GET ticket:queue:v2:seq
 
 ### Crash Recovery
 
-**Legacy:** on startup, `recoverOrphans()` runs synchronously:
-1. Reads `ticket:queue:processing`
-2. If a token exists, it was in-flight when the server crashed
-3. Moves it back to the head of the queue or discards (token TTL check)
-4. This is automatic — no operator action required
-
-**ZSET:** no synchronous startup routine — recovery is continuous and lazy, piggybacked on every admission
+No synchronous startup routine — recovery is continuous and lazy, piggybacked on every admission
 attempt by any caller:
 1. **Crashed after admission** — a processing entry whose slot TTL (`QUEUE_PROCESSING_SLOT_TTL`) has elapsed
    is evicted by score (`ZREMRANGEBYSCORE`) before the next admission is granted.
 2. **Crashed before admission** — a waiting entry whose liveness key
    (`ticket:queue:v2:token:{token}`, TTL `QUEUE_WAIT_LEASE_TTL`) has expired is dropped the next time any
-   caller's admission attempt scans the front of the queue. This is a case the legacy `recoverOrphans` never
-   handled either (it only ever inspected the processing list).
+   caller's admission attempt scans the front of the queue.
 3. Both mechanisms self-heal continuously; there is nothing to run manually and no startup ordering to reason
    about.
 
 ### Multi-Instance Support
 
-**Legacy (`QUEUE_ZSET_ENABLED=false`) remains single-instance-only.** `WaitTurn` signaling is in-process Go
-channels — running multiple API replicas on this path without sticky routing will result in tokens being
-dispatched to the wrong instance (the signal will never arrive, and the waiting caller hangs until its own
-request times out). Do not scale replicas while this flag is off. Options if you must:
-- Use sticky routing (e.g., IP hash, session affinity) in front of multiple replicas — but this only narrows
-  the failure window (a rolling update or scale-down that kills the pinned instance strands the waiter the
-  same way).
-- Or accept single-instance deployment until switching to the ZSET path below.
-
-**ZSET (`QUEUE_ZSET_ENABLED=true`) is multi-instance safe by construction** — there is no in-process signal
-to lose in the first place, since every instance polls shared Redis state directly for its own tokens (see
-Decision 26). Honest remaining costs: Redis read volume scales with replica count × poll rate (mitigated by
-the adaptive interval); both Lua scripts assume a single-node Redis (`redis.NewClient`), not
-`redis.ClusterClient` — a future Cluster migration would need to redesign them.
+**Multi-instance safe by construction** — there is no in-process signal to lose, since every
+instance polls shared Redis state directly for its own tokens (see Decision 26). Admission is
+arbitrated by a shared Lua script: `rank < W` **and** global `ZCARD(processing) < W`, so `W`
+(`QUEUE_ADMISSION_WINDOW`) caps concurrency across **all** replicas combined, not per replica.
+Validated 2026-07-10 with two compose replicas sharing one Redis + one Postgres
+(`docker-compose.dual.yml`): full k6 suite green, reservation successes split 54/46, sellout run
+terminated every attempt cleanly (starvation = 0, oversell = 0). Honest remaining costs: Redis
+read volume scales with replica count × poll rate (mitigated by the adaptive interval); both Lua
+scripts assume a single-node Redis (`redis.NewClient`), not `redis.ClusterClient` — a future
+Cluster migration would need to redesign them. Per-replica DB pool budget when scaling:
+`DB_MAX_OPEN_CONNS ≈ (max_connections − headroom) / N` (see experiments.md "Dual-Replica
+Connection Budget"; N=2 → 45, validated live).
 
 ---
 
@@ -679,7 +631,7 @@ docker compose stop api
 kill -TERM <pid>
 ```
 
-**Tuning `SHUTDOWN_TIMEOUT`:** Should be set to at least `QUEUE_TIMEOUT` so all in-flight queue waits can drain before connections are closed.
+**Tuning `SHUTDOWN_TIMEOUT`:** Should be set to at least `REQUEST_TIMEOUT` so all in-flight requests (including their queue waits, which are bounded by the same budget) can drain before connections are closed.
 
 ---
 
@@ -755,13 +707,14 @@ GitHub Actions runs on every push/PR:
 
 **Symptom:** Elevated `reservation_create_total{result="queue_timeout"}` or HTTP 408 responses.
 
-**Cause:** Tokens are waiting in queue longer than `QUEUE_TIMEOUT` before being dispatched.
+**Cause:** Tokens exhaust their request budget (`REQUEST_TIMEOUT`) before reaching the admission window.
 
 **Resolution:**
 1. Check `queue_depth` — if depth is persistently high, the system is receiving more requests than it can process
-2. Increase `QUEUE_TIMEOUT` to allow longer waits (trade-off: slower failures)
-3. Reduce incoming traffic via rate limiting (`RATE_LIMIT_ENABLED=true`)
-4. Scale vertically (faster DB queries reduce time per token)
+2. Increase `QUEUE_ADMISSION_WINDOW` to admit more tokens concurrently (trade-off: more concurrent load on the DB hot row)
+3. Increase `REQUEST_TIMEOUT` to allow longer waits (trade-off: slower failures; also raises how long a saturated request can hold a DB transaction before being cancelled — see R-27 note in roadmap)
+4. Reduce incoming traffic via rate limiting (`RATE_LIMIT_ENABLED=true`)
+5. Scale horizontally (multi-instance safe since Decision 26) or vertically (faster DB queries reduce time per token)
 
 ---
 
@@ -774,7 +727,7 @@ GitHub Actions runs on every push/PR:
 **Resolution:**
 1. This is expected under extreme load — queue acts as a circuit breaker
 2. Increase `QUEUE_SIZE` to absorb more burst traffic
-3. Decrease `QUEUE_TIMEOUT` to drain the queue faster (tokens fail sooner, freeing slots)
+3. Increase `QUEUE_ADMISSION_WINDOW` to drain the queue faster (trade-off: DB hot-row concurrency)
 4. Reduce upstream traffic load
 
 ---
@@ -887,9 +840,9 @@ export JWT_SECRET=$(openssl rand -hex 32)
 
 | Scenario | Tune | Direction |
 |----------|------|-----------|
-| High 408 (queue timeout) | `QUEUE_TIMEOUT` | ↑ increase |
+| High 408 (queue timeout) | `QUEUE_ADMISSION_WINDOW` | ↑ increase (or ↑ `REQUEST_TIMEOUT`) |
 | High 429 (queue full) | `QUEUE_SIZE` | ↑ increase |
-| 429 + want fast fail | `QUEUE_TIMEOUT` | ↓ decrease (drain faster) |
+| 429 + want faster drain | `QUEUE_ADMISSION_WINDOW` | ↑ increase (watch DB hot-row load) |
 | Slow reservation expiry | `CLEANUP_INTERVAL` | ↓ decrease |
 | Cleanup timeout | `CLEANUP_BATCH_SIZE` | ↓ decrease |
 | DB connection waits | `DB_MAX_OPEN_CONNS` | ↑ increase |
