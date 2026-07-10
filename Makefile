@@ -22,8 +22,10 @@ test-e2e:
 	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" go test -race -p 1 -timeout 120s $(GOTEST_FLAGS) ./e2e/...
 
 # Everything (the CLAUDE.md canonical command). -p 1: serialize packages sharing the test DB.
+# -count=1: bypass the go test cache — cached "ok" replays old results without
+# touching the DB at all, which defeats the point of a full verification run.
 test-all:
-	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" TEST_REDIS_URL="$(TEST_REDIS_URL)" go test -race -p 1 $(GOTEST_FLAGS) ./...
+	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" TEST_REDIS_URL="$(TEST_REDIS_URL)" go test -race -p 1 -count=1 $(GOTEST_FLAGS) ./...
 
 lint:
 	golangci-lint run
