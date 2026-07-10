@@ -698,7 +698,7 @@ GitHub Actions runs on every push/PR:
 2. `test-unit` — no external deps, coverage ≥60%
 3. `test-integration` — postgres + redis services, coverage ≥55%
 4. `test-e2e` — full flow, coverage ≥25%
-5. `build` — Docker image + SBOM + Trivy scan (on push to main)
+5. `build` — build image (loaded locally, not pushed) → SBOM → Trivy scan → push to ghcr.io only if the scan passes (on push to main; CRITICAL/HIGH fixable CVEs block the push, not just the job)
 
 ---
 

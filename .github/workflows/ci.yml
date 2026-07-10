@@ -160,11 +160,16 @@ jobs:
           tags: |
             type=raw,value=latest,enable=${{ github.event_name == 'push' }}
             type=sha,format=short
-      - name: Build and push
+      # Build only (never push here). On push events the image is loaded into the local
+      # Docker daemon so SBOM/Trivy can scan it before anything reaches the registry.
+      # push+load can't safely be requested in the same buildx call on the default
+      # docker-container driver, so pushing is a separate step below.
+      - name: Build image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
-          push: ${{ github.event_name == 'push' }}
+          push: false
+          load: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -185,3 +190,14 @@ jobs:
           exit-code: '1'
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+      # Only reached if Trivy passed. Reuses the same buildx builder from setup-buildx-action
+      # above, so this is a cache hit (tag-and-push), not a rebuild.
+      - name: Push image
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
