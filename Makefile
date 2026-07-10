@@ -110,3 +110,22 @@ k8s-dev-up:
 # Deliberately does not also stop Postgres/Redis — you may still want those for other local work.
 k8s-dev-down:
 	$(MAKE) k8s-cluster-down
+
+# --- Backup & Restore (R-22): nightly pg_dump + rank-based retention + restore drill ---
+# Local dump output directory; retention counts (7 daily + 4 weekly) are the
+# roadmap's exact spec, not a per-environment knob, so they're hardcoded
+# constants inside scripts/backup.sh rather than Makefile/.env vars.
+BACKUP_DIR ?= backups
+
+.PHONY: backup restore-drill
+
+# Dumps the *dev* postgres service (5432, persistent pgdata volume). Read-only
+# against its source (pg_dump never mutates), safe to run anytime.
+backup:
+	BACKUP_DIR="$(BACKUP_DIR)" ./scripts/backup.sh
+
+# Restores the latest dump into postgres-test (5433, disposable tmpfs) and
+# runs goose version check + SQL smoke tests. Never targets 5432 — hard-coded
+# in scripts/restore-drill.sh, not configurable via this target.
+restore-drill:
+	BACKUP_DIR="$(BACKUP_DIR)" TEST_DATABASE_URL="$(TEST_DATABASE_URL)" ./scripts/restore-drill.sh

@@ -20,6 +20,7 @@ Operational guide for deploying, monitoring, troubleshooting, and maintaining th
 12. [Incident Response](#12-incident-response)
 13. [Routine Maintenance](#13-routine-maintenance)
 14. [Kubernetes Operations](#14-kubernetes-operations)
+15. [Backup & Restore Operations](#15-backup--restore-operations)
 
 ---
 
@@ -1025,3 +1026,174 @@ placeholder until that's set up.
    then add a matching `hostAliases` entry to the affected pod spec(s).
 2. prod: confirm the VPS's k3s node can reach the external DB/Redis host on its own network (this is a
    different failure surface than #1 — no kind, no `host.docker.internal` magic hostname involved at all)
+
+---
+
+## 15. Backup & Restore Operations
+
+Scripts live in `scripts/backup.sh` and `scripts/restore-drill.sh`. Backups are taken from the `postgres`
+compose service (port 5432, the persistent `pgdata` volume — see §6 for schema and the `ticket_stock`
+invariants a restore must still satisfy); restore drills always target `postgres-test` (port 5433,
+disposable tmpfs) and **never** the reverse — the drill script hard-codes this and refuses to run against
+anything that isn't port 5433.
+
+Retention (7 daily + 4 weekly, per the roadmap's R-22 spec) is **rank-based, not calendar-date-based**:
+dump filenames embed a sortable `YYYYMMDD_HHMMSS`, so "keep the newest 7, then 1 out of every 7 by rank for
+up to 4 more slots" is computed by array indexing alone, with no call to `date -d`/`date -v` anywhere — GNU
+date, BSD/macOS date, and Alpine busybox date all disagree on flags, and this avoids that entirely so the
+same script works unmodified on a dev laptop and a Linux VPS.
+
+The object-storage upload step (`BACKUP_UPLOAD_ENABLED`) is implemented and parameterized for any
+S3-compatible provider (AWS S3, Cloudflare R2, Backblaze B2 — it shells out to `aws s3 cp`), but **has
+never been exercised against a real bucket**: this repo has no cloud storage account configured, the same
+honesty gap already documented for `overlays/prod` and R-21's skipped CD job (§14, Decision 29). Only the
+local retain-then-restore path is verified end-to-end below.
+
+"Nightly" is this section's intended cadence, not an installed artifact — there is no long-lived host in
+this project to put a crontab entry on yet. What a real deployment's crontab would look like:
+```
+# 0 2 * * *  cd /path/to/ticket-system && make backup >> /var/log/ticket-backup.log 2>&1
+```
+
+### Backup Procedure
+
+```bash
+make backup                        # BACKUP_DIR defaults to ./backups (gitignored)
+make backup BACKUP_DIR=/some/path  # override the output directory
+```
+
+Steps: `pg_dump -Fc` via `docker compose exec postgres` → write to a `.tmp` file → verify non-empty → atomic
+`mv` to the final `ticketdb_<timestamp>.dump` name (a failed or partial dump is never treated as a valid
+backup) → apply retention → optionally upload (see above).
+
+Retention table (assuming nightly cadence; ranks are newest-first):
+
+| Rank | Age (nights) | Tier | Kept? |
+|---|---|---|---|
+| 1–7 | 0–6 | daily | yes, all 7 |
+| 8 | 7 | weekly #1 | yes |
+| 9–14 | 8–13 | — | pruned |
+| 15 | 14 | weekly #2 | yes |
+| 16–21 | 15–20 | — | pruned |
+| 22 | 21 | weekly #3 | yes |
+| 23–28 | 22–27 | — | pruned |
+| 29 | 28 | weekly #4 | yes |
+| 30+ | 29+ | — | pruned |
+
+Verified against synthetic dated filenames for N=15/30/50 during implementation: retained counts were
+9/11/11 respectively, at exactly the ranks in the table above.
+
+### Restore Drill Procedure
+
+```bash
+make restore-drill                 # uses the latest file in BACKUP_DIR
+```
+
+Steps: locate the latest `.dump` in `BACKUP_DIR` → `DROP DATABASE IF EXISTS ... WITH (FORCE)` +
+`CREATE DATABASE` on `postgres-test` (see the safety note below) → `pg_restore --single-transaction
+--exit-on-error` (restore either fully succeeds or fully rolls back, no half-restored state) → goose
+version check (`goose -dir migrations postgres "$TEST_DATABASE_URL" version`, compared against the newest
+filename in `migrations/`) → SQL smoke tests → print a timed RTO breakdown.
+
+**Safety:** this only ever targets `postgres-test`. The compose service name is a hard-coded literal in the
+script and `TEST_DATABASE_URL` is additionally guarded to contain `:5433/` before anything runs. Do not run
+this concurrently with `make test-integration` / `make test-e2e` / `make test-all` — they share
+`postgres-test`, and the drill drops and recreates its database.
+
+The SQL smoke tests are two checks against the restored `postgres-test` data:
+1. Row counts on `activities`/`ticket_stock`/`users`/`reservations`/`orders` (all-zero is treated as a
+   vacuous drill, not a pass).
+2. The `ticket_stock` invariant from §6 — `total_quantity/confirmed_quantity/active_reservations >= 0` and
+   `confirmed_quantity + active_reservations <= total_quantity` — checked directly with SQL. A violation
+   here means the *source* database was already inconsistent before the dump was taken; it is a P0 in the
+   live `postgres` database, not a backup/restore bug (see §12's Counter Drift entry).
+
+### RTO / RPO
+
+Measured end-to-end on 2026-07-11, against a real 12 MB `pg_dump -Fc` of the then-current dev database (36
+activities / 98,008 users / 45,783 reservations / 38,635 orders — restored row counts matched the source
+exactly, and the stock invariant check passed with 0 violations):
+
+| Step | Time |
+|---|---|
+| Locate dump | 0s |
+| Drop/recreate DB | 0s |
+| pg_restore | 1s |
+| goose version check | 0s |
+| SQL smoke tests | 0s |
+| **Total RTO** | **1s** |
+
+These numbers are near-instant because everything runs locally (Docker on localhost, no network hop) at a
+modest 12 MB dataset size — they demonstrate the mechanism works end-to-end, not what RTO would look like
+against a multi-GB production database over a real network. Re-run `make backup && make restore-drill` to
+get a fresh measurement as the dataset grows.
+
+**RPO** is policy-derived, not benchmarked: with nightly backups, the worst-case data-loss window is
+**≈24 hours** (a failure right before the next scheduled run loses everything since the last successful
+one). If the backup job itself silently stops running for multiple nights, real RPO degrades further and
+nothing in this repo would currently notice — that gap is exactly what R-24's alerting is meant to close;
+this section does not implement that mechanism, only names it.
+
+### Verifying the Acceptance Criteria
+
+These are the two criteria from the roadmap's R-22 entry:
+
+1. **"A restore drill was actually executed once, with elapsed time recorded"** — see the RTO table above.
+   Re-run any time with `make backup && make restore-drill`.
+2. **"Backup job failure is alertable"** — R-22's scope is limited to making the failure signal reliable:
+   `scripts/backup.sh` exits 0 only on a fully successful run (dump + retention + any enabled upload) and
+   exits non-zero with a `backup.sh: FATAL: ...` line on stderr for any failure. Wiring that signal into an
+   actual alert (Prometheus textfile collector, Pushgateway, or whatever mechanism R-24 settles on) is
+   explicitly out of scope here and deferred to R-24.
+
+### Failure Modes
+
+**Symptom:** `backup.sh: FATAL: pg_dump failed`.
+
+**Cause:** the `postgres` container is down/unhealthy, or the disk backing `BACKUP_DIR` is full.
+
+**Resolution:**
+1. `docker compose ps postgres` — confirm it's `healthy`
+2. check available disk space where `BACKUP_DIR` lives
+3. re-run `make backup`
+
+---
+
+**Symptom:** `restore-drill.sh: FATAL: no backup found in backups`.
+
+**Cause:** `make backup` was never run, or `BACKUP_DIR` differs between the two invocations.
+
+**Resolution:** run `make backup` first, or pass a matching `BACKUP_DIR=` to both targets.
+
+---
+
+**Symptom:** `restore-drill.sh: FATAL: goose version mismatch`.
+
+**Cause:** drilling a dump taken before a since-applied migration (or vice versa) — the restored database's
+migration state doesn't match what's currently in `migrations/`.
+
+**Resolution:** run `make backup` again for a fresh dump, or acknowledge this is an intentional drill
+against an older backup and disregard.
+
+---
+
+**Symptom:** `restore-drill.sh: FATAL: STOCK INVARIANT VIOLATED in restored data`.
+
+**Cause:** `pg_dump` faithfully mirrors its source — this means the *live* `postgres` database already had
+bad `ticket_stock` data before the backup was taken. This is not a backup/restore bug.
+
+**Resolution:** treat as P0. Investigate the live database directly via §6's queries and §12's Counter
+Drift entry. Re-running the drill will not resolve it — the corruption is upstream of the backup.
+
+---
+
+**Symptom:** upload step fails when `BACKUP_UPLOAD_ENABLED=true`.
+
+**Cause:** `aws` CLI not installed on the host, or bad/missing `AWS_*` credentials, `BACKUP_S3_BUCKET`, or
+`BACKUP_S3_ENDPOINT`.
+
+**Resolution:** verify `aws --version`; verify the relevant env vars are actually exported into the shell
+running `make backup` (they live in `.env`/`.env.example` for documentation, but `scripts/backup.sh` runs
+on the host directly, not through compose's automatic `.env` interpolation — `set -a && source .env && set
++a` before `make backup` if you want them picked up). Remember this path is unverified in this repo — there
+is no real bucket to test against.
