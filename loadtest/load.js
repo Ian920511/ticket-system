@@ -23,6 +23,11 @@
  * Optional env vars:
  *   BROWSE_VUS       constant VUs for the browse scenario   (default: 30)
  *   RESERVATION_VUS  peak ramp target for reservation_flow  (default: 10)
+ *   TOTAL_TICKETS    stock of the activity created in setup (default: 17000)
+ *
+ * BASE_URL also accepts a comma-separated host list to spread VUs across
+ * replicas (e.g. "http://localhost:8080,http://localhost:8081" for the
+ * dual-replica acceptance run — see docker-compose.dual.yml).
  *
  * Run (default light load):
  *   k6 run loadtest/load.js
@@ -32,10 +37,11 @@
  */
 import { check, sleep } from 'k6';
 import http from 'k6/http';
-import { BASE_URL, login, createActivity, register, createReservation, confirmReservation, getMe } from './utils.js';
+import { BASE_URL, baseURL, login, createActivity, register, createReservation, confirmReservation, getMe } from './utils.js';
 
 const BROWSE_VUS = Number(__ENV.BROWSE_VUS) || 30;
 const RESERVATION_VUS = Number(__ENV.RESERVATION_VUS) || 10;
+const TOTAL_TICKETS = Number(__ENV.TOTAL_TICKETS) || 17000;
 
 export const options = {
   scenarios: {
@@ -76,8 +82,8 @@ export function setup() {
     throw new Error(`Admin login failed for ${adminEmail}`);
   }
 
-  // 500 tickets: enough that the load test won't exhaust them.
-  const id = createActivity('Load Test Event', 17000, token);
+  // Default 17,000 tickets: enough that the load test won't exhaust them.
+  const id = createActivity('Load Test Event', TOTAL_TICKETS, token);
   if (!id) {
     throw new Error('Failed to create activity in setup()');
   }
@@ -98,10 +104,10 @@ export function setup() {
 // ── browse scenario ──────────────────────────────────────────────────────────
 
 export function browseActivities(data) {
-  const list = http.get(`${BASE_URL}/v1/activities`);
+  const list = http.get(`${baseURL()}/v1/activities`);
   check(list, { 'list activities 200': (r) => r.status === 200 });
 
-  const detail = http.get(`${BASE_URL}/v1/activities/${data.firstActivityId}`);
+  const detail = http.get(`${baseURL()}/v1/activities/${data.firstActivityId}`);
   check(detail, { 'get activity 200': (r) => r.status === 200 });
 
   sleep(0.3);

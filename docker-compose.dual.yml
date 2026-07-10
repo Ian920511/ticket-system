@@ -1,0 +1,55 @@
+# Dual-replica override: a second API replica sharing the same Postgres and
+# Redis, for the Phase 2 acceptance runs (starvation/oversell under two
+# replicas, 1-vs-2 throughput) — see docs/experiments.md.
+#
+# Usage:
+#   DB_MAX_OPEN_CONNS=45 docker compose -f docker-compose.yml -f docker-compose.dual.yml \
+#     up -d --force-recreate api api2
+#
+# The shell-level DB_MAX_OPEN_CONNS applies to BOTH replicas (compose
+# interpolation is global), matching R-18's per-replica budget
+# (max_connections - headroom) / N = (100 - 10) / 2 = 45.
+#
+# api2 publishes 8081 (HTTP) and 9091 (metrics); point k6 at both replicas via
+#   BASE_URL=http://localhost:8080,http://localhost:8081
+services:
+  api2:
+    build: .
+    container_name: ticket-api-2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      jaeger:
+        condition: service_started
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER:-ticket}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ticketdb}?sslmode=disable"
+      DB_MAX_OPEN_CONNS: "${DB_MAX_OPEN_CONNS:-50}"
+      DB_MAX_IDLE_CONNS: "${DB_MAX_IDLE_CONNS:-10}"
+      DB_CONN_MAX_LIFETIME: "${DB_CONN_MAX_LIFETIME:-30m}"
+      DB_CONN_MAX_IDLE_TIME: "${DB_CONN_MAX_IDLE_TIME:-5m}"
+      REDIS_URL: "redis:6379"
+      TRACING_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger:4317"
+      OTEL_SERVICE_NAME: "ticket-system"
+      OTEL_SAMPLING_RATIO: "1.0"
+      JWT_SECRET: "${JWT_SECRET}"
+      JWT_EXPIRY: "${JWT_EXPIRY:-24h}"
+      AUTH_STATUS_CACHE_TTL: "${AUTH_STATUS_CACHE_TTL:-30s}"
+      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET}"
+      RATE_LIMIT_ENABLED: "${RATE_LIMIT_ENABLED:-true}"
+      QUEUE_SIZE: "${QUEUE_SIZE:-1000}"
+      QUEUE_ADMISSION_WINDOW: "${QUEUE_ADMISSION_WINDOW:-8}"
+      QUEUE_WAIT_LEASE_TTL: "${QUEUE_WAIT_LEASE_TTL:-6s}"
+      QUEUE_PROCESSING_SLOT_TTL: "${QUEUE_PROCESSING_SLOT_TTL:-10s}"
+    ports:
+      - "8081:8080"
+      - "9091:9090"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
