@@ -5,6 +5,7 @@ import (
 	"net/mail"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -103,16 +104,51 @@ func Currency(s string) (string, error) {
 	return s, nil
 }
 
+// Limit parses a page-size query value. Defaults to 20; valid range is
+// [1, 100]; invalid or out-of-range input falls back to the default.
+func Limit(limitStr string) int {
+	if n, err := strconv.Atoi(limitStr); err == nil && n > 0 && n <= 100 {
+		return n
+	}
+	return 20
+}
+
 // Pagination parses limit and offset query string values.
 // Defaults: limit=20, offset=0. Limit is clamped to [1, 100].
 func Pagination(limitStr, offsetStr string) (limit, offset int) {
-	limit = 20
-	if n, err := strconv.Atoi(limitStr); err == nil && n > 0 && n <= 100 {
-		limit = n
-	}
+	limit = Limit(limitStr)
 	offset = 0
 	if n, err := strconv.Atoi(offsetStr); err == nil && n >= 0 {
 		offset = n
 	}
 	return
+}
+
+// OptionalInt64 parses an optional int64 query value for keyset pagination
+// cursors. Empty or non-numeric input returns nil (treated as absent, i.e.
+// first page) rather than an error, matching this package's existing
+// permissive pagination style.
+func OptionalInt64(s string) *int64 {
+	if s == "" {
+		return nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+// OptionalRFC3339 parses an optional RFC3339 timestamp query value for
+// keyset pagination cursors. Empty or unparseable input returns nil (treated
+// as absent), matching OptionalInt64's permissive style.
+func OptionalRFC3339(s string) *time.Time {
+	if s == "" {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return nil
+	}
+	return &t
 }

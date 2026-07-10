@@ -43,7 +43,7 @@ func TestGetOrders_Empty(t *testing.T) {
 	truncateAll(t)
 	userID := insertUser(t)
 
-	orders, total, err := newOrderRepo().GetOrders(context.Background(), userID, 10, 0)
+	orders, hasMore, err := newOrderRepo().GetOrders(context.Background(), userID, 10, nil, nil)
 	if err != nil {
 		t.Fatalf("GetOrders: %v", err)
 	}
@@ -53,8 +53,8 @@ func TestGetOrders_Empty(t *testing.T) {
 	if len(orders) != 0 {
 		t.Fatalf("expected 0 orders, got %d", len(orders))
 	}
-	if total != 0 {
-		t.Fatalf("expected total 0, got %d", total)
+	if hasMore {
+		t.Error("expected hasMore false")
 	}
 }
 
@@ -67,12 +67,12 @@ func TestGetOrders_SortedByCreatedAtDesc(t *testing.T) {
 	middle := insertOrder(t, userID, base.Add(10*time.Minute))
 	newest := insertOrder(t, userID, base.Add(20*time.Minute))
 
-	orders, total, err := newOrderRepo().GetOrders(context.Background(), userID, 10, 0)
+	orders, hasMore, err := newOrderRepo().GetOrders(context.Background(), userID, 10, nil, nil)
 	if err != nil {
 		t.Fatalf("GetOrders: %v", err)
 	}
-	if total != 3 || len(orders) != 3 {
-		t.Fatalf("expected 3 orders / total 3, got %d / %d", len(orders), total)
+	if hasMore || len(orders) != 3 {
+		t.Fatalf("expected 3 orders / hasMore false, got %d / %v", len(orders), hasMore)
 	}
 
 	want := []uuid.UUID{newest, middle, oldest}
@@ -107,38 +107,111 @@ func TestGetOrders_Pagination(t *testing.T) {
 	repo := newOrderRepo()
 	ctx := context.Background()
 
-	assertPage := func(offset int, wantRes []uuid.UUID) {
-		t.Helper()
-		orders, total, err := repo.GetOrders(ctx, userID, 2, offset)
-		if err != nil {
-			t.Fatalf("GetOrders offset %d: %v", offset, err)
-		}
-		if total != 5 {
-			t.Fatalf("offset %d: expected total 5, got %d", offset, total)
-		}
-		if len(orders) != len(wantRes) {
-			t.Fatalf("offset %d: expected %d orders, got %d", offset, len(wantRes), len(orders))
-		}
-		for i, res := range wantRes {
-			if orders[i].ReservationID == nil || *orders[i].ReservationID != res {
-				t.Fatalf("offset %d orders[%d]: expected reservation %s, got %v", offset, i, res, orders[i].ReservationID)
-			}
-		}
-	}
-
-	assertPage(0, []uuid.UUID{resIDs[4], resIDs[3]})
-	assertPage(2, []uuid.UUID{resIDs[2], resIDs[1]})
-	assertPage(4, []uuid.UUID{resIDs[0]})
-
-	// Beyond the last page: no rows — and because total comes from
-	// COUNT(*) OVER() on returned rows, it degrades to 0 here. Documented
-	// current behavior; keyset pagination (R-17) removes this quirk.
-	orders, total, err := repo.GetOrders(ctx, userID, 2, 10)
+	// Walk the pages using the cursor from the previous page, like a real client would.
+	page1, hasMore1, err := repo.GetOrders(ctx, userID, 2, nil, nil)
 	if err != nil {
-		t.Fatalf("GetOrders beyond last page: %v", err)
+		t.Fatalf("GetOrders page1: %v", err)
 	}
-	if len(orders) != 0 || total != 0 {
-		t.Fatalf("beyond last page: expected 0 orders / total 0, got %d / %d", len(orders), total)
+	if !hasMore1 || len(page1) != 2 {
+		t.Fatalf("page1: expected 2 orders / hasMore true, got %d / %v", len(page1), hasMore1)
+	}
+	assertReservations(t, "page1", page1, []uuid.UUID{resIDs[4], resIDs[3]})
+
+	cursor1CreatedAt, cursor1ID := page1[1].CreatedAt, page1[1].ID
+	page2, hasMore2, err := repo.GetOrders(ctx, userID, 2, &cursor1CreatedAt, &cursor1ID)
+	if err != nil {
+		t.Fatalf("GetOrders page2: %v", err)
+	}
+	if !hasMore2 || len(page2) != 2 {
+		t.Fatalf("page2: expected 2 orders / hasMore true, got %d / %v", len(page2), hasMore2)
+	}
+	assertReservations(t, "page2", page2, []uuid.UUID{resIDs[2], resIDs[1]})
+
+	cursor2CreatedAt, cursor2ID := page2[1].CreatedAt, page2[1].ID
+	page3, hasMore3, err := repo.GetOrders(ctx, userID, 2, &cursor2CreatedAt, &cursor2ID)
+	if err != nil {
+		t.Fatalf("GetOrders page3: %v", err)
+	}
+	if hasMore3 || len(page3) != 1 {
+		t.Fatalf("page3: expected 1 order / hasMore false, got %d / %v", len(page3), hasMore3)
+	}
+	assertReservations(t, "page3", page3, []uuid.UUID{resIDs[0]})
+
+	// Continuing past the last row (using its own cursor) is the new design's
+	// clean terminal state: 0 rows, hasMore false, no error — replacing the
+	// old "total degrades to 0" quirk this endpoint used to have.
+	lastCreatedAt, lastID := page3[0].CreatedAt, page3[0].ID
+	orders, hasMore, err := repo.GetOrders(ctx, userID, 2, &lastCreatedAt, &lastID)
+	if err != nil {
+		t.Fatalf("GetOrders past last row: %v", err)
+	}
+	if len(orders) != 0 || hasMore {
+		t.Fatalf("past last row: expected 0 orders / hasMore false, got %d / %v", len(orders), hasMore)
+	}
+}
+
+func assertReservations(t *testing.T, label string, orders []repository.Order, wantRes []uuid.UUID) {
+	t.Helper()
+	for i, res := range wantRes {
+		if orders[i].ReservationID == nil || *orders[i].ReservationID != res {
+			t.Fatalf("%s orders[%d]: expected reservation %s, got %v", label, i, res, orders[i].ReservationID)
+		}
+	}
+}
+
+func TestGetOrders_CursorTieBreakOnEqualCreatedAt(t *testing.T) {
+	truncateAll(t)
+	userID := insertUser(t)
+
+	same := time.Now().UTC().Add(-time.Hour)
+	first := insertOrder(t, userID, same)
+	second := insertOrder(t, userID, same)
+
+	repo := newOrderRepo()
+	ctx := context.Background()
+
+	// With identical created_at, id DESC must break the tie deterministically.
+	all, hasMore, err := repo.GetOrders(ctx, userID, 10, nil, nil)
+	if err != nil {
+		t.Fatalf("GetOrders: %v", err)
+	}
+	if hasMore || len(all) != 2 {
+		t.Fatalf("expected 2 orders / hasMore false, got %d / %v", len(all), hasMore)
+	}
+	if all[0].ID <= all[1].ID {
+		t.Fatalf("expected orders[0].ID > orders[1].ID (id DESC tie-break), got %d, %d", all[0].ID, all[1].ID)
+	}
+
+	// Paginating one at a time across the tie must return each exactly once —
+	// no duplicate, no skip.
+	page1, hasMore1, err := repo.GetOrders(ctx, userID, 1, nil, nil)
+	if err != nil {
+		t.Fatalf("GetOrders page1: %v", err)
+	}
+	if !hasMore1 || len(page1) != 1 {
+		t.Fatalf("page1: expected 1 order / hasMore true, got %d / %v", len(page1), hasMore1)
+	}
+
+	cursorCreatedAt, cursorID := page1[0].CreatedAt, page1[0].ID
+	page2, hasMore2, err := repo.GetOrders(ctx, userID, 1, &cursorCreatedAt, &cursorID)
+	if err != nil {
+		t.Fatalf("GetOrders page2: %v", err)
+	}
+	if hasMore2 || len(page2) != 1 {
+		t.Fatalf("page2: expected 1 order / hasMore false, got %d / %v", len(page2), hasMore2)
+	}
+	if page1[0].ID == page2[0].ID {
+		t.Fatalf("page2 returned the same order as page1 (id=%d): tie-break duplicated a row", page1[0].ID)
+	}
+
+	seen := map[uuid.UUID]bool{}
+	for _, o := range []repository.Order{page1[0], page2[0]} {
+		if o.ReservationID != nil {
+			seen[*o.ReservationID] = true
+		}
+	}
+	if !seen[first] || !seen[second] {
+		t.Fatalf("expected both reservations %s and %s to be seen exactly once, got %v", first, second, seen)
 	}
 }
 
@@ -150,12 +223,12 @@ func TestGetOrders_UserIsolation(t *testing.T) {
 	aRes := insertOrder(t, userA, time.Now().UTC().Add(-time.Minute))
 	insertOrder(t, userB, time.Now().UTC())
 
-	orders, total, err := newOrderRepo().GetOrders(context.Background(), userA, 10, 0)
+	orders, hasMore, err := newOrderRepo().GetOrders(context.Background(), userA, 10, nil, nil)
 	if err != nil {
 		t.Fatalf("GetOrders: %v", err)
 	}
-	if total != 1 || len(orders) != 1 {
-		t.Fatalf("expected exactly userA's 1 order, got %d / total %d", len(orders), total)
+	if hasMore || len(orders) != 1 {
+		t.Fatalf("expected exactly userA's 1 order, got %d / hasMore %v", len(orders), hasMore)
 	}
 	if orders[0].ReservationID == nil || *orders[0].ReservationID != aRes {
 		t.Fatalf("expected userA reservation %s, got %v", aRes, orders[0].ReservationID)
@@ -181,12 +254,12 @@ func TestGetOrders_ViaConfirmFlow(t *testing.T) {
 		t.Fatalf("ConfirmReservation: %v", err)
 	}
 
-	orders, total, err := newOrderRepo().GetOrders(ctx, userID, 10, 0)
+	orders, hasMore, err := newOrderRepo().GetOrders(ctx, userID, 10, nil, nil)
 	if err != nil {
 		t.Fatalf("GetOrders: %v", err)
 	}
-	if total != 1 || len(orders) != 1 {
-		t.Fatalf("expected 1 order from confirm flow, got %d / total %d", len(orders), total)
+	if hasMore || len(orders) != 1 {
+		t.Fatalf("expected 1 order from confirm flow, got %d / hasMore %v", len(orders), hasMore)
 	}
 	if orders[0].Status != "created" {
 		t.Errorf("expected status 'created', got %q", orders[0].Status)

@@ -14,16 +14,21 @@ import (
 	"ticket-system/internal/validator"
 )
 
+// ActivitiesNextCursor carries the after_id value for the next page.
+type ActivitiesNextCursor struct {
+	AfterID int64 `json:"after_id"`
+}
+
 // ListActivitiesResponse is the response body for GET /activities.
 type ListActivitiesResponse struct {
-	Total      int                    `json:"total"`
 	Activities []*repository.Activity `json:"activities"`
+	NextCursor *ActivitiesNextCursor  `json:"next_cursor"`
 }
 
 type activityRepository interface {
 	CreateActivity(ctx context.Context, name string, totalTickets int, priceCents int64, currency string) (*repository.Activity, error)
 	GetActivity(ctx context.Context, id int64) (*repository.Activity, error)
-	ListActivities(ctx context.Context, limit, offset int) ([]*repository.Activity, int, error)
+	ListActivities(ctx context.Context, limit int, afterID *int64) ([]*repository.Activity, bool, error)
 	UpdateActivity(ctx context.Context, id int64, name string, totalTickets int, priceCents int64, currency string) (*repository.Activity, error)
 }
 
@@ -108,30 +113,33 @@ func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, activity)
 }
 
-// ListActivities returns a paginated list of activities.
+// ListActivities returns a keyset-paginated list of activities.
 //
 //	@Summary		List activities
-//	@Description	Returns all activities with pagination support
+//	@Description	Returns activities ordered newest first, using keyset (cursor) pagination
 //	@Tags			activities
 //	@Produce		json
-//	@Param			limit	query		int	false	"Page size (1-100, default 20)"
-//	@Param			offset	query		int	false	"Offset (default 0)"
-//	@Success		200		{object}	ListActivitiesResponse
-//	@Failure		500		{object}	ErrorResponse	"Internal error"
+//	@Param			limit		query		int	false	"Page size (1-100, default 20)"
+//	@Param			after_id	query		int	false	"Return activities with id less than this value (from a previous response's next_cursor)"
+//	@Success		200			{object}	ListActivitiesResponse
+//	@Failure		500			{object}	ErrorResponse	"Internal error"
 //	@Router			/activities [get]
 func (h *ActivityHandler) ListActivities(w http.ResponseWriter, r *http.Request) {
-	limit, offset := validator.Pagination(
-		r.URL.Query().Get("limit"),
-		r.URL.Query().Get("offset"),
-	)
+	limit := validator.Limit(r.URL.Query().Get("limit"))
+	afterID := validator.OptionalInt64(r.URL.Query().Get("after_id"))
 
-	activities, total, err := h.repo.ListActivities(r.Context(), limit, offset)
+	activities, hasMore, err := h.repo.ListActivities(r.Context(), limit, afterID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "list activities failed", "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, ListActivitiesResponse{Total: total, Activities: activities})
+
+	var nextCursor *ActivitiesNextCursor
+	if hasMore && len(activities) > 0 {
+		nextCursor = &ActivitiesNextCursor{AfterID: activities[len(activities)-1].ID}
+	}
+	writeJSON(w, http.StatusOK, ListActivitiesResponse{Activities: activities, NextCursor: nextCursor})
 }
 
 // GetActivity returns a single activity by ID.

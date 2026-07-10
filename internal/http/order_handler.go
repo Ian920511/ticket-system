@@ -19,7 +19,7 @@ import (
 )
 
 type orderRepository interface {
-	GetOrders(ctx context.Context, userID uuid.UUID, limit, offset int) ([]repository.Order, int, error)
+	GetOrders(ctx context.Context, userID uuid.UUID, limit int, afterCreatedAt *time.Time, afterID *int64) ([]repository.Order, bool, error)
 }
 
 type orderService interface {
@@ -49,24 +49,31 @@ func (h *OrderHandler) requestCtx(r *http.Request) (context.Context, context.Can
 	return context.WithTimeout(r.Context(), h.requestTimeout)
 }
 
-// ListOrdersResponse is the response body for GET /orders.
-type ListOrdersResponse struct {
-	Total  int              `json:"total"`
-	Orders []repository.Order `json:"orders"`
+// OrdersNextCursor carries the after_created_at/after_id pair for the next page.
+type OrdersNextCursor struct {
+	AfterCreatedAt time.Time `json:"after_created_at"`
+	AfterID        int64     `json:"after_id"`
 }
 
-// GetOrders returns the authenticated user's orders with pagination.
+// ListOrdersResponse is the response body for GET /orders.
+type ListOrdersResponse struct {
+	Orders     []repository.Order `json:"orders"`
+	NextCursor *OrdersNextCursor  `json:"next_cursor"`
+}
+
+// GetOrders returns the authenticated user's orders, using keyset (cursor) pagination.
 //
 //	@Summary		List orders
-//	@Description	Returns all orders for the authenticated user with pagination support
+//	@Description	Returns the authenticated user's orders ordered newest first, using keyset (cursor) pagination
 //	@Tags			orders
 //	@Produce		json
 //	@Security		BearerAuth
-//	@Param			limit	query		int	false	"Page size (1-100, default 20)"
-//	@Param			offset	query		int	false	"Offset (default 0)"
-//	@Success		200		{object}	ListOrdersResponse
-//	@Failure		401		{object}	ErrorResponse	"Unauthorized"
-//	@Failure		500		{object}	ErrorResponse	"Internal error"
+//	@Param			limit				query		int		false	"Page size (1-100, default 20)"
+//	@Param			after_created_at	query		string	false	"Return orders before this created_at (RFC3339, from a previous response's next_cursor); must be paired with after_id"
+//	@Param			after_id			query		int		false	"Tie-break for after_created_at (from a previous response's next_cursor); must be paired with after_created_at"
+//	@Success		200					{object}	ListOrdersResponse
+//	@Failure		401					{object}	ErrorResponse	"Unauthorized"
+//	@Failure		500					{object}	ErrorResponse	"Internal error"
 //	@Router			/orders [get]
 func (h *OrderHandler) GetOrders(w http.ResponseWriter, r *http.Request) {
 	user, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
@@ -75,19 +82,26 @@ func (h *OrderHandler) GetOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit, offset := validator.Pagination(
-		r.URL.Query().Get("limit"),
-		r.URL.Query().Get("offset"),
-	)
+	limit := validator.Limit(r.URL.Query().Get("limit"))
+	afterCreatedAt := validator.OptionalRFC3339(r.URL.Query().Get("after_created_at"))
+	afterID := validator.OptionalInt64(r.URL.Query().Get("after_id"))
+	if afterCreatedAt == nil || afterID == nil {
+		afterCreatedAt, afterID = nil, nil
+	}
 
-	orders, total, err := h.repo.GetOrders(r.Context(), user.ID, limit, offset)
+	orders, hasMore, err := h.repo.GetOrders(r.Context(), user.ID, limit, afterCreatedAt, afterID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "get orders failed", "user_id", user.ID, "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, ListOrdersResponse{Total: total, Orders: orders})
+	var nextCursor *OrdersNextCursor
+	if hasMore && len(orders) > 0 {
+		last := orders[len(orders)-1]
+		nextCursor = &OrdersNextCursor{AfterCreatedAt: last.CreatedAt, AfterID: last.ID}
+	}
+	writeJSON(w, http.StatusOK, ListOrdersResponse{Orders: orders, NextCursor: nextCursor})
 }
 
 // Refund initiates a refund for orderID: validates ownership/refundability,

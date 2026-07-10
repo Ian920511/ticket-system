@@ -17,7 +17,7 @@ const docTemplate = `{
     "paths": {
         "/activities": {
             "get": {
-                "description": "Returns all activities with pagination support",
+                "description": "Returns activities ordered newest first, using keyset (cursor) pagination",
                 "produces": [
                     "application/json"
                 ],
@@ -34,8 +34,8 @@ const docTemplate = `{
                     },
                     {
                         "type": "integer",
-                        "description": "Offset (default 0)",
-                        "name": "offset",
+                        "description": "Return activities with id less than this value (from a previous response's next_cursor)",
+                        "name": "after_id",
                         "in": "query"
                     }
                 ],
@@ -399,7 +399,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Returns all orders for the authenticated user with pagination support",
+                "description": "Returns the authenticated user's orders ordered newest first, using keyset (cursor) pagination",
                 "produces": [
                     "application/json"
                 ],
@@ -415,9 +415,15 @@ const docTemplate = `{
                         "in": "query"
                     },
                     {
+                        "type": "string",
+                        "description": "Return orders before this created_at (RFC3339, from a previous response's next_cursor); must be paired with after_id",
+                        "name": "after_created_at",
+                        "in": "query"
+                    },
+                    {
                         "type": "integer",
-                        "description": "Offset (default 0)",
-                        "name": "offset",
+                        "description": "Tie-break for after_created_at (from a previous response's next_cursor); must be paired with after_created_at",
+                        "name": "after_id",
                         "in": "query"
                     }
                 ],
@@ -1199,6 +1205,14 @@ const docTemplate = `{
         }
     },
     "definitions": {
+        "http.ActivitiesNextCursor": {
+            "type": "object",
+            "properties": {
+                "after_id": {
+                    "type": "integer"
+                }
+            }
+        },
         "http.AdminUserView": {
             "type": "object",
             "properties": {
@@ -1335,22 +1349,22 @@ const docTemplate = `{
                         "$ref": "#/definitions/repository.Activity"
                     }
                 },
-                "total": {
-                    "type": "integer"
+                "next_cursor": {
+                    "$ref": "#/definitions/http.ActivitiesNextCursor"
                 }
             }
         },
         "http.ListOrdersResponse": {
             "type": "object",
             "properties": {
+                "next_cursor": {
+                    "$ref": "#/definitions/http.OrdersNextCursor"
+                },
                 "orders": {
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/repository.Order"
                     }
-                },
-                "total": {
-                    "type": "integer"
                 }
             }
         },
@@ -1432,6 +1446,17 @@ const docTemplate = `{
                 "id": {
                     "type": "integer",
                     "example": 42
+                }
+            }
+        },
+        "http.OrdersNextCursor": {
+            "type": "object",
+            "properties": {
+                "after_created_at": {
+                    "type": "string"
+                },
+                "after_id": {
+                    "type": "integer"
                 }
             }
         },

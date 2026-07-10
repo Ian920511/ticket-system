@@ -1,5 +1,10 @@
 basePath: /v1
 definitions:
+  http.ActivitiesNextCursor:
+    properties:
+      after_id:
+        type: integer
+    type: object
   http.AdminUserView:
     properties:
       created_at:
@@ -95,17 +100,17 @@ definitions:
         items:
           $ref: '#/definitions/repository.Activity'
         type: array
-      total:
-        type: integer
+      next_cursor:
+        $ref: '#/definitions/http.ActivitiesNextCursor'
     type: object
   http.ListOrdersResponse:
     properties:
+      next_cursor:
+        $ref: '#/definitions/http.OrdersNextCursor'
       orders:
         items:
           $ref: '#/definitions/repository.Order'
         type: array
-      total:
-        type: integer
     type: object
   http.ListUsersResponse:
     properties:
@@ -160,6 +165,13 @@ definitions:
         type: string
       id:
         example: 42
+        type: integer
+    type: object
+  http.OrdersNextCursor:
+    properties:
+      after_created_at:
+        type: string
+      after_id:
         type: integer
     type: object
   http.RegisterRequest:
@@ -251,15 +263,17 @@ info:
 paths:
   /activities:
     get:
-      description: Returns all activities with pagination support
+      description: Returns activities ordered newest first, using keyset (cursor)
+        pagination
       parameters:
       - description: Page size (1-100, default 20)
         in: query
         name: limit
         type: integer
-      - description: Offset (default 0)
+      - description: Return activities with id less than this value (from a previous
+          response's next_cursor)
         in: query
-        name: offset
+        name: after_id
         type: integer
       produces:
       - application/json
@@ -496,15 +510,22 @@ paths:
       - auth
   /orders:
     get:
-      description: Returns all orders for the authenticated user with pagination support
+      description: Returns the authenticated user's orders ordered newest first, using
+        keyset (cursor) pagination
       parameters:
       - description: Page size (1-100, default 20)
         in: query
         name: limit
         type: integer
-      - description: Offset (default 0)
+      - description: Return orders before this created_at (RFC3339, from a previous
+          response's next_cursor); must be paired with after_id
         in: query
-        name: offset
+        name: after_created_at
+        type: string
+      - description: Tie-break for after_created_at (from a previous response's next_cursor);
+          must be paired with after_created_at
+        in: query
+        name: after_id
         type: integer
       produces:
       - application/json

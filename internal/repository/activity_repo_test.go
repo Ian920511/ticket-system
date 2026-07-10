@@ -173,12 +173,12 @@ func TestListActivities_Empty(t *testing.T) {
 	truncateAll(t)
 	ctx := context.Background()
 
-	activities, total, err := newActivityRepo().ListActivities(ctx, 20, 0)
+	activities, hasMore, err := newActivityRepo().ListActivities(ctx, 20, nil)
 	if err != nil {
 		t.Fatalf("ListActivities: %v", err)
 	}
-	if total != 0 {
-		t.Errorf("expected total 0, got %d", total)
+	if hasMore {
+		t.Error("expected hasMore false")
 	}
 	if len(activities) != 0 {
 		t.Errorf("expected 0 activities, got %d", len(activities))
@@ -197,12 +197,12 @@ func TestListActivities_Basic(t *testing.T) {
 		}
 	}
 
-	activities, total, err := repo.ListActivities(ctx, 20, 0)
+	activities, hasMore, err := repo.ListActivities(ctx, 20, nil)
 	if err != nil {
 		t.Fatalf("ListActivities: %v", err)
 	}
-	if total != 3 {
-		t.Errorf("expected total 3, got %d", total)
+	if hasMore {
+		t.Error("expected hasMore false")
 	}
 	if len(activities) != 3 {
 		t.Errorf("expected 3 activities, got %d", len(activities))
@@ -225,7 +225,7 @@ func TestListActivities_OrderByIDDesc(t *testing.T) {
 	a2, _ := repo.CreateActivity(ctx, "Second", 5, 0, "TWD")
 	a3, _ := repo.CreateActivity(ctx, "Third", 5, 0, "TWD")
 
-	activities, _, err := repo.ListActivities(ctx, 20, 0)
+	activities, _, err := repo.ListActivities(ctx, 20, nil)
 	if err != nil {
 		t.Fatalf("ListActivities: %v", err)
 	}
@@ -254,27 +254,68 @@ func TestListActivities_Pagination(t *testing.T) {
 	}
 
 	// first page
-	page1, total, err := repo.ListActivities(ctx, 2, 0)
+	page1, hasMore, err := repo.ListActivities(ctx, 2, nil)
 	if err != nil {
 		t.Fatalf("ListActivities page1: %v", err)
 	}
-	if total != 3 {
-		t.Errorf("expected total 3, got %d", total)
+	if !hasMore {
+		t.Error("expected hasMore true on page1")
 	}
 	if len(page1) != 2 {
 		t.Errorf("expected 2 on page1, got %d", len(page1))
 	}
 
-	// second page
-	page2, total2, err := repo.ListActivities(ctx, 2, 2)
+	// second page, seeking from the last id on page1
+	afterID := page1[len(page1)-1].ID
+	page2, hasMore2, err := repo.ListActivities(ctx, 2, &afterID)
 	if err != nil {
 		t.Fatalf("ListActivities page2: %v", err)
 	}
-	if total2 != 3 {
-		t.Errorf("expected total 3 on page2, got %d", total2)
+	if hasMore2 {
+		t.Error("expected hasMore false on page2")
 	}
 	if len(page2) != 1 {
 		t.Errorf("expected 1 on page2, got %d", len(page2))
+	}
+	for _, a := range page2 {
+		if a.ID == page1[0].ID || a.ID == page1[1].ID {
+			t.Errorf("page2 activity id=%d overlaps with page1", a.ID)
+		}
+	}
+}
+
+func TestListActivities_Pagination_ExactMultiple(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	repo := newActivityRepo()
+
+	for i := 0; i < 4; i++ {
+		if _, err := repo.CreateActivity(ctx, "Event", 10, 0, "TWD"); err != nil {
+			t.Fatalf("CreateActivity %d: %v", i, err)
+		}
+	}
+
+	page1, hasMore, err := repo.ListActivities(ctx, 2, nil)
+	if err != nil {
+		t.Fatalf("ListActivities page1: %v", err)
+	}
+	if !hasMore {
+		t.Error("expected hasMore true on page1")
+	}
+	if len(page1) != 2 {
+		t.Fatalf("expected 2 on page1, got %d", len(page1))
+	}
+
+	afterID := page1[len(page1)-1].ID
+	page2, hasMore2, err := repo.ListActivities(ctx, 2, &afterID)
+	if err != nil {
+		t.Fatalf("ListActivities page2: %v", err)
+	}
+	if hasMore2 {
+		t.Error("expected hasMore false on page2 (exact multiple boundary)")
+	}
+	if len(page2) != 2 {
+		t.Fatalf("expected 2 on page2, got %d", len(page2))
 	}
 }
 

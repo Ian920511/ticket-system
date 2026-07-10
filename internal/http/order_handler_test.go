@@ -21,14 +21,14 @@ import (
 // ── Mock orderRepository ──────────────────────────────────────────────────────
 
 type mockOrderRepository struct {
-	getOrders func(ctx context.Context, userID uuid.UUID, limit, offset int) ([]repository.Order, int, error)
+	getOrders func(ctx context.Context, userID uuid.UUID, limit int, afterCreatedAt *time.Time, afterID *int64) ([]repository.Order, bool, error)
 }
 
-func (m *mockOrderRepository) GetOrders(ctx context.Context, userID uuid.UUID, limit, offset int) ([]repository.Order, int, error) {
+func (m *mockOrderRepository) GetOrders(ctx context.Context, userID uuid.UUID, limit int, afterCreatedAt *time.Time, afterID *int64) ([]repository.Order, bool, error) {
 	if m.getOrders != nil {
-		return m.getOrders(ctx, userID, limit, offset)
+		return m.getOrders(ctx, userID, limit, afterCreatedAt, afterID)
 	}
-	return []repository.Order{}, 0, nil
+	return []repository.Order{}, false, nil
 }
 
 // ── Mock orderService ────────────────────────────────────────────────────────
@@ -69,10 +69,10 @@ func TestGetOrders_Success(t *testing.T) {
 	resID := uuid.New()
 	now := time.Now().UTC().Truncate(time.Second)
 	repo := &mockOrderRepository{
-		getOrders: func(_ context.Context, _ uuid.UUID, _, _ int) ([]repository.Order, int, error) {
+		getOrders: func(_ context.Context, _ uuid.UUID, _ int, _ *time.Time, _ *int64) ([]repository.Order, bool, error) {
 			return []repository.Order{
 				{ID: 1, ActivityID: 42, Status: "created", ReservationID: &resID, CreatedAt: now},
-			}, 1, nil
+			}, false, nil
 		},
 	}
 
@@ -89,8 +89,8 @@ func TestGetOrders_Success(t *testing.T) {
 	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Total != 1 {
-		t.Errorf("expected total=1, got %d", resp.Total)
+	if resp.NextCursor != nil {
+		t.Errorf("expected nil next_cursor, got %+v", resp.NextCursor)
 	}
 	if len(resp.Orders) != 1 {
 		t.Fatalf("expected 1 order, got %d", len(resp.Orders))
@@ -116,8 +116,11 @@ func TestGetOrders_Empty(t *testing.T) {
 	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Total != 0 || len(resp.Orders) != 0 {
-		t.Errorf("expected empty result, got total=%d orders=%d", resp.Total, len(resp.Orders))
+	if len(resp.Orders) != 0 {
+		t.Errorf("expected empty result, got orders=%d", len(resp.Orders))
+	}
+	if resp.NextCursor != nil {
+		t.Errorf("expected nil next_cursor, got %+v", resp.NextCursor)
 	}
 }
 
@@ -135,8 +138,8 @@ func TestGetOrders_Unauthorized(t *testing.T) {
 
 func TestGetOrders_RepoError(t *testing.T) {
 	repo := &mockOrderRepository{
-		getOrders: func(_ context.Context, _ uuid.UUID, _, _ int) ([]repository.Order, int, error) {
-			return nil, 0, errors.New("db error")
+		getOrders: func(_ context.Context, _ uuid.UUID, _ int, _ *time.Time, _ *int64) ([]repository.Order, bool, error) {
+			return nil, false, errors.New("db error")
 		},
 	}
 
@@ -151,18 +154,21 @@ func TestGetOrders_RepoError(t *testing.T) {
 	}
 }
 
-func TestGetOrders_PaginationPassthrough(t *testing.T) {
-	var capturedLimit, capturedOffset int
+func TestGetOrders_CursorPassthrough(t *testing.T) {
+	var capturedLimit int
+	var capturedCreatedAt *time.Time
+	var capturedID *int64
 	repo := &mockOrderRepository{
-		getOrders: func(_ context.Context, _ uuid.UUID, limit, offset int) ([]repository.Order, int, error) {
+		getOrders: func(_ context.Context, _ uuid.UUID, limit int, afterCreatedAt *time.Time, afterID *int64) ([]repository.Order, bool, error) {
 			capturedLimit = limit
-			capturedOffset = offset
-			return []repository.Order{}, 0, nil
+			capturedCreatedAt = afterCreatedAt
+			capturedID = afterID
+			return []repository.Order{}, false, nil
 		},
 	}
 
 	handler := apphttp.NewOrderHandler(repo, &mockOrderService{}, testRequestTimeout, noopLogger())
-	req := httptest.NewRequest(http.MethodGet, "/orders?limit=5&offset=10", nil)
+	req := httptest.NewRequest(http.MethodGet, "/orders?limit=5&after_created_at=2026-07-01T00:00:00Z&after_id=10", nil)
 	req = withAuthUser(req)
 	rr := httptest.NewRecorder()
 	handler.GetOrders(rr, req)
@@ -173,8 +179,97 @@ func TestGetOrders_PaginationPassthrough(t *testing.T) {
 	if capturedLimit != 5 {
 		t.Errorf("expected limit=5, got %d", capturedLimit)
 	}
-	if capturedOffset != 10 {
-		t.Errorf("expected offset=10, got %d", capturedOffset)
+	wantTime, _ := time.Parse(time.RFC3339, "2026-07-01T00:00:00Z")
+	if capturedCreatedAt == nil || !capturedCreatedAt.Equal(wantTime) {
+		t.Errorf("expected afterCreatedAt=%v, got %v", wantTime, capturedCreatedAt)
+	}
+	if capturedID == nil || *capturedID != 10 {
+		t.Errorf("expected afterID=10, got %v", capturedID)
+	}
+}
+
+func TestGetOrders_PartialCursorFallsBackToFirstPage(t *testing.T) {
+	var capturedCreatedAt *time.Time
+	var capturedID *int64
+	repo := &mockOrderRepository{
+		getOrders: func(_ context.Context, _ uuid.UUID, _ int, afterCreatedAt *time.Time, afterID *int64) ([]repository.Order, bool, error) {
+			capturedCreatedAt = afterCreatedAt
+			capturedID = afterID
+			return []repository.Order{}, false, nil
+		},
+	}
+
+	handler := apphttp.NewOrderHandler(repo, &mockOrderService{}, testRequestTimeout, noopLogger())
+	req := httptest.NewRequest(http.MethodGet, "/orders?after_id=10", nil)
+	req = withAuthUser(req)
+	rr := httptest.NewRecorder()
+	handler.GetOrders(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if capturedCreatedAt != nil || capturedID != nil {
+		t.Errorf("expected both cursor params nil for a partial pair, got createdAt=%v id=%v", capturedCreatedAt, capturedID)
+	}
+}
+
+func TestGetOrders_MalformedAfterCreatedAtFallsBackToFirstPage(t *testing.T) {
+	var capturedCreatedAt *time.Time
+	var capturedID *int64
+	repo := &mockOrderRepository{
+		getOrders: func(_ context.Context, _ uuid.UUID, _ int, afterCreatedAt *time.Time, afterID *int64) ([]repository.Order, bool, error) {
+			capturedCreatedAt = afterCreatedAt
+			capturedID = afterID
+			return []repository.Order{}, false, nil
+		},
+	}
+
+	handler := apphttp.NewOrderHandler(repo, &mockOrderService{}, testRequestTimeout, noopLogger())
+	req := httptest.NewRequest(http.MethodGet, "/orders?after_created_at=not-a-date&after_id=10", nil)
+	req = withAuthUser(req)
+	rr := httptest.NewRecorder()
+	handler.GetOrders(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if capturedCreatedAt != nil || capturedID != nil {
+		t.Errorf("expected both cursor params nil for a malformed timestamp, got createdAt=%v id=%v", capturedCreatedAt, capturedID)
+	}
+}
+
+func TestGetOrders_NextCursorInResponse(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	repo := &mockOrderRepository{
+		getOrders: func(_ context.Context, _ uuid.UUID, _ int, _ *time.Time, _ *int64) ([]repository.Order, bool, error) {
+			return []repository.Order{
+				{ID: 2, ActivityID: 1, Status: "created", CreatedAt: now},
+				{ID: 1, ActivityID: 1, Status: "created", CreatedAt: now.Add(-time.Minute)},
+			}, true, nil
+		},
+	}
+
+	handler := apphttp.NewOrderHandler(repo, &mockOrderService{}, testRequestTimeout, noopLogger())
+	req := httptest.NewRequest(http.MethodGet, "/orders", nil)
+	req = withAuthUser(req)
+	rr := httptest.NewRecorder()
+	handler.GetOrders(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	var resp apphttp.ListOrdersResponse
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.NextCursor == nil {
+		t.Fatal("expected non-nil next_cursor")
+	}
+	if resp.NextCursor.AfterID != 1 {
+		t.Errorf("expected next_cursor.after_id=1 (last row), got %d", resp.NextCursor.AfterID)
+	}
+	if !resp.NextCursor.AfterCreatedAt.Equal(now.Add(-time.Minute)) {
+		t.Errorf("expected next_cursor.after_created_at=%v, got %v", now.Add(-time.Minute), resp.NextCursor.AfterCreatedAt)
 	}
 }
 
@@ -182,9 +277,9 @@ func TestGetOrders_UsesAuthUserID(t *testing.T) {
 	authUser := httpmw.AuthenticatedUser{ID: uuid.New(), Email: "test@example.com", Role: "user"}
 	var capturedUserID uuid.UUID
 	repo := &mockOrderRepository{
-		getOrders: func(_ context.Context, userID uuid.UUID, _, _ int) ([]repository.Order, int, error) {
+		getOrders: func(_ context.Context, userID uuid.UUID, _ int, _ *time.Time, _ *int64) ([]repository.Order, bool, error) {
 			capturedUserID = userID
-			return []repository.Order{}, 0, nil
+			return []repository.Order{}, false, nil
 		},
 	}
 

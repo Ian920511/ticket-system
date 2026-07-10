@@ -150,3 +150,75 @@ func TestPagination(t *testing.T) {
 		})
 	}
 }
+
+func TestLimit(t *testing.T) {
+	tests := []struct {
+		name      string
+		limitStr  string
+		wantLimit int
+	}{
+		{"default", "", 20},
+		{"valid", "10", 10},
+		{"at max", "100", 100},
+		{"over max uses default", "101", 20},
+		{"zero uses default", "0", 20},
+		{"negative uses default", "-1", 20},
+		{"non-numeric uses default", "abc", 20},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := validator.Limit(tc.limitStr); got != tc.wantLimit {
+				t.Errorf("Limit(%q) = %d, want %d", tc.limitStr, got, tc.wantLimit)
+			}
+		})
+	}
+}
+
+func TestOptionalInt64(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  *int64
+	}{
+		{"empty returns nil", "", nil},
+		{"non-numeric returns nil", "abc", nil},
+		{"valid value", "42", ptrInt64(42)},
+		{"negative value passes through", "-1", ptrInt64(-1)},
+		{"zero passes through", "0", ptrInt64(0)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := validator.OptionalInt64(tc.input)
+			if (got == nil) != (tc.want == nil) {
+				t.Fatalf("OptionalInt64(%q) = %v, want %v", tc.input, got, tc.want)
+			}
+			if got != nil && *got != *tc.want {
+				t.Errorf("OptionalInt64(%q) = %d, want %d", tc.input, *got, *tc.want)
+			}
+		})
+	}
+}
+
+func TestOptionalRFC3339(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantNil bool
+	}{
+		{"empty returns nil", "", true},
+		{"malformed returns nil", "not-a-date", true},
+		{"date-only without time returns nil", "2026-07-10", true},
+		{"valid RFC3339", "2026-07-10T09:00:00Z", false},
+		{"valid RFC3339 with offset", "2026-07-10T09:00:00+08:00", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := validator.OptionalRFC3339(tc.input)
+			if (got == nil) != tc.wantNil {
+				t.Errorf("OptionalRFC3339(%q) = %v, wantNil %v", tc.input, got, tc.wantNil)
+			}
+		})
+	}
+}
+
+func ptrInt64(n int64) *int64 { return &n }

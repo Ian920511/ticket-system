@@ -1411,3 +1411,84 @@ freed DB work into a 43.8% throughput gain with lower latency. At realistic thin
 latent (demand-bound) and shows up purely as DB headroom — the burst profile is what demonstrates it
 becomes throughput under pressure. The cost is a bounded ban-enforcement delay (≤ TTL), which the in-tx
 write-path check makes irrelevant to stock safety (see Decision 28). R-15 acceptance criteria are met.
+
+## Experiment: LIMIT/OFFSET + COUNT(*) OVER() vs. Keyset Pagination (R-17)
+
+### Objective
+
+R-17's acceptance criterion is `EXPLAIN ANALYZE` evidence that deep pagination moves from O(offset) to
+O(page) for the two list endpoints being migrated: `GET /v1/activities` (`ActivityRepo.ListActivities`)
+and `GET /v1/orders` (`OrderRepo.GetOrders`). Both old queries share a `COUNT(*) OVER()` window function
+with no `PARTITION BY`/inner `ORDER BY`, which is expected to force Postgres to materialize the entire
+matching row set on every call — the honest question this experiment answers is not just "is a deep
+offset slower than a shallow one" but "is the *old* query already expensive at any offset, and is the
+*new* query flat at any depth."
+
+### Environment
+
+- `postgres-test` (tmpfs, port 5433), Postgres 16, via `docker exec psql`.
+- Seed: 50,000 activities (+ matching `ticket_stock` rows) and 50,000 orders for a single seed user
+  (one reservation/activity per order, `created_at` spaced 1 second apart descending from `now()`, so
+  ordering is deterministic). `ANALYZE` run on all four tables after seeding.
+- Each query run twice; the numbers below are the second (warm) run. All eight plans captured with
+  `EXPLAIN (ANALYZE, BUFFERS)` in the same `psql` session.
+- "Shallow" = `OFFSET 0` / first page. "Deep" = `OFFSET 49900` for the old queries, and — for a fair
+  comparison — a cursor positioned at the equivalent depth (`after_id`/`after_created_at`+`after_id`
+  found via a one-time, untimed lookup query) for the new ones. New queries fetch `LIMIT 21` (`limit`
+  20 + 1, matching the repo's fetch-and-trim `hasMore` technique) rather than 20.
+- Cleanup: none needed — the next `make test-integration` run's `truncateAll(t)` clears the seed data as
+  a side effect of ordinary test hygiene (CLAUDE.md's ask-before-destructive-ops rule doesn't apply to
+  the test DB's own established per-test truncation).
+
+### Results — activities
+
+| # | Query | Execution Time | Plan shape |
+|---|---|---|---|
+| 1 | OLD, `OFFSET 0` | 27.696 ms | `WindowAgg` over a full `Merge Join` of all 50,000 rows |
+| 2 | OLD, `OFFSET 49900` | 26.671 ms | same — `WindowAgg` still materializes all 50,000 rows |
+| 3 | NEW, first page (no cursor) | 0.021 ms | `Merge Join`, `Limit` short-circuits after 21 rows |
+| 4 | NEW, deep cursor (`after_id`, same depth as #2) | 0.034 ms | `Index Scan` on `idx_activities_id_desc` (`id < :cursor`), `Nested Loop` into `ticket_stock`, `Limit` after 21 rows |
+
+### Results — orders
+
+| # | Query | Execution Time | Plan shape |
+|---|---|---|---|
+| 5 | OLD, `OFFSET 0` | 11.824 ms | `WindowAgg` over a full `Index Scan` of the user's 50,000 rows |
+| 6 | OLD, `OFFSET 49900` | 15.129 ms | same — `WindowAgg` still materializes all 50,000 rows |
+| 7 | NEW, first page (no cursor) | 0.032 ms | `Index Scan` on `idx_orders_user_created`, `Incremental Sort` (presorted on `created_at`) for the `id` tie-break, `Limit` after 21 rows |
+| 8 | NEW, deep cursor (`after_created_at`+`after_id`, same depth as #6) | 0.024 ms | `Index Cond: created_at <= :cursor` on `idx_orders_user_created`, residual `Filter: ROW(created_at, id) < ROW(...)` removes exactly 1 row, `Limit` after 21 rows |
+
+### Interpretation
+
+1. **The old queries are uniformly expensive, not offset-scaling.** Activities: 27.696 ms at offset 0
+   vs. 26.671 ms at offset 49900 — statistically the same. Orders: 11.824 ms vs. 15.129 ms — noise-level
+   difference, not a 49,900-row-deep penalty. This confirms the predicted mechanism: with no
+   `PARTITION BY` and no `ORDER BY` inside `OVER()`, `WindowAgg` must compute the count over the *entire*
+   input relation before `Limit` can even start trimming — every plan literally shows
+   `rows=50000 loops=1` flowing into the `WindowAgg` node regardless of where `OFFSET` lands. The
+   textbook "O(offset) scan-then-discard" framing undersells the old query's cost: it is already O(N)
+   on its *first* row, at *any* offset.
+2. **The new queries are flat regardless of depth, and the depth is what R-17 was measuring.**
+   Activities: 0.021 ms (first page) vs. 0.034 ms (deep cursor, same nominal depth as the OLD #2 case) —
+   both sub-millisecond, both bounded by fetching 21 rows through an index. Orders: 0.032 ms vs. 0.024 ms
+   — same story. This is the O(page) result the acceptance criterion asks for: cost is a function of
+   `limit`, not of how far into the dataset the cursor points.
+3. **The `id` tie-break lands exactly where predicted.** Plan #8 shows Postgres pushing
+   `created_at <= :cursor` down as an index condition on `idx_orders_user_created` (no new index
+   needed, confirming the plan's index analysis), then applying the full `(created_at, id) < (...)`
+   comparison as a residual `Filter` that removes exactly **1 row** — i.e. the tie-break costs one extra
+   row check, not a sort or scan blowup. This is concrete evidence for the design's claim that
+   `idx_orders_user_created`'s missing `id` column doesn't matter in practice.
+4. **Speedup magnitude**: activities first-page 27.696 ms → 0.021 ms (≈1,319×); orders deep-cursor
+   15.129 ms → 0.024 ms (≈630×). These numbers are illustrative of the mechanism, not a promise about
+   production latency — real activity/order counts are far below 50,000 today, so the *practical* win at
+   current scale is smaller; the point of the experiment is that the new query's cost no longer grows
+   with dataset size the way the old one's did.
+
+### Conclusion
+
+Both migrated endpoints move from a query that is already O(N) on every call (window-function
+materialization, ~12–28 ms uniformly across offsets at 50k rows) to a query that is O(page) regardless
+of position (~0.02–0.03 ms, bounded by `limit+1` rows through an existing index). No new index was
+required for either table. R-17's acceptance criterion — `EXPLAIN ANALYZE` evidence of the O(offset) →
+O(page) shift — is met for both endpoints.

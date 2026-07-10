@@ -20,15 +20,17 @@ import (
 // ── Mock repo ─────────────────────────────────────────────────────────────────
 
 type mockActivityRepository struct {
-	createErr      error
-	createActivity *repository.Activity
-	getErr         error
-	getActivity    *repository.Activity
-	listErr        error
-	listActivities []*repository.Activity
-	listTotal      int
-	updateErr      error
-	updateActivity *repository.Activity
+	createErr        error
+	createActivity   *repository.Activity
+	getErr           error
+	getActivity      *repository.Activity
+	listErr          error
+	listActivities   []*repository.Activity
+	listHasMore      bool
+	listCapturedLim  int
+	listCapturedAfID *int64
+	updateErr        error
+	updateActivity   *repository.Activity
 }
 
 func (m *mockActivityRepository) CreateActivity(_ context.Context, _ string, _ int, _ int64, _ string) (*repository.Activity, error) {
@@ -39,11 +41,13 @@ func (m *mockActivityRepository) GetActivity(_ context.Context, _ int64) (*repos
 	return m.getActivity, m.getErr
 }
 
-func (m *mockActivityRepository) ListActivities(_ context.Context, _, _ int) ([]*repository.Activity, int, error) {
+func (m *mockActivityRepository) ListActivities(_ context.Context, limit int, afterID *int64) ([]*repository.Activity, bool, error) {
+	m.listCapturedLim = limit
+	m.listCapturedAfID = afterID
 	if m.listErr != nil {
-		return nil, 0, m.listErr
+		return nil, false, m.listErr
 	}
-	return m.listActivities, m.listTotal, nil
+	return m.listActivities, m.listHasMore, nil
 }
 
 func (m *mockActivityRepository) UpdateActivity(_ context.Context, _ int64, _ string, _ int, _ int64, _ string) (*repository.Activity, error) {
@@ -288,7 +292,7 @@ func TestListActivities_Success(t *testing.T) {
 		{ID: 2, Name: "B", TotalTickets: 50, AvailableTickets: 50},
 		{ID: 1, Name: "A", TotalTickets: 100, AvailableTickets: 100},
 	}
-	repo := &mockActivityRepository{listActivities: activities, listTotal: 2}
+	repo := &mockActivityRepository{listActivities: activities, listHasMore: false}
 
 	rr := listActivities(t, "", repo)
 
@@ -296,23 +300,20 @@ func TestListActivities_Success(t *testing.T) {
 		t.Errorf("expected 200, got %d", rr.Code)
 	}
 
-	var resp struct {
-		Total      int                    `json:"total"`
-		Activities []*repository.Activity `json:"activities"`
-	}
+	var resp apphttp.ListActivitiesResponse
 	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode response: %v", err)
-	}
-	if resp.Total != 2 {
-		t.Errorf("expected total 2, got %d", resp.Total)
 	}
 	if len(resp.Activities) != 2 {
 		t.Errorf("expected 2 activities, got %d", len(resp.Activities))
 	}
+	if resp.NextCursor != nil {
+		t.Errorf("expected nil next_cursor, got %+v", resp.NextCursor)
+	}
 }
 
 func TestListActivities_EmptyList(t *testing.T) {
-	repo := &mockActivityRepository{listActivities: []*repository.Activity{}, listTotal: 0}
+	repo := &mockActivityRepository{listActivities: []*repository.Activity{}, listHasMore: false}
 
 	rr := listActivities(t, "", repo)
 
@@ -320,18 +321,15 @@ func TestListActivities_EmptyList(t *testing.T) {
 		t.Errorf("expected 200, got %d", rr.Code)
 	}
 
-	var resp struct {
-		Total      int                    `json:"total"`
-		Activities []*repository.Activity `json:"activities"`
-	}
+	var resp apphttp.ListActivitiesResponse
 	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp.Total != 0 {
-		t.Errorf("expected total 0, got %d", resp.Total)
-	}
 	if len(resp.Activities) != 0 {
 		t.Errorf("expected empty activities, got %d", len(resp.Activities))
+	}
+	if resp.NextCursor != nil {
+		t.Errorf("expected nil next_cursor, got %+v", resp.NextCursor)
 	}
 }
 
@@ -340,6 +338,57 @@ func TestListActivities_InternalError(t *testing.T) {
 	rr := listActivities(t, "", repo)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+func TestListActivities_NextCursorPresentWhenHasMore(t *testing.T) {
+	activities := []*repository.Activity{
+		{ID: 5, Name: "B"},
+		{ID: 4, Name: "A"},
+	}
+	repo := &mockActivityRepository{listActivities: activities, listHasMore: true}
+
+	rr := listActivities(t, "", repo)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	var resp apphttp.ListActivitiesResponse
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.NextCursor == nil {
+		t.Fatal("expected non-nil next_cursor")
+	}
+	if resp.NextCursor.AfterID != 4 {
+		t.Errorf("expected next_cursor.after_id=4 (last row), got %d", resp.NextCursor.AfterID)
+	}
+}
+
+func TestListActivities_CursorPassthrough(t *testing.T) {
+	repo := &mockActivityRepository{listActivities: []*repository.Activity{}}
+	rr := listActivities(t, "?after_id=42&limit=5", repo)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if repo.listCapturedLim != 5 {
+		t.Errorf("expected limit=5, got %d", repo.listCapturedLim)
+	}
+	if repo.listCapturedAfID == nil || *repo.listCapturedAfID != 42 {
+		t.Errorf("expected afterID=42, got %v", repo.listCapturedAfID)
+	}
+}
+
+func TestListActivities_InvalidAfterIDFallsBackToFirstPage(t *testing.T) {
+	repo := &mockActivityRepository{listActivities: []*repository.Activity{}}
+	rr := listActivities(t, "?after_id=notanumber", repo)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if repo.listCapturedAfID != nil {
+		t.Errorf("expected afterID=nil for invalid input, got %v", *repo.listCapturedAfID)
 	}
 }
 

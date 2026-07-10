@@ -35,7 +35,15 @@ func NewOrderRepo(db *sql.DB) *OrderRepo {
 	return &OrderRepo{db: db}
 }
 
-func (r *OrderRepo) GetOrders(ctx context.Context, userID uuid.UUID, limit, offset int) ([]Order, int, error) {
+// GetOrders returns up to limit of userID's orders ordered by created_at
+// descending (id descending breaks exact-timestamp ties). afterCreatedAt and
+// afterID, when both non-nil, seek to orders strictly after that
+// (created_at, id) pair (keyset pagination); a partial pair (only one
+// non-nil) is treated as absent, i.e. first page. The returned bool reports
+// whether more orders exist beyond the returned page: it is derived by
+// fetching one extra row and trimming it, rather than a separate COUNT
+// query.
+func (r *OrderRepo) GetOrders(ctx context.Context, userID uuid.UUID, limit int, afterCreatedAt *time.Time, afterID *int64) ([]Order, bool, error) {
 	ctx, span := orderTracer.Start(ctx, "OrderRepo.GetOrders",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
@@ -45,41 +53,57 @@ func (r *OrderRepo) GetOrders(ctx context.Context, userID uuid.UUID, limit, offs
 	)
 	defer span.End()
 
-	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, activity_id, status, amount_cents, currency, reservation_id, created_at,
-		       COUNT(*) OVER() AS total
-		FROM orders
-		WHERE user_id = $1
-		ORDER BY created_at DESC
-		LIMIT $2 OFFSET $3
-	`, userID, limit, offset)
+	var rows *sql.Rows
+	var err error
+	if afterCreatedAt != nil && afterID != nil {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT id, activity_id, status, amount_cents, currency, reservation_id, created_at
+			FROM orders
+			WHERE user_id = $1
+			  AND (created_at, id) < ($2, $3)
+			ORDER BY created_at DESC, id DESC
+			LIMIT $4
+		`, userID, *afterCreatedAt, *afterID, limit+1)
+	} else {
+		rows, err = r.db.QueryContext(ctx, `
+			SELECT id, activity_id, status, amount_cents, currency, reservation_id, created_at
+			FROM orders
+			WHERE user_id = $1
+			ORDER BY created_at DESC, id DESC
+			LIMIT $2
+		`, userID, limit+1)
+	}
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		return nil, 0, err
+		return nil, false, err
 	}
 	defer rows.Close()
 
 	var result []Order
-	var total int
 	for rows.Next() {
 		var o Order
-		if err := rows.Scan(&o.ID, &o.ActivityID, &o.Status, &o.AmountCents, &o.Currency, &o.ReservationID, &o.CreatedAt, &total); err != nil {
+		if err := rows.Scan(&o.ID, &o.ActivityID, &o.Status, &o.AmountCents, &o.Currency, &o.ReservationID, &o.CreatedAt); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
-			return nil, 0, err
+			return nil, false, err
 		}
 		result = append(result, o)
 	}
 	if err := rows.Err(); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		return nil, 0, err
+		return nil, false, err
+	}
+
+	hasMore := len(result) > limit
+	if hasMore {
+		result = result[:limit]
 	}
 	if result == nil {
 		result = []Order{}
 	}
-	return result, total, nil
+	return result, hasMore, nil
 }
 
 // RefundableOrder is the payment info needed to execute a refund for one order.
