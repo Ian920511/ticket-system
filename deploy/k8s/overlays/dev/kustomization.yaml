@@ -1,0 +1,29 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Local kind cluster target. Image is built locally (`make k8s-image-load`)
+# and loaded directly into kind — never pulled from a registry.
+
+namespace: ticket-system
+
+# ./secret is its own small kustomization root generating the ticket-secrets
+# Secret from secret/secrets.env — see secret/kustomization.yaml for why this
+# lives in its own directory (so migrate/kustomization.yaml can reference the
+# same secret/ root without duplicating secrets.env).
+resources:
+  - ../../base
+  - ./secret
+
+images:
+  - name: ticket-system
+    newTag: local
+
+# Optional: easier local troubleshooting. Deliberately NOT setting
+# RATE_LIMIT_ENABLED=true here — keeps the k6 rolling-update smoke test's
+# pass/fail signal unambiguous (a stray 429 would otherwise be easy to
+# confuse with a genuine 5xx during verification).
+configMapGenerator:
+  - name: ticket-config
+    behavior: merge
+    literals:
+      - LOG_LEVEL=debug

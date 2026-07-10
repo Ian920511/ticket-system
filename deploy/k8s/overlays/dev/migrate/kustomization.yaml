@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Deliberately separate, standalone kustomization — NOT part of ../.
+# kustomize's `apply -k` has no built-in "apply this, wait, then apply that"
+# ordering primitive without a controller (Helm hooks / ArgoCD sync waves /
+# Flux dependsOn), all rejected by Decision 3. This is the manual-equivalent
+# workaround: build+apply this small tree first, `kubectl wait` for the Job
+# to complete, only then apply ../ (the main overlay). See `make k8s-migrate`
+# and docs/runbook.md "Kubernetes Operations".
+#
+# Only references namespace.yaml + migrate-job.yaml — never the ConfigMap,
+# Deployment, Services, Ingress, or PDB.
+
+namespace: ticket-system
+
+# ../secret is the SAME secret-generating kustomization root ../kustomization.yaml
+# (the main overlay) references — referencing it here too, rather than
+# declaring a local secretGenerator, is what lets both builds share one real
+# secrets.env with zero duplication (see ../secret/kustomization.yaml).
+resources:
+  - ../../../base/migrate
+  - ../secret
+
+images:
+  - name: ticket-system
+    newTag: local

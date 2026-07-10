@@ -1,0 +1,32 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ticket-api
+  labels:
+    app.kubernetes.io/name: ticket-api
+    app.kubernetes.io/part-of: ticket-system
+spec:
+  # Optional demo, per roadmap.md R-20. Requires metrics-server in the
+  # cluster (most k3s releases bundle it — confirm with `kubectl top nodes`
+  # before relying on this). Not exercised by the kind verification in this
+  # task; kind has no metrics-server by default either.
+  #
+  # Known interaction: deployment.yaml hardcodes replicas: 2 directly (not
+  # via a kustomize replicas: transformer), so `kubectl apply -k` while HPA
+  # has scaled above 2 will transiently reset it to 2 until HPA's next
+  # evaluation (typically 15-30s) scales back up. Acceptable for this
+  # optional-demo feature; if it ever becomes a hard requirement, remove
+  # `replicas:` from deployment.yaml entirely and let HPA own that field.
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ticket-api
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

@@ -1,0 +1,20 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Small, self-contained kustomization root — deliberately separate from ../
+# (the main app base). kustomize's default load restrictor only allows a
+# kustomization to reference loose resource *files* that live in or below
+# its own directory; referencing another directory that itself has a
+# kustomization.yaml (like overlays/{dev,prod}/kustomization.yaml's
+# `../../base`) is what's allowed to cross tree boundaries. This directory
+# exists so overlays/{dev,prod}/migrate can reference it the same way — see
+# those files' comments for why the two-phase apply needs this at all.
+#
+# namespace.yaml here is a small duplicate of ../namespace.yaml (same
+# content) rather than a cross-directory reference to it — applying the
+# same idempotent Namespace object from two places is harmless, and it's
+# simpler than fighting the load restrictor for a 4-line object.
+
+resources:
+  - namespace.yaml
+  - migrate-job.yaml

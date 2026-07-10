@@ -1,0 +1,24 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ticket-api
+  labels:
+    app.kubernetes.io/name: ticket-api
+    app.kubernetes.io/part-of: ticket-system
+spec:
+  # Explicit, not relying on a cluster-marked default IngressClass — k3s has a
+  # known inconsistency around whether Traefik gets marked is-default-class.
+  ingressClassName: traefik
+  # HTTP-only for now. TLS termination (cert-manager + k3s's built-in Traefik)
+  # is R-23's scope, not this one.
+  rules:
+    - host: ticket-system.example.com # CHANGE ME: replace with your real hostname
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ticket-api
+                port:
+                  name: http

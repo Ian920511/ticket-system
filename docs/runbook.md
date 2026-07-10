@@ -19,6 +19,7 @@ Operational guide for deploying, monitoring, troubleshooting, and maintaining th
 11. [Testing](#11-testing)
 12. [Incident Response](#12-incident-response)
 13. [Routine Maintenance](#13-routine-maintenance)
+14. [Kubernetes Operations](#14-kubernetes-operations)
 
 ---
 
@@ -900,3 +901,127 @@ http://localhost:8080/swagger/
 ```
 
 Source files: `docs/swagger.yaml`, `docs/swagger.json`, `docs/docs.go`
+
+---
+
+## 14. Kubernetes Operations
+
+Manifests live in `deploy/k8s/` — `base/` (Deployment ×2, two Services, Ingress, PDB, ConfigMap, and a
+`migrate/` sub-kustomization holding the one-shot migration Job) + `overlays/{dev,prod}`. Postgres and
+Redis are deliberately **not** deployed in-cluster in either overlay — see `docs/decisions.md` Decision 29
+for why. `overlays/dev` targets a local `kind` cluster and is what's actually validated; `overlays/prod`
+(a real k3s VPS) is structurally complete but aspirational — this repo has no git remote configured and no
+image has ever been pushed to `ghcr.io`.
+
+Liveness (`/healthz`) and readiness (`/readyz`) semantics are unchanged from §9; graceful shutdown order is
+unchanged from §10 — the Deployment's `terminationGracePeriodSeconds: 30` and 5-second `preStop` sleep are
+sized around the same `SHUTDOWN_TIMEOUT` discussed there, bridging the gap between a pod entering
+`Terminating` and its removal from the Service's endpoints actually propagating.
+
+### Deploy Procedure (local kind)
+
+Migrations run to completion in a standalone Job **before** the Deployment rolls out — `kubectl apply -k`
+applies an entire kustomization in one shot, so this is two separate applies with an explicit wait between
+them, not one command. Always use the `make k8s-*` targets below rather than raw `kubectl`/`kustomize`
+invocations — they're the single source of truth for the correct order.
+
+```bash
+make k8s-dev-deps-up      # docker compose up -d postgres redis (host-side deps for kind to reach)
+make k8s-cluster-up       # kind create cluster
+make k8s-image-load       # docker build + kind load docker-image (never pulls from a registry)
+make k8s-secrets-check    # verify deploy/k8s/overlays/dev/secret/secrets.env exists
+make k8s-migrate          # delete old Job (if any) -> apply migrate/ -> wait for completion
+make k8s-deploy           # apply the main overlay -> wait for rollout
+```
+
+Or `make k8s-dev-up` to run all of the above in sequence. First-time setup: copy
+`deploy/k8s/overlays/dev/secret/secrets.env.example` to `secret/secrets.env` and fill in real values —
+`POSTGRES_PASSWORD` must match the repo root `.env`'s value (the kind cluster reaches the host's
+docker-compose Postgres/Redis via `host.docker.internal`, confirmed to resolve with zero extra kind config
+on Docker Desktop for Mac), and generate `JWT_SECRET`/`PAYMENT_WEBHOOK_SECRET` with `openssl rand -hex 32`.
+
+Tear down with `make k8s-dev-down` (deletes the kind cluster only; `make k8s-dev-deps-down` additionally
+stops the Postgres/Redis containers if you don't need them for other local work).
+
+### Checking Rollout Status
+
+```bash
+make k8s-rollout-status                                          # kubectl rollout status, standalone
+kubectl get pods -n ticket-system -l app.kubernetes.io/component=api -o wide
+kubectl describe pod -n ticket-system <pod-name>                 # probe failures show up here
+```
+
+### Verifying the Two Acceptance Criteria
+
+These are the same checks R-20 was accepted against — re-run them any time after a change to confirm
+nothing regressed:
+
+- **Kill one pod, service uninterrupted**: `make k8s-kill-pod` while something is polling
+  `http://ticket-api.ticket-system.svc.cluster.local:8080/v1/activities` from inside the cluster (a
+  `curlimages/curl` pod in a loop — not `kubectl port-forward`, which pins to one specific backing pod for
+  its whole session and would produce a false failure if it happened to pin to the pod being killed).
+  Expect zero failed requests and the Deployment back at 2/2 within seconds.
+- **Rolling update produces zero 5xx**: run `loadtest/smoke.js` from inside the cluster (mount it via a
+  throwaway ConfigMap into a `grafana/k6` pod, `BASE_URL` pointed at the in-cluster Service DNS) spanning a
+  `kubectl rollout restart deployment/ticket-api`. Expect the k6 summary's `checks` line at 100.00% and
+  `http_req_failed` at 0.00%.
+
+### Failure Modes
+
+**Symptom:** Pod stuck in `CrashLoopBackOff`.
+
+**Cause:** Postgres or Redis unreachable from inside the pod. Both connections are checked once at boot
+(`db.Ping()` / `rdb.Ping()`, `cmd/api/main.go`) with no retry/backoff loop — the process exits immediately
+rather than waiting, so this surfaces as a crash loop, not a hang.
+
+**Resolution:**
+1. `kubectl logs -n ticket-system <pod-name>` — look for the specific `DATABASE_URL is not set` /
+   connection-refused style fail-fast message
+2. dev/kind: confirm `docker compose ps postgres redis` shows both `healthy`, and re-run the DNS
+   pre-flight check below
+3. prod: confirm network/firewall rules from the cluster's nodes to the external DB/Redis host
+
+---
+
+**Symptom:** `ticket-migrate` Job failing or never reaching `Complete`.
+
+**Cause:** Either a real migration error, or a stale Job from a previous deploy still sitting around.
+
+**Resolution:**
+1. `make k8s-migrate-logs` — goose prints the specific migration file and SQL error, if any
+2. If retrying: `Job.spec.template` is immutable, so `make k8s-migrate` always deletes the old Job first —
+   if you ran `kubectl apply -k .../migrate` directly instead of through `make`, delete it yourself first
+   (`kubectl delete job ticket-migrate -n ticket-system --ignore-not-found`)
+
+---
+
+**Symptom:** `ImagePullBackOff`.
+
+**Cause (dev/kind):** Forgot `make k8s-image-load` after rebuilding, or the kind cluster was recreated
+(loaded images don't survive `kind delete cluster`).
+
+**Cause (prod):** The image was never actually pushed — this repo has no git remote configured, so CI's
+`ghcr.io` push has never run. `overlays/prod`'s `ghcr.io/CHANGE_ME_GITHUB_OWNER/ticket-system` is a
+placeholder until that's set up.
+
+---
+
+**Symptom:** `/readyz` returns 503 after an otherwise-successful deploy.
+
+**Cause:** DNS or network path from inside the cluster to the out-of-cluster Postgres/Redis isn't correct
+(§9 covers what `/readyz` actually checks).
+
+**Resolution:**
+1. dev/kind: re-run the DNS pre-flight check —
+   ```bash
+   kubectl run dns-test --rm -i --restart=Never --image=busybox:1.36 -- nslookup host.docker.internal
+   ```
+   Expect an `Address:` line. If this fails (not observed in this repo's validation, but not
+   100%-guaranteed across every kind/CoreDNS version combination either), resolve the hostname at the node
+   level instead and pin it explicitly:
+   ```bash
+   docker exec <kind-control-plane-container> getent hosts host.docker.internal
+   ```
+   then add a matching `hostAliases` entry to the affected pod spec(s).
+2. prod: confirm the VPS's k3s node can reach the external DB/Redis host on its own network (this is a
+   different failure surface than #1 — no kind, no `host.docker.internal` magic hostname involved at all)

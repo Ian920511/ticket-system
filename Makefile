@@ -32,3 +32,81 @@ lint:
 
 migrate-test:
 	goose -dir migrations postgres "$(TEST_DATABASE_URL)" up
+
+# --- Kubernetes (R-20): local kind cluster deploy/verify workflow ---
+KIND_CLUSTER_NAME ?= ticket-system
+K8S_NAMESPACE     ?= ticket-system
+# Overlay to build/apply. overlays/prod is aspirational (no git remote is
+# configured in this repo, so no image has ever been pushed to ghcr.io).
+K8S_OVERLAY       ?= deploy/k8s/overlays/dev
+IMAGE_TAG         ?= ticket-system:local
+MIGRATE_TIMEOUT   ?= 120s
+ROLLOUT_TIMEOUT   ?= 120s
+
+.PHONY: k8s-dev-deps-up k8s-dev-deps-down k8s-cluster-up k8s-cluster-down k8s-image-load k8s-secrets-check k8s-migrate k8s-migrate-logs k8s-deploy k8s-rollout-status k8s-kill-pod k8s-smoke k8s-dev-up k8s-dev-down
+
+# Postgres/Redis for the dev/kind overlay to reach via host.docker.internal.
+# `stop` (not `down`): leaves volumes and any other running compose services alone.
+k8s-dev-deps-up:
+	docker compose up -d postgres redis
+
+k8s-dev-deps-down:
+	docker compose stop postgres redis
+
+k8s-cluster-up:
+	kind create cluster --name $(KIND_CLUSTER_NAME)
+
+k8s-cluster-down:
+	kind delete cluster --name $(KIND_CLUSTER_NAME)
+
+# Build+load combined: there's no scenario in this workflow where you'd want one without the other.
+k8s-image-load:
+	docker build -t $(IMAGE_TAG) .
+	kind load docker-image $(IMAGE_TAG) --name $(KIND_CLUSTER_NAME)
+
+# Guards against kustomize's own cryptic failure if secrets.env is missing.
+k8s-secrets-check:
+	@test -f $(K8S_OVERLAY)/secret/secrets.env || (echo "Missing $(K8S_OVERLAY)/secret/secrets.env — copy secret/secrets.env.example and fill in real values" && exit 1)
+
+# Delete-then-apply-then-wait: Job.spec.template is immutable, so a changed
+# pod spec must be recreated, not patched. Must complete before k8s-deploy.
+k8s-migrate:
+	kubectl delete job/ticket-migrate -n $(K8S_NAMESPACE) --ignore-not-found
+	kubectl apply -k $(K8S_OVERLAY)/migrate
+	kubectl wait --for=condition=complete job/ticket-migrate -n $(K8S_NAMESPACE) --timeout=$(MIGRATE_TIMEOUT)
+
+k8s-migrate-logs:
+	kubectl logs job/ticket-migrate -n $(K8S_NAMESPACE) --all-containers
+
+# Main overlay only — run this after k8s-migrate, never before.
+k8s-deploy:
+	kubectl apply -k $(K8S_OVERLAY)
+	kubectl rollout status deployment/ticket-api -n $(K8S_NAMESPACE) --timeout=$(ROLLOUT_TIMEOUT)
+
+k8s-rollout-status:
+	kubectl rollout status deployment/ticket-api -n $(K8S_NAMESPACE)
+
+# Acceptance-test helper: deletes one of the 2 running api pods.
+k8s-kill-pod:
+	kubectl delete pod -n $(K8S_NAMESPACE) $$(kubectl get pods -n $(K8S_NAMESPACE) -l app.kubernetes.io/component=api -o jsonpath='{.items[0].metadata.name}')
+
+# Native k6 (not containerized): avoids Docker Desktop's limited --network
+# host support, since kubectl port-forward binds straight to host localhost.
+k8s-smoke:
+	kubectl port-forward -n $(K8S_NAMESPACE) svc/ticket-api 18080:8080 & \
+	PF_PID=$$!; \
+	trap 'kill $$PF_PID 2>/dev/null' EXIT; \
+	sleep 2; \
+	BASE_URL=http://localhost:18080 k6 run loadtest/smoke.js
+
+k8s-dev-up:
+	$(MAKE) k8s-dev-deps-up
+	$(MAKE) k8s-cluster-up
+	$(MAKE) k8s-image-load
+	$(MAKE) k8s-secrets-check
+	$(MAKE) k8s-migrate
+	$(MAKE) k8s-deploy
+
+# Deliberately does not also stop Postgres/Redis — you may still want those for other local work.
+k8s-dev-down:
+	$(MAKE) k8s-cluster-down

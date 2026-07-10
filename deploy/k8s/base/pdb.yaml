@@ -1,0 +1,18 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ticket-api
+  labels:
+    app.kubernetes.io/name: ticket-api
+    app.kubernetes.io/part-of: ticket-system
+spec:
+  # Guards *voluntary* disruptions that go through the Eviction API (kubectl
+  # drain, node maintenance) — not a direct `kubectl delete pod` and not a
+  # Deployment's own rolling-update pod replacement. Those are covered by
+  # 2 replicas + Service endpoint semantics + graceful shutdown/preStop
+  # instead. Both matter; they're not the same mechanism.
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ticket-api
+      app.kubernetes.io/component: api

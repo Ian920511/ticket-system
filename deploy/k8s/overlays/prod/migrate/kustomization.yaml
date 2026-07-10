@@ -1,0 +1,28 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Same structure as overlays/dev/migrate — see that file's comments for why
+# this is a separate, standalone kustomization rather than part of ../.
+
+namespace: ticket-system
+
+# ../secret is the SAME secret-generating kustomization root ../kustomization.yaml
+# (the main overlay) references — see overlays/dev/migrate/kustomization.yaml
+# for why (zero-duplication secrets.env sharing).
+resources:
+  - ../../../base/migrate
+  - ../secret
+
+images:
+  - name: ticket-system
+    newName: ghcr.io/CHANGE_ME_GITHUB_OWNER/ticket-system
+    newTag: latest
+
+patches:
+  - target:
+      kind: Job
+      name: ticket-migrate
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always

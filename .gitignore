@@ -23,3 +23,6 @@ coverage-*.out
 
 # Seed binary
 /seed
+
+# k8s overlay secrets (real values; .example templates stay committed)
+deploy/k8s/overlays/*/secret/secrets.env

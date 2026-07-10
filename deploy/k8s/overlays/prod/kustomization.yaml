@@ -1,0 +1,40 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Aspirational real-VPS target. This repo currently has no git remote
+# configured (git remote -v is empty) — no image has ever actually been
+# pushed to ghcr.io, so this overlay is not exercised by this task's
+# verification (see overlays/dev for that). Fill in CHANGE_ME_GITHUB_OWNER
+# below once this repo is pushed and CI has published an image.
+
+namespace: ticket-system
+
+# ./secret is its own small kustomization root generating the ticket-secrets
+# Secret from secret/secrets.env — see secret/kustomization.yaml for why this
+# lives in its own directory (so migrate/kustomization.yaml can reference the
+# same secret/ root without duplicating secrets.env).
+resources:
+  - ../../base
+  - hpa.yaml
+  - ./secret
+
+images:
+  - name: ticket-system
+    newName: ghcr.io/CHANGE_ME_GITHUB_OWNER/ticket-system
+    newTag: latest
+
+patches:
+  - target:
+      kind: Deployment
+      name: ticket-api
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always
+
+# Real deployments should not run with rate limiting off.
+configMapGenerator:
+  - name: ticket-config
+    behavior: merge
+    literals:
+      - RATE_LIMIT_ENABLED=true

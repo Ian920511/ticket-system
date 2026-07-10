@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ticket-api
+  labels:
+    app.kubernetes.io/name: ticket-api
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: ticket-system
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ticket-api
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

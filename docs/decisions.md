@@ -1982,3 +1982,124 @@ test, which was ruled out on inspection: `RequireActive`'s middleware-level reje
 `ErrUserBanned` rejections map to the identical HTTP 403, so no HTTP-level test could distinguish which
 layer actually blocked a given request. k6 before/after results: see `experiments.md`, "RequireActive TTL
 Status Cache — Auth Throughput and DB Load (R-15)".
+
+---
+
+## Decision 29: Kustomize + Single-Node k3s Deployment, Postgres/Redis Outside the Cluster
+
+### Context
+
+The only deploy artifact through Phase 2 is docker-compose (`docker-compose.yml`) — no resource
+requests/limits, and its healthcheck targets the shallow `/healthz` (liveness-only, zero dependency checks)
+rather than `/readyz` (pings Postgres then Redis, `internal/http/health_handler.go:44-54`). R-14's ZSET
+position-polling queue redesign already removed the structural blocker to running more than one API
+instance — the dual-replica compose validation (`docker-compose.dual.yml`, Decision 26's Addendum) proved
+starvation=0/oversell=0 with 2 replicas sharing one Redis + one Postgres. Phase 3 needs an actual
+multi-replica deployment target to build on top of that proof, plus the operational primitives
+(resource-bounded pods, dependency-aware readiness, self-healing) compose was never designed to provide.
+
+### Problem
+
+Choosing among Helm/ArgoCD/EKS/managed or in-cluster Postgres vs. plain manifests + kustomize + single-node
+k3s + Postgres/Redis kept outside the cluster, for a single-operator, single-cluster, portfolio-scale
+system with no external chart consumers and no team to coordinate a GitOps workflow with.
+
+### Decision
+
+`deploy/k8s/base` (Namespace, Deployment ×2, two Services — `ticket-api` for the Ingress and a separate
+`ticket-api-metrics` mirroring `main.go`'s own ":9090, not exposed on public API" comment — Ingress, PDB,
+ConfigMap) + `overlays/{dev,prod}` (dev = local kind validation target; prod = aspirational real-VPS
+target, not exercised by this task since this repo has no git remote configured and no image has ever
+been pushed to ghcr.io). Postgres and Redis stay outside the cluster in both cases.
+
+Database migrations run via a **one-shot Kubernetes Job** (`base/migrate/migrate-job.yaml`) that completes
+before the Deployment rolls out, not via the image's own `docker-entrypoint.sh` (which unconditionally runs
+`goose up` before `exec /app/server` on every container start). The Deployment's pods instead override
+`command: ["/app/server"]`, bypassing that entrypoint entirely — otherwise 2 replicas starting
+simultaneously (initial rollout, or any coordinated restart) would race to apply the same brand-new
+migration concurrently, and goose CLI's locking behavior under that race is unverified in this codebase.
+The Job reuses the same image and mirrors `docker-compose.yml`'s `migrate-test` service's existing
+command-override pattern (`entrypoint: ["/app/goose", "-dir", "/app/migrations", "up"]`) rather than
+inventing a new one. Because `batch/v1 Job.spec.template` is immutable after creation, the deploy procedure
+unconditionally runs `kubectl delete job ticket-migrate --ignore-not-found` before every `kubectl apply`.
+
+Secrets are populated via kustomize's `secretGenerator`, reading a gitignored per-overlay `secrets.env`
+(mirroring the repo root's existing `.env`/`.env.example` split). Implementation surfaced a real kustomize
+constraint that reshaped the file layout: the default load restrictor only allows a kustomization to load
+loose files (including generator `envs:` sources) from in or below its own directory — a *directory*
+reference to another kustomization root (e.g. `overlays/dev/kustomization.yaml`'s `resources: [../../base]`)
+is exempt and can point anywhere, but a bare file reference like `../../secrets.env` is not, no matter how
+the directories are nested. Since the migrate Job needs to run as its own separate, standalone kustomization
+apply (see below) but must read the same `secrets.env` as the main overlay, Secret generation was pulled
+out into its own small sub-kustomization (`overlays/{dev,prod}/secret/`) that both the main overlay and the
+`migrate/` sub-kustomization reference as a directory resource — giving both builds the byte-identical
+`ticket-secrets` Secret from one physical file, with no duplication and no drift risk.
+
+Because `kubectl apply -k` applies everything in a single kustomization in one shot — there is no built-in
+"apply this, wait, then apply that" ordering primitive without a controller (Helm hooks, ArgoCD sync waves,
+Flux `dependsOn`), all of which this decision already rejects — the migrate Job is applied via its own
+separate, standalone `overlays/{dev,prod}/migrate/` kustomization (Namespace + Job + the shared `secret/`),
+built and applied first, waited on via `kubectl wait --for=condition=complete`, and only then is the main
+overlay applied. This is a documented manual procedure (new `make k8s-*` targets), not automation — full CI
+wiring is R-21's scope — but it is precise enough that lifting it into a CI step later is mechanical.
+
+### Rationale
+
+- **No external chart consumers.** Templating cost (Helm) exceeds its value when nobody outside this
+  project consumes the chart.
+- **A GitOps controller is pure overhead for one operator, one cluster.** ArgoCD/Flux exist to coordinate
+  multi-environment, multi-operator drift reconciliation; neither applies here.
+- **Self-managed stateful Postgres on Kubernetes is an operational trap.** Operator learning curve,
+  backup/failover complexity, with no upside for either a demo or practical use at this scale — Postgres
+  and Redis stay on the VPS's docker-compose (or a managed service), same as Prometheus/Grafana will when
+  R-24 adds them.
+- **The migrate Job removes a real, unverified assumption** (goose CLI's concurrent-run locking behavior)
+  rather than accepting it silently. Two replicas starting together is not a hypothetical — it's the exact
+  shape of an initial rollout.
+- **Deliberate right-sizing, stated plainly, is more senior-engineer than stacking buzzwords** — fewer
+  résumé keywords is an accepted, explicit cost, not an oversight.
+
+### Trade-offs
+
+- **Manual deploy procedure until R-21.** `make k8s-migrate` then `make k8s-deploy`, in that order, by hand
+  (or via CI once R-21 lifts this) — no automatic ordering enforcement beyond the Makefile.
+- **`disableNameSuffixHash: true`** (used throughout, to keep `ticket-config`/`ticket-secrets` names stable
+  across the split builds) gives up kustomize's usual "config changed → new hash → new pod-template hash →
+  automatic rolling restart" idiom. A config or secret change requires an explicit
+  `kubectl rollout restart deployment/ticket-api` afterward.
+- **Not every number in `base/config.env` carries the same evidence.** `DB_MAX_OPEN_CONNS=45` is a real,
+  k6-validated per-replica DB pool budget (N=2 replicas, `(max_connections-headroom)/N = 45`, R-18) and the
+  container's `resources.requests/limits` (100m/128Mi requests, 500m/256Mi limits) are a reasonable starting
+  point that has not been swept the same way — worth a future resource-sizing pass mirroring R-18's method.
+- **The `secret/` sub-kustomization split (and the `migrate/` two-phase apply generally) is real, working
+  complexity that exists specifically because no GitOps controller is in play.** It is small and contained
+  to a handful of files, but it is a genuine cost of this decision, not a free lunch.
+- **Fewer résumé keywords** (no Helm/ArgoCD). If a real future need appears, migrating a kustomize base to
+  either is comparatively cheap.
+- **`overlays/prod` is aspirational.** This repo has no git remote configured and no image has ever been
+  pushed to `ghcr.io` — the prod overlay is structurally complete and kustomize-builds cleanly, but has
+  never been applied to a real cluster.
+
+### Outcome
+
+Validated end-to-end on a local `kind` cluster (not a real k3s VPS — this repo has no git remote and no
+image has ever reached `ghcr.io`, so `overlays/dev` was built with a locally-built `ticket-system:local`
+image loaded directly into `kind`, standing in for the real deployment target): `host.docker.internal`
+resolved correctly from inside cluster pods with zero extra kind configuration (Docker Desktop's default
+DNS behavior extends to kind's node containers unmodified); the migrate Job reached the host's
+docker-compose Postgres and reported `no migrations to run: current version 20260710084116`; both
+`ticket-api` replicas reached `2/2 Ready` with `/readyz` passing (confirming live Postgres+Redis
+reachability from inside the pods, not just at image-build time).
+
+Both of this decision's acceptance criteria were exercised for real, not just asserted: (1) an in-cluster
+probe hit `ticket-api`'s Service DNS every 0.2s across a `kubectl delete pod` on one of the two replicas —
+`TOTAL_FAIL=0` across 150 requests, with the Deployment self-healing back to 2/2; (2) a 60-second in-cluster
+k6 run of `loadtest/smoke.js` spanned a full `kubectl rollout restart` — `checks: 100.00% (336/336)`,
+`http_req_failed: 0.00% (0/338)`, exit code 0. Side discovery during verification: `loadtest/smoke.js`'s
+`register` check asserted status `200`, but `POST /v1/register` returns `201` (the same class of stale
+check R-18 already fixed in `loadtest/load.js` — this sibling file had never received the same fix) — left
+uncorrected it would have permanently capped the checks summary below 100% regardless of deployment
+correctness, so it was fixed alongside this work.
+
+See `docs/runbook.md` "Kubernetes Operations" for the operational procedure and failure-mode table, and
+`deploy/k8s/` for the manifests themselves.

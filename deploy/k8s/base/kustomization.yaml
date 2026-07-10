@@ -1,0 +1,33 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# NOTE: the migrate/ subdirectory (its own self-contained kustomization,
+# holding migrate-job.yaml) deliberately is NOT listed here. It's applied
+# separately (and earlier) via overlays/{dev,prod}/migrate/, so a migration
+# always runs to completion before this base's Deployment rolls out. See
+# docs/runbook.md "Kubernetes Operations" for the full apply order.
+
+namespace: ticket-system
+
+resources:
+  - namespace.yaml
+  - deployment.yaml
+  - service.yaml
+  - service-metrics.yaml
+  - ingress.yaml
+  - pdb.yaml
+
+configMapGenerator:
+  - name: ticket-config
+    envs:
+      - config.env
+
+# Stable, predictable ConfigMap/Secret names (ticket-config/ticket-secrets)
+# instead of kustomize's usual content-hash suffix. Trade-off: config changes
+# no longer trigger an automatic rolling restart — run
+# `kubectl rollout restart deployment/ticket-api` manually after changing
+# config.env or a secrets.env. Accepted because it also lets the separate
+# migrate/ sub-kustomization resolve to the same Secret name without
+# duplicating a byte-identical generator across files.
+generatorOptions:
+  disableNameSuffixHash: true

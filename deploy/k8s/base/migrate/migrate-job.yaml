@@ -1,0 +1,52 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ticket-migrate
+  labels:
+    app.kubernetes.io/name: ticket-api
+    app.kubernetes.io/component: migrate
+    app.kubernetes.io/part-of: ticket-system
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ticket-api
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: ticket-system:placeholder # always overridden via the images: transformer in overlays/{dev,prod}/migrate
+          imagePullPolicy: IfNotPresent # overlays/prod/migrate patches this to Always
+          # Same command-override pattern as docker-compose.yml's migrate-test
+          # service: bypass entrypoint.sh, run goose directly to completion.
+          command: ["/app/goose", "-dir", "/app/migrations", "up"]
+          env:
+            - name: GOOSE_DRIVER
+              value: postgres
+            - name: GOOSE_DBSTRING
+              valueFrom:
+                secretKeyRef:
+                  name: ticket-secrets
+                  key: DATABASE_URL
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi

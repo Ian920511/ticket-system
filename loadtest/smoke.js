@@ -59,7 +59,7 @@ export default function (data) {
   const password = 'TestPass123!';
 
   const regRes = register(email, password);
-  check(regRes, { 'register 200': (r) => r.status === 200 });
+  check(regRes, { 'register 201': (r) => r.status === 201 });
 
   const token = login(email, password);
   check({ ok: token !== null }, { 'login succeeds': (v) => v.ok });

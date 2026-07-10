@@ -9,6 +9,7 @@ A high-concurrency ticket reservation system built to explore correctness, perfo
 - [System Architecture](#system-architecture)
 - [Tech Stack](#tech-stack)
 - [Quick Start](#quick-start)
+- [Deployment](#deployment)
 - [API Overview](#api-overview)
 - [Testing](#testing)
 - [Observability](#observability)
@@ -202,6 +203,32 @@ curl -X POST http://localhost:8080/v1/reservations/$RES_ID/confirm \
 curl -X DELETE http://localhost:8080/v1/reservations/$RES_ID \
   -H "Authorization: Bearer $TOKEN"
 ```
+
+---
+
+## Deployment
+
+Kubernetes manifests live in `deploy/k8s/` — a kustomize `base/` (Deployment ×2, Services, Ingress, PDB,
+ConfigMap, and a one-shot migration Job) plus `overlays/{dev,prod}`. Postgres and Redis are deliberately
+**not** deployed in-cluster in either overlay — they stay on the same host's docker-compose (or a managed
+service), same as this project's compose setup already runs. See `docs/decisions.md` ("Decision 29") for
+the full reasoning and `docs/runbook.md` ("Kubernetes Operations") for the complete operational procedure
+and failure-mode table.
+
+To smoke-test it locally against a throwaway [kind](https://kind.sigs.k8s.io/) cluster:
+
+```bash
+brew install kind
+cp deploy/k8s/overlays/dev/secret/secrets.env.example deploy/k8s/overlays/dev/secret/secrets.env
+# edit secrets.env: POSTGRES_PASSWORD must match this repo's own .env, plus two openssl rand -hex 32 values
+make k8s-dev-up    # cluster up, image built+loaded, migrations run, Deployment rolled out
+make k8s-smoke     # port-forward + k6 run loadtest/smoke.js against it
+make k8s-dev-down  # tear down the kind cluster
+```
+
+`make k8s-dev-up` runs 2 replicas behind a PodDisruptionBudget — killing one pod (`make k8s-kill-pod`)
+or a rolling restart (`kubectl rollout restart deployment/ticket-api -n ticket-system`) should never
+produce a failed request; this is exactly what R-20's acceptance criteria verify.
 
 ---
 
