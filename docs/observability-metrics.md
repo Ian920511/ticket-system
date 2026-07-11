@@ -35,9 +35,9 @@ curl -s http://localhost:9090/metrics | grep 'http_requests_total'
 發送幾個請求後的預期輸出：
 
 ```
-http_requests_total{method="POST",path="/reservations",status_code="201"} 3
-http_requests_total{method="POST",path="/reservations/{id}/confirm",status_code="200"} 2
-http_requests_total{method="POST",path="/reservations",status_code="409"} 1
+http_requests_total{method="POST",path="/v1/reservations",status_code="201"} 3
+http_requests_total{method="POST",path="/v1/reservations/{id}/confirm",status_code="200"} 2
+http_requests_total{method="POST",path="/v1/reservations",status_code="409"} 1
 ```
 
 ```bash

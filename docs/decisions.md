@@ -1787,6 +1787,10 @@ goleak setup moved to `main_test.go`; `QUEUE_TIMEOUT` and `QUEUE_ZSET_ENABLED` c
 unchanged `queue.Queue` seam. `ErrQueueFull` semantics survive retirement — both implementations
 capped `waiting+processing` at `QUEUE_SIZE`.
 
+---
+
+## Decision 27: Switch Availability Check from Correlated COUNT(*) to Row-Local Counter (EvalPlanQual Stale-Snapshot Race)
+
 ### Context
 
 `reservation_repo.go`'s conditional UPDATE for creating a reservation validated availability with a

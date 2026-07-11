@@ -252,7 +252,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/swagger/*` | — | Interactive API docs |
 | POST | `/v1/register` | — | Register new user |
 | POST | `/v1/login` | — | Login, returns JWT |
-| GET | `/v1/activities` | — | List activities (paginated, `?limit=&offset=`, default 20, max 100) |
+| GET | `/v1/activities` | — | List activities (keyset-paginated, `?limit=&after_id=`, default 20, max 100; response carries `next_cursor`) |
 | GET | `/v1/activities/{id}` | — | Get activity details |
 | POST | `/v1/payments/webhook` | — (HMAC-signed) | Payment provider callback; idempotent on `provider_payment_id` |
 | POST | `/v1/reservations` | User | Create pending reservation |
@@ -261,7 +261,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/v1/reservations/{id}` | User | Get reservation details |
 | DELETE | `/v1/reservations/{id}` | User | Cancel active reservation |
 | GET | `/v1/users/me` | User | My profile + reservations + orders |
-| GET | `/v1/orders` | User | My orders (paginated, `?limit=&offset=`, default 20, max 100) |
+| GET | `/v1/orders` | User | My orders (keyset-paginated, `?limit=&after_created_at=&after_id=`, default 20, max 100; response carries `next_cursor`) |
 | POST | `/v1/activities` | Admin | Create activity |
 | PUT | `/v1/activities/{id}` | Admin | Update activity (name, total_quantity, price_cents, currency) |
 | GET | `/v1/admin/users` | Admin | List all users (paginated, `?limit=&offset=`, default 20, max 100) |
