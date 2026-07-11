@@ -1,0 +1,133 @@
+# R-25「SLO 與 error budget」(docs/roadmap.md R-25)：docs/slo.md 背後的 SLI／
+# burn-rate recording rules。透過 prometheus.yml 的 rule_files glob 自動載入，
+# make observability-check／CI 的 promtool 步驟自動驗證語法——不需改任何
+# 其他設定檔。這份檔案只有 recording rules（`record:`），沒有新增 alerting
+# rules（R-25 這次範圍不含告警）——alerts.yml 不變。
+#
+# 每組 SLI 有兩個時間窗（1h=快燒／6h=慢燒）——選 2-window 而非完整 Google SRE
+# 4-window/6-alert 標準版，原因見 docs/slo.md §6：這次沒有要接 alert，且系統
+# 尚無真實生產流量，太短的窗口（5m）拿來算 burn rate 會有雜訊。
+#
+# path label 含 /v1 前綴（例：path="/v1/reservations"）——已對本機 docker-compose
+# 的即時 :9090/metrics 輸出實測確認。docs/observability-metrics.md 裡的範例（無
+# /v1 前綴）已過時，與目前程式行為不符，本檔案以實測結果為準。
+#
+# le="1.0" 而非 le="1"：App 自己的 /metrics 輸出寫的是 le="1"，但 Prometheus
+# scrape 進 TSDB 後會正規化成 le="1.0"（透過 :9095/api/v1/query 直接查證），
+# PromQL label matcher 要對 Prometheus 實際儲存的值，不是 app 原始輸出的字串。
+groups:
+  - name: ticket-system-slo
+    rules:
+      # ── SLI 快照（5m）——純現況觀察，不餵給下面的 burn-rate 規則（那些會
+      # 各自用 1h/6h 重新計算，直接沿用這裡的 5m 比率會把數字誤標成別的窗口）。
+      - record: slo:reservation_create:success_ratio5m
+        expr: >-
+          sum(rate(reservation_create_total{result!="error"}[5m]))
+          / sum(rate(reservation_create_total[5m]))
+
+      - record: slo:checkout:success_ratio5m
+        expr: >-
+          sum(rate(checkout_total{result!~"error|provider_error"}[5m]))
+          / sum(rate(checkout_total[5m]))
+
+      - record: slo:reservation_create:queue_rejection_ratio5m
+        expr: >-
+          sum(rate(reservation_create_total{result=~"queue_full|queue_timeout|queue_closed"}[5m]))
+          / sum(rate(reservation_create_total[5m]))
+
+      - record: slo:reservation_create:latency_p95_5m
+        expr: >-
+          histogram_quantile(0.95,
+            sum(rate(http_request_duration_seconds_bucket{method="POST",path="/v1/reservations"}[5m])) by (le)
+          )
+
+      - record: slo:reservation_create:latency_p99_5m
+        expr: >-
+          histogram_quantile(0.99,
+            sum(rate(http_request_duration_seconds_bucket{method="POST",path="/v1/reservations"}[5m])) by (le)
+          )
+
+      - record: slo:checkout:latency_p95_5m
+        expr: >-
+          histogram_quantile(0.95,
+            sum(rate(http_request_duration_seconds_bucket{method="POST",path="/v1/reservations/{id}/checkout"}[5m])) by (le)
+          )
+
+      - record: slo:checkout:latency_p99_5m
+        expr: >-
+          histogram_quantile(0.99,
+            sum(rate(http_request_duration_seconds_bucket{method="POST",path="/v1/reservations/{id}/checkout"}[5m])) by (le)
+          )
+
+      # ── 可用性 burn rate。目標 99.9%/月 → budget = 1-0.999 = 0.001。
+      - record: slo:reservation_create:success_ratio1h
+        expr: >-
+          sum(rate(reservation_create_total{result!="error"}[1h]))
+          / sum(rate(reservation_create_total[1h]))
+
+      - record: slo:reservation_create:success_ratio6h
+        expr: >-
+          sum(rate(reservation_create_total{result!="error"}[6h]))
+          / sum(rate(reservation_create_total[6h]))
+
+      - record: slo:reservation_create:availability_burnrate1h
+        expr: (1 - slo:reservation_create:success_ratio1h) / (1 - 0.999)
+
+      - record: slo:reservation_create:availability_burnrate6h
+        expr: (1 - slo:reservation_create:success_ratio6h) / (1 - 0.999)
+
+      - record: slo:checkout:success_ratio1h
+        expr: >-
+          sum(rate(checkout_total{result!~"error|provider_error"}[1h]))
+          / sum(rate(checkout_total[1h]))
+
+      - record: slo:checkout:success_ratio6h
+        expr: >-
+          sum(rate(checkout_total{result!~"error|provider_error"}[6h]))
+          / sum(rate(checkout_total[6h]))
+
+      - record: slo:checkout:availability_burnrate1h
+        expr: (1 - slo:checkout:success_ratio1h) / (1 - 0.999)
+
+      - record: slo:checkout:availability_burnrate6h
+        expr: (1 - slo:checkout:success_ratio6h) / (1 - 0.999)
+
+      # ── 延遲 burn rate——只給 reservation_create（checkout 沒有獨立量測過
+      # 目標數字，不做 burn-rate，見 docs/slo.md）。SLI 重新表述成比率
+      # （「<=1s 的請求佔比」），因為 burn rate 需要 [0,1] 的 SLI，
+      # histogram_quantile() 直接給的是秒數，沒有「1-x」的意義。
+      # 目標：<=1s 佔比 >= 0.99，budget = 0.01。
+      - record: slo:reservation_create:fast_ratio_1s_1h
+        expr: >-
+          sum(rate(http_request_duration_seconds_bucket{method="POST",path="/v1/reservations",le="1.0"}[1h]))
+          / sum(rate(http_request_duration_seconds_count{method="POST",path="/v1/reservations"}[1h]))
+
+      - record: slo:reservation_create:fast_ratio_1s_6h
+        expr: >-
+          sum(rate(http_request_duration_seconds_bucket{method="POST",path="/v1/reservations",le="1.0"}[6h]))
+          / sum(rate(http_request_duration_seconds_count{method="POST",path="/v1/reservations"}[6h]))
+
+      - record: slo:reservation_create:latency_burnrate1h
+        expr: (1 - slo:reservation_create:fast_ratio_1s_1h) / (1 - 0.99)
+
+      - record: slo:reservation_create:latency_burnrate6h
+        expr: (1 - slo:reservation_create:fast_ratio_1s_6h) / (1 - 0.99)
+
+      # ── 佇列拒絕率 burn rate。目標 <=1%（docs/slo.md §5——刻意不是 Run 3
+      # 刻意飽和測試下的 ~15%，也不是已退役的 R-05 429 延遲數字，單位都不同）。
+      # budget 本身已經是「壞比率」，不用 (1-x) 翻轉，直接除。
+      - record: slo:reservation_create:queue_rejection_ratio1h
+        expr: >-
+          sum(rate(reservation_create_total{result=~"queue_full|queue_timeout|queue_closed"}[1h]))
+          / sum(rate(reservation_create_total[1h]))
+
+      - record: slo:reservation_create:queue_rejection_ratio6h
+        expr: >-
+          sum(rate(reservation_create_total{result=~"queue_full|queue_timeout|queue_closed"}[6h]))
+          / sum(rate(reservation_create_total[6h]))
+
+      - record: slo:reservation_create:queue_rejection_burnrate1h
+        expr: slo:reservation_create:queue_rejection_ratio1h / 0.01
+
+      - record: slo:reservation_create:queue_rejection_burnrate6h
+        expr: slo:reservation_create:queue_rejection_ratio6h / 0.01
