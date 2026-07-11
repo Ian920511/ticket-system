@@ -1,0 +1,10 @@
+# blackbox_exporter module config for R-24. Only one module is needed: a
+# plain HTTP 2xx check against /readyz (see prometheus.yml's blackbox-readyz
+# scrape job for how this is invoked).
+modules:
+  http_2xx:
+    prober: http
+    timeout: 5s
+    http:
+      valid_status_codes: [200]
+      method: GET

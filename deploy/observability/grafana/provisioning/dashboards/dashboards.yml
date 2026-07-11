@@ -1,0 +1,15 @@
+# File-based dashboard provider: auto-loads every JSON file in
+# ../../dashboards (mounted into the container at the path below) on boot,
+# so the two R-24 dashboards appear without a manual import step.
+apiVersion: 1
+
+providers:
+  - name: ticket-system
+    orgId: 1
+    folder: "Ticket System"
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards

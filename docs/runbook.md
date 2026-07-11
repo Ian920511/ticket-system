@@ -22,6 +22,7 @@ Operational guide for deploying, monitoring, troubleshooting, and maintaining th
 14. [Kubernetes Operations](#14-kubernetes-operations)
 15. [Backup & Restore Operations](#15-backup--restore-operations)
 16. [TLS / Transport Security](#16-tls--transport-security)
+17. [Alerting](#17-alerting)
 
 ---
 
@@ -534,7 +535,7 @@ reservation_create_total{result}                   # success | sold_out | queue_
 reservation_confirm_total{result}                  # success | expired | drift | error
 reservation_cancel_total{result}                   # success | already_confirmed | expired | already_cancelled | error
 reservation_expired_total                          # cumulative expirations from cleanup
-counter_drift_reconcile_total                      # auto-reconciliation events (alert if > 0)
+counter_drift_reconcile_total                      # auto-reconciliation events (alert if > 0 — see section 17 "Alerting")
 ```
 
 **Cleanup Service**
@@ -1362,3 +1363,172 @@ The roadmap's R-23 entry states two criteria. Accounting for both honestly:
    account: real value was delivered (Postgres connections are genuinely encrypted end-to-end; cert-manager's
    issuance mechanics are genuinely proven on kind), but the literal external-scan criterion requires
    infrastructure this project does not have.
+
+## 17. Alerting
+
+Turns the metrics cataloged in [section 8](#8-monitoring--observability) into actual alerts. Before this
+section, the only "alerting" in this repo was a code comment (`counter_drift_reconcile_total ... alert if
+> 0`) — nothing evaluated it, nothing fired, nothing was delivered anywhere. R-24 closes that gap.
+
+### Overview
+
+Config lives entirely under `deploy/observability/` and is deployed as five new docker-compose services —
+`prometheus`, `alertmanager`, `grafana`, `blackbox_exporter`, `pushgateway` — all gated behind
+`profiles: ["observability"]` (the same mechanism `k6` already uses for `profiles: ["loadtest"]`), so a plain
+`docker compose up` is unaffected. A sixth service, `alert-test-receiver`, exists only to make the "alert
+delivers end-to-end" acceptance criterion verifiable locally (see below) — it is not a real notification
+channel and must be swapped for a real one (`slack_configs`, `pagerduty_configs`, etc. in
+`deploy/observability/alertmanager/alertmanager.yml`) before any real deployment.
+
+```
+make observability-up      # start prometheus/alertmanager/grafana/blackbox_exporter/pushgateway
+make observability-check   # local promtool/amtool syntax validation, no containers needed
+make observability-down    # stop them
+make alert-drill           # full acceptance drill — see "Verifying the Acceptance Criteria" below
+```
+
+| Service | Host port | Purpose |
+|---|---|---|
+| Prometheus | 9095 (container 9090) | scrape + rule evaluation |
+| Alertmanager | 9093 | alert routing |
+| Grafana | 3000 | the 2 dashboards below, auto-provisioned |
+| blackbox_exporter | 9115 | actively probes `/readyz` (no in-app metric exists for it — see `internal/http/middleware/metrics.go`'s explicit `/healthz`/`/readyz` exclusion) |
+| Pushgateway | 9094 (container 9091) | receives `scripts/backup.sh`'s result metric |
+| alert-test-receiver | 9096 | **verification only** — logs received webhook POSTs to stdout |
+
+### Alert Catalog
+
+| Alert | Signal | Severity | Meaning |
+|---|---|---|---|
+| `StockCounterDriftDetected` | `counter_drift_reconcile_total` increase | critical | `ReconcileCounters` had to correct a `ticket_stock` row — the stock invariant's safety net caught real drift |
+| `HighErrorRate` | 5xx ratio of `http_requests_total` > 1% (5m) | warning | Error budget burn |
+| `ReadinessProbeFailing` | blackbox `probe_success` on `/readyz` == 0 (2m) | critical | Postgres or Redis dependency check is failing |
+| `QueueDepthNearCapacity` | `queue_depth` > 900 (5m) | warning | Hardcoded to ~90% of `QUEUE_SIZE`'s default (1000) — **must be updated by hand if `QUEUE_SIZE` is overridden**, since `QUEUE_SIZE` itself is not exposed as a metric |
+| `CleanupTickTimeout` | `cleanup_tick_total{result="timeout"}` increase | warning | Expiry/reconciliation falling behind `CLEANUP_INTERVAL` |
+| `DBConnectionPoolSaturation` | `rate(db_connections_waited_total)` > 0 (1m) | warning | Requests are queuing for a DB connection |
+| `BackupJobFailed` | `backup_last_run_success == 0` or metric absent 26h | critical | Nightly backup failed, or isn't running at all |
+
+Full PromQL is in `deploy/observability/prometheus/rules/alerts.yml`.
+
+### Dashboards
+
+- **API Golden Four Signals** (`api-golden-signals.json`) — traffic, errors, latency (p95/p99), saturation
+  (in-flight requests, DB pool, goroutines).
+- **Stock & Queue Health** (`stock-queue-health.json`) — queue depth vs. capacity, admission rate, reservation
+  lifecycle rates, counter drift corrections (should stay flat at zero), cleanup tick health.
+
+### Failure Modes
+
+**Symptom:** Prometheus's Status → Targets page shows a target as `down`.
+**Cause:** The target container isn't running, or (for `ticket-api`'s `api2` target specifically) `docker-compose.dual.yml` isn't active — that target is expected to show `down` in single-replica dev.
+**Resolution:** `docker compose ps` to confirm the target's container is actually up; for anything other than the known `api2` case, check `docker compose logs <service>`.
+
+---
+
+**Symptom:** A rule's condition looks true (e.g. `queue_depth` is clearly over 900) but the alert never fires.
+**Cause:** Usually the `for:` duration hasn't elapsed yet, or the rule file failed to load.
+**Resolution:** Check `$PROM_URL/rules` for load errors first; if the rules loaded fine, check the alert's `for:` in `alerts.yml` against how long the condition has actually been true.
+
+---
+
+**Symptom:** Alertmanager's `/api/v2/alerts` shows the alert as `active`, but `alert-test-receiver`'s logs show nothing.
+**Cause:** `alert-test-receiver` isn't running (it's started separately from the rest of the observability stack — see `make alert-drill`), or a compose network/DNS issue between `alertmanager` and `alert-test-receiver`.
+**Resolution:** `docker inspect ticket-alert-test-receiver` to confirm it's up; `docker compose logs alertmanager` for delivery errors.
+
+---
+
+**Symptom:** `backup_last_run_success` never appears in Prometheus.
+**Cause:** `PUSHGATEWAY_URL` isn't set when `scripts/backup.sh` runs, or the `pushgateway` container isn't up.
+**Resolution:** Confirm `PUSHGATEWAY_URL` is exported (see `.env.example`) and `make observability-up` has been run before `make backup`.
+
+---
+
+**Symptom:** `QueueDepthNearCapacity` fires at the wrong depth (too early or too late relative to real queue saturation).
+**Cause:** The rule's `900` threshold is a hardcoded constant tracking `QUEUE_SIZE`'s *default* (1000) — `QUEUE_SIZE` itself isn't a Prometheus metric, so nothing keeps them in sync automatically.
+**Resolution:** If the deployment overrides `QUEUE_SIZE`, update the threshold in `deploy/observability/prometheus/rules/alerts.yml` to match (documented limitation, not a bug).
+
+### Verifying the Acceptance Criteria
+
+The roadmap's R-24 entry states two criteria:
+
+1. **"amtool validates rule syntax in CI"** — `.github/workflows/ci.yml`'s `lint` job runs `promtool check
+   config`, `promtool check rules`, and `amtool check-config` against every file in
+   `deploy/observability/`. (Technically `amtool` only validates Alertmanager's own config; rule syntax is
+   `promtool`'s job — both run, which is a more accurate reading of "validate rule syntax" than the literal
+   tool name.) Locally: `make observability-check`.
+
+2. **"Manually trigger a drift, verify alert delivers end-to-end"** — met, actually run (2026-07-11), not
+   simulated. `scripts/alert-drill.sh` injects a real `ticket_stock` counter drift against the live dev
+   database (a phantom already-expired `active` reservation on a real headroom-checked activity, with its
+   activity's `active_reservations` zeroed in the same transaction), then polls the app's `/metrics`,
+   Prometheus's `/api/v1/alerts`, and Alertmanager's `/api/v2/alerts` in turn, finishing by confirming
+   `alert-test-receiver` actually logged the delivered webhook. Real output:
+   ```
+   ==> Picking a target activity/user and capturing baselines...
+   ==> Using activity_id=27 user_id=72dcfece-673f-40f1-a333-4d266d12b852
+   ==> Baseline counter_drift_reconcile_total=0, receiver log lines=1
+   ==> Injecting drift (phantom expired reservation + zeroed active_reservations counter, atomically)...
+   ==> Drift injected.
+   ==> Waiting for counter_drift_reconcile_total to increase (CLEANUP_INTERVAL default 5s)...
+   ==> counter_drift_reconcile_total: 0 -> 1
+   ==> Waiting for Prometheus to mark StockCounterDriftDetected as firing...
+   ==> Prometheus alert state: firing
+   ==> Waiting for Alertmanager to route StockCounterDriftDetected...
+   ==> Alertmanager alert status: active
+   ==> Checking alert-test-receiver logs for delivery evidence...
+   ==> alert-test-receiver logged a request containing 'StockCounterDriftDetected'.
+   ==> Alert drill PASSED — drift was detected, reconciled, alerted, routed, and delivered end-to-end.
+   Timing breakdown:
+     pick target + baseline:        0s
+     inject drift:                  0s
+     drift detected (metric):       2s
+     Prometheus firing:             23s
+     Alertmanager active:           0s
+     receiver delivery confirmed:   0s
+     TOTAL:                         25s
+   ```
+   The 23s Prometheus-firing step is the dominant cost — two `scrape_interval: 10s` cycles plus evaluation,
+   not `for:` duration (`StockCounterDriftDetected` uses `for: 0s`). Also confirmed independently before this
+   run: `BackupJobFailed` genuinely fired on its own (zero setup) the first time the observability stack came
+   up, because no backup had ever been pushed to Pushgateway yet (`absent_over_time` correctly treating "never
+   ran" as failure) — and cleared itself within one scrape after a real `PUSHGATEWAY_URL=... make backup`.
+   **A real, separate bug was found and fixed while producing this evidence, not by this drill script itself
+   but by earlier manual reproduction of the same mechanism** — see "Known Issue: ReconcileCounters Is Not
+   Fault-Isolated Per Activity" below.
+
+### Known Issue: ReconcileCounters Is Not Fault-Isolated Per Activity
+
+Discovered 2026-07-11 while producing the acceptance evidence above (not introduced by R-24 — this is a
+latent defect in `ReconcileCounters` itself, `internal/repository/reservation_repo.go:698-725`, dating to
+R-16 / Decision 27). **Filed here as a finding, not fixed as part of R-24** — fixing it means changing
+reservation/stock repository logic, which is outside this item's scope (R-24 is alerting-only, zero Go
+changes) and deserves its own reviewed change.
+
+**The mechanism**: `ReconcileCounters` recomputes `active_reservations` for *every* activity in `ticket_stock`
+in a single `UPDATE ... FROM (SELECT ... GROUP BY activity_id) sub` statement. That statement is atomic — if
+recomputing *any one* activity's count would violate `chk_ts_active_plus_confirmed_le_total` (for example, a
+sold-out activity where `total_quantity == confirmed_quantity`, and something has left one extra `active`
+reservation attached to it), the *entire* statement fails and rolls back, for *every* activity, not just the
+offending one. Since `CleanupService.runOnce` only calls `ReconcileCounters` reactively (in response to an
+`ErrActiveReservationsDrift` from `ExpireReservationsBatch`), and that same bad row keeps producing the same
+drift error on every subsequent tick, the failure repeats forever: `ReconcileCounters` never succeeds again
+for *any* activity, system-wide, until the one bad row is fixed by hand. In this session it was reproduced
+directly (one manually-inserted phantom reservation against a sold-out activity), observed via 88 consecutive
+identical Jaeger `ReservationRepo.ReconcileCounters` error spans over ~7.5 minutes
+(`pq: new row for relation "ticket_stock" violates check constraint "chk_ts_active_plus_confirmed_le_total"`,
+one per `CLEANUP_INTERVAL` tick) and matching `"counter reconciliation failed"` WARN-level application logs,
+and resolved by marking the offending reservation `cancelled` by hand.
+
+**Blast radius**: while wedged, *no* activity's counter drift gets fixed — not just the one that caused it.
+The stock invariant's designated safety net (drift auto-correction) is silently offline for the whole system
+until someone notices and manually intervenes. `StockCounterDriftDetected` (this section's own alert) does
+still fire correctly during the outage — `counter_drift_reconcile_total` staying flat while
+`ExpireReservationsBatch` keeps failing is itself visible via the `CleanupTickTimeout`-adjacent tick behavior
+and application error logs — but nothing currently alerts on "`ReconcileCounters` has been failing" directly
+as its own signal.
+
+**Suggested direction for a future fix** (not implemented here): make `ReconcileCounters` fault-isolate per
+activity — e.g. loop per-`activity_id` with its own statement/savepoint instead of one all-activities
+`UPDATE`, so one bad row can't block the rest — and/or add a dedicated `counter_reconcile_failed_total`
+metric with its own alert, so this specific failure mode is directly visible rather than only inferable from
+a flat `counter_drift_reconcile_total` plus application logs.

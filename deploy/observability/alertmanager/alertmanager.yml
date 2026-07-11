@@ -1,0 +1,20 @@
+# Alertmanager config for R-24. The `webhook-verification` receiver points at
+# a throwaway echo container (alert-test-receiver, docker-compose.yml,
+# profiles: ["observability"]) used ONLY to prove the acceptance criterion
+# "verify alert delivers end-to-end" (docs/roadmap.md R-24) — it is not a
+# real notification channel. This repo has no real Slack/PagerDuty
+# credentials to wire up (side project, no on-call). Swap this receiver for
+# a real one (slack_configs, pagerduty_configs, etc.) before any real
+# deployment — see docs/runbook.md section 17 "Alerting".
+route:
+  receiver: webhook-verification
+  group_by: [alertname]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: webhook-verification
+    webhook_configs:
+      - url: http://alert-test-receiver:8080/
+        send_resolved: true

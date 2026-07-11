@@ -28,6 +28,23 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.5.0
           govulncheck ./...
+      - name: Validate Prometheus/Alertmanager configs (R-24)
+        run: |
+          # promtool has no working `go install` path: prometheus/prometheus's
+          # go.mod contains replace directives, which Go's module system
+          # refuses to honor for anything but the main module — `go install
+          # github.com/prometheus/prometheus/cmd/promtool@v3.13.1` fails with
+          # "must not contain directives that would cause it to be
+          # interpreted differently..." (confirmed 2026-07-11). Download the
+          # official release tarball instead, matching what Prometheus's own
+          # release process recommends. amtool has no such issue.
+          go install github.com/prometheus/alertmanager/cmd/amtool@v0.33.1
+          curl -sL -o /tmp/promtool.tar.gz https://github.com/prometheus/prometheus/releases/download/v3.13.1/prometheus-3.13.1.linux-amd64.tar.gz
+          tar xzf /tmp/promtool.tar.gz -C /tmp
+          sudo mv /tmp/prometheus-3.13.1.linux-amd64/promtool /usr/local/bin/promtool
+          promtool check config deploy/observability/prometheus/prometheus.yml
+          promtool check rules deploy/observability/prometheus/rules/*.yml
+          amtool check-config deploy/observability/alertmanager/alertmanager.yml
 
   test-unit:
     name: Unit Tests

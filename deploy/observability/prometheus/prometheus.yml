@@ -1,0 +1,52 @@
+# Prometheus config for R-24 "Alerting as code". Runs as the `prometheus`
+# docker-compose service (profiles: ["observability"], see docker-compose.yml).
+#
+# scrape_interval/evaluation_interval are set to 10s (not Prometheus's 1m
+# default) so the manual verification drill (scripts/alert-drill.sh) doesn't
+# have to wait a full minute per step.
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+scrape_configs:
+  # The app's own /metrics (promhttp handler on METRICS_ADDR, default :9090 —
+  # see internal/metrics and cmd/api/main.go). api2 only exists when
+  # docker-compose.dual.yml is also active; without it this target simply
+  # shows "down" in Prometheus, which is expected and harmless.
+  - job_name: ticket-api
+    static_configs:
+      - targets: ["api:9090", "api2:9090"]
+
+  # blackbox_exporter actively probes /readyz over HTTP — there is no
+  # in-app metric for readiness (internal/http/middleware/metrics.go
+  # explicitly excludes /healthz and /readyz from HTTP instrumentation),
+  # so this is the only way to alert on it without touching Go code.
+  - job_name: blackbox-readyz
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - http://api:8080/readyz
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox_exporter:9115
+
+  # scripts/backup.sh pushes backup_last_run_success/backup_last_run_timestamp_seconds
+  # here after every run (see PUSHGATEWAY_URL in .env.example).
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]

@@ -1,0 +1,15 @@
+# Auto-registers Prometheus as Grafana's default datasource on boot — no
+# manual "Add data source" click needed. Compose DNS name (`prometheus`),
+# not the host-mapped port, since Grafana talks to it over the compose network.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    # Fixed uid so the two dashboard JSONs can reference it deterministically
+    # (datasource.type/uid pairs, not name strings — modern Grafana schema).
+    uid: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true

@@ -31,7 +31,22 @@ FINAL_NAME="ticketdb_${TIMESTAMP}.dump"
 TMP_NAME="${FINAL_NAME}.tmp"
 
 log()  { echo "==> $*"; }
-fail() { echo "backup.sh: FATAL: $*" >&2; exit 1; }
+
+# Optional (R-24): push a result metric to Pushgateway so alerting can see
+# backup success/failure — this script's exit code alone isn't observable
+# from outside a shell/cron log. No-op unless PUSHGATEWAY_URL is set; a
+# failed push must never itself fail the backup (success here is about
+# pg_dump, not about whether the alerting pipe is reachable).
+PUSHGATEWAY_URL="${PUSHGATEWAY_URL:-}"
+push_metric() {
+  [ -n "$PUSHGATEWAY_URL" ] || return 0
+  curl -sf --data-binary @- "${PUSHGATEWAY_URL}/metrics/job/ticket_backup" <<EOF || true
+backup_last_run_success $1
+backup_last_run_timestamp_seconds $(date +%s)
+EOF
+}
+
+fail() { echo "backup.sh: FATAL: $*" >&2; push_metric 0; exit 1; }
 
 mkdir -p "$BACKUP_DIR"
 
@@ -114,7 +129,7 @@ if [ "$total" -gt 0 ]; then
     fi
   done
 fi
-[ "$retention_failed" -eq 0 ] || exit 1
+[ "$retention_failed" -eq 0 ] || { push_metric 0; exit 1; }
 log "Retention complete: ${#keep[@]} file(s) retained (of $total)."
 
 # --- 3. Upload: OPTIONAL, UNVERIFIED (no real bucket exists in this repo) ---
@@ -132,4 +147,5 @@ else
   log "BACKUP_UPLOAD_ENABLED != true — skipping object storage upload (local-only backup)."
 fi
 
+push_metric 1
 log "backup.sh completed successfully."

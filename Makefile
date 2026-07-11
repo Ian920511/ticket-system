@@ -168,3 +168,50 @@ backup:
 # in scripts/restore-drill.sh, not configurable via this target.
 restore-drill:
 	BACKUP_DIR="$(BACKUP_DIR)" TEST_DATABASE_URL="$(TEST_DATABASE_URL)" ./scripts/restore-drill.sh
+
+# --- Observability / Alerting (R-24): Prometheus rules + Alertmanager + Grafana dashboards ---
+# Pinned to match the versions installed in ci.yml's lint job — bump both together.
+PROMTOOL_VERSION     ?= v3.13.1
+AMTOOL_VERSION       ?= v0.33.1
+PROMTOOL_VERSION_NUM := $(patsubst v%,%,$(PROMTOOL_VERSION))
+PROMTOOL_OS          := $(shell uname -s | tr '[:upper:]' '[:lower:]')
+PROMTOOL_ARCH        := $(shell uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+GOBIN_DIR            := $(shell go env GOPATH)/bin
+
+.PHONY: observability-check observability-up observability-down alert-drill
+
+# Local mirror of ci.yml's "Validate Prometheus/Alertmanager configs" step —
+# pure syntax/semantics validation, no running Prometheus/Alertmanager needed.
+#
+# promtool has no working `go install` path: prometheus/prometheus's go.mod
+# contains replace directives, which Go's module system refuses to honor
+# for anything but the main module — `go install .../promtool@v3.13.1`
+# fails outright (confirmed 2026-07-11, see ci.yml's matching comment).
+# Download the official release tarball instead. Installed into GOBIN_DIR
+# (not /usr/local/bin) and invoked by full path so this never depends on
+# whether the caller's shell happens to have GOPATH/bin on PATH — unlike
+# CI's runner, a local dev shell may not.
+observability-check:
+	go install github.com/prometheus/alertmanager/cmd/amtool@$(AMTOOL_VERSION)
+	curl -sL -o /tmp/promtool.tar.gz "https://github.com/prometheus/prometheus/releases/download/$(PROMTOOL_VERSION)/prometheus-$(PROMTOOL_VERSION_NUM).$(PROMTOOL_OS)-$(PROMTOOL_ARCH).tar.gz"
+	tar xzf /tmp/promtool.tar.gz -C /tmp
+	cp /tmp/prometheus-$(PROMTOOL_VERSION_NUM).$(PROMTOOL_OS)-$(PROMTOOL_ARCH)/promtool $(GOBIN_DIR)/promtool
+	$(GOBIN_DIR)/promtool check config deploy/observability/prometheus/prometheus.yml
+	$(GOBIN_DIR)/promtool check rules deploy/observability/prometheus/rules/*.yml
+	$(GOBIN_DIR)/amtool check-config deploy/observability/alertmanager/alertmanager.yml
+
+# profiles: ["observability"] in docker-compose.yml — not part of a plain
+# `docker compose up`. Does not include alert-test-receiver (verification-only,
+# started by `alert-drill` below).
+observability-up:
+	docker compose --profile observability up -d prometheus alertmanager grafana blackbox_exporter pushgateway
+
+observability-down:
+	docker compose --profile observability stop prometheus alertmanager grafana blackbox_exporter pushgateway
+
+# Roadmap R-24 acceptance criterion 2, scripted and re-runnable: injects a
+# real ticket_stock counter drift and verifies it reaches the verification
+# webhook end-to-end. Requires the main stack and observability-up already running.
+alert-drill:
+	docker compose --profile observability up -d alert-test-receiver
+	./scripts/alert-drill.sh

@@ -129,5 +129,84 @@ services:
         condition: service_healthy
     command: run /loadtest/smoke.js
 
+  # --- Observability / Alerting (R-24) ---------------------------------
+  # All profile-gated (profiles: ["observability"]), mirroring k6's
+  # profiles: ["loadtest"] pattern above: a plain `docker compose up`
+  # leaves normal dev workflow untouched. Bring these up with
+  # `make observability-up` (see Makefile). Config lives in
+  # deploy/observability/ — see docs/runbook.md section 17 "Alerting".
+  prometheus:
+    image: prom/prometheus:v3.13.1
+    container_name: ticket-prometheus
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/observability/prometheus/rules:/etc/prometheus/rules:ro
+    ports:
+      - "9095:9090"
+    depends_on:
+      alertmanager:
+        condition: service_started
+      blackbox_exporter:
+        condition: service_started
+      pushgateway:
+        condition: service_started
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.33.1
+    container_name: ticket-alertmanager
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/observability/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "9093:9093"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.1.0
+    container_name: ticket-grafana
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_started
+    restart: unless-stopped
+
+  blackbox_exporter:
+    image: prom/blackbox-exporter:v0.28.0
+    container_name: ticket-blackbox-exporter
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/observability/blackbox/blackbox.yml:/etc/blackbox_exporter/config.yml:ro
+    ports:
+      - "9115:9115"
+    restart: unless-stopped
+
+  pushgateway:
+    image: prom/pushgateway:v1.11.3
+    container_name: ticket-pushgateway
+    profiles: ["observability"]
+    ports:
+      - "9094:9091"
+    restart: unless-stopped
+
+  # Verification-only receiver for R-24's "alert delivers end-to-end"
+  # acceptance criterion (scripts/alert-drill.sh) — NOT a real notification
+  # channel (this side project has no real Slack/PagerDuty credentials).
+  # Logs each received request, including body, to stdout, which the drill
+  # script greps via `docker compose logs`.
+  alert-test-receiver:
+    image: mendhak/http-https-echo:41
+    container_name: ticket-alert-test-receiver
+    profiles: ["observability"]
+    ports:
+      - "9096:8080"
+    restart: unless-stopped
+
 volumes:
   pgdata:

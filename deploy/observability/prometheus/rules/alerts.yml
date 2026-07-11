@@ -1,0 +1,97 @@
+# R-24 "first alert set" (docs/roadmap.md R-24 entry): 7 signals covering
+# stock integrity, error rate, readiness, queue saturation, cleanup health,
+# DB pool saturation, and backup job health. See docs/runbook.md section 17
+# "Alerting" for the full catalog, failure modes, and acceptance evidence.
+groups:
+  - name: ticket-system
+    rules:
+      - alert: StockCounterDriftDetected
+        expr: increase(counter_drift_reconcile_total[15m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: "ticket_stock counter drift was auto-corrected"
+          description: >-
+            CleanupService's ReconcileCounters corrected {{ $value }}
+            ticket_stock row(s) in the last 15m. This is the stock invariant's
+            safety net catching a drift that should not happen during normal
+            operation — investigate why active_reservations diverged from the
+            actual reservations count. See runbook section 12 "Counter Drift".
+
+      - alert: HighErrorRate
+        expr: >-
+          sum(rate(http_requests_total{status_code=~"5.."}[5m]))
+          / sum(rate(http_requests_total[5m])) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "5xx rate above 1% over 5m"
+          description: "Current 5xx ratio: {{ $value | humanizePercentage }}."
+
+      - alert: ReadinessProbeFailing
+        expr: probe_success{job="blackbox-readyz"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "/readyz has been failing for 2m+"
+          description: >-
+            blackbox_exporter's probe of /readyz is failing, meaning the
+            Postgres or Redis dependency check inside Readyz is failing.
+            Check internal/http/health_handler.go's Readyz body for which one.
+
+      - alert: QueueDepthNearCapacity
+        # 900 is hardcoded at ~90% of QUEUE_SIZE's default (1000). QUEUE_SIZE
+        # itself is not exposed as a metric (it's only a Go config int, see
+        # internal/config/config.go), so this threshold must be updated by
+        # hand if QUEUE_SIZE is overridden at deploy time. Documented as a
+        # known limitation in runbook.md section 17.
+        expr: queue_depth > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queue depth approaching QUEUE_SIZE"
+          description: >-
+            queue_depth={{ $value }}, threshold is hardcoded to 90% of the
+            default QUEUE_SIZE=1000 — verify this still matches the deployed
+            QUEUE_SIZE env var.
+
+      - alert: CleanupTickTimeout
+        expr: increase(cleanup_tick_total{result="timeout"}[15m]) > 0
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: "One or more cleanup ticks timed out"
+          description: >-
+            {{ $value }} cleanup tick(s) hit their deadline in the last 15m —
+            reservation expiry and counter reconciliation may be falling behind.
+
+      - alert: DBConnectionPoolSaturation
+        expr: rate(db_connections_waited_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Requests are waiting for a DB connection"
+          description: >-
+            The DB pool is saturated enough that requests are queuing for a
+            connection — consider raising DB_MAX_OPEN_CONNS or investigating
+            slow queries holding connections open.
+
+      - alert: BackupJobFailed
+        expr: >-
+          backup_last_run_success == 0
+          or absent_over_time(backup_last_run_timestamp_seconds[26h])
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Nightly backup failed or did not run"
+          description: >-
+            Either scripts/backup.sh's last push reported failure, or no
+            backup metric has been pushed to Pushgateway in the last 26h
+            (the nightly cron may not be running at all).
