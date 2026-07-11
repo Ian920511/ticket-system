@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Deliberately separate, standalone kustomization — NOT referenced as a
+# `resources:` entry from ../kustomization.yaml or anywhere else in this
+# repo. Every other kustomization tree here (base, both overlays, both
+# migrate/) sets `namespace: ticket-system` because their resources are all
+# namespaced. ClusterIssuer is cluster-scoped and is NOT in kustomize's
+# built-in list of recognized cluster-scoped Kinds (that list only knows
+# core/built-in types, not cert-manager's CRDs) — so if this resource were
+# pulled into any kustomization tree that sets `namespace:`, kustomize would
+# incorrectly stamp `metadata.namespace` onto it, which the API server
+# rejects for a cluster-scoped object. Same class of problem the `secret/`
+# split solved for the load restrictor (see secret/kustomization.yaml /
+# Decision 29) — here the fix is the same shape (its own small root) but for
+# the namespace transformer instead. Applied on its own via
+# `make k8s-cert-issuer-apply`, before `make k8s-deploy`. See
+# docs/runbook.md "Kubernetes Operations".
+
+resources:
+  - cluster-issuer.yaml

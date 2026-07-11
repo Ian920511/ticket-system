@@ -5,12 +5,25 @@ metadata:
   labels:
     app.kubernetes.io/name: ticket-api
     app.kubernetes.io/part-of: ticket-system
+  annotations:
+    # Same issuer NAME in both overlays (dev backs it with a selfSigned
+    # ClusterIssuer, prod with an aspirational ACME one — see
+    # overlays/{dev,prod}/cert-issuer/), so this annotation value never
+    # needs a per-overlay patch. cert-manager's ingress-shim watches for
+    # this annotation and creates the Certificate below automatically.
+    cert-manager.io/cluster-issuer: ticket-system-issuer
 spec:
   # Explicit, not relying on a cluster-marked default IngressClass — k3s has a
   # known inconsistency around whether Traefik gets marked is-default-class.
   ingressClassName: traefik
-  # HTTP-only for now. TLS termination (cert-manager + k3s's built-in Traefik)
-  # is R-23's scope, not this one.
+  # TLS termination (R-23): see docs/runbook.md "TLS / Transport Security"
+  # for what's actually verified in this repo (Certificate issuance via
+  # cert-manager) vs. not (no ingress controller on local kind, so live
+  # HTTPS traffic through this Ingress is unverified here).
+  tls:
+    - hosts:
+        - ticket-system.example.com # CHANGE ME: replace with your real hostname
+      secretName: ticket-api-tls
   rules:
     - host: ticket-system.example.com # CHANGE ME: replace with your real hostname
       http:

@@ -29,3 +29,6 @@ deploy/k8s/overlays/*/secret/secrets.env
 
 # Local Postgres backup output (R-22) — never commit real data dumps
 /backups/
+
+# Self-signed Postgres TLS cert/key for docker-compose (R-23) — regenerate via `make db-certs`
+/certs/

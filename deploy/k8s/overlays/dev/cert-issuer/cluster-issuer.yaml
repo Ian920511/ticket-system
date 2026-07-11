@@ -1,0 +1,16 @@
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: ticket-system-issuer
+  labels:
+    app.kubernetes.io/part-of: ticket-system
+spec:
+  # Dev/kind validation target: no real public DNS or a reachable port 80/443
+  # exists here for ACME HTTP-01. selfSigned proves the cert-manager +
+  # ingress-shim wiring end-to-end (Certificate reaches Ready: True, a real
+  # cert/key lands in the ticket-api-tls Secret) without needing either.
+  # See docs/runbook.md "TLS / Transport Security" for the explicit caveat
+  # that live HTTPS traffic through the Ingress is NOT exercised by this —
+  # kind has no ingress controller installed in this repo's setup, unlike
+  # k3s's built-in Traefik.
+  selfSigned: {}

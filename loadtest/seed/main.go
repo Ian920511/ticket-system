@@ -3,7 +3,7 @@
 // Usage:
 //
 //	go run ./loadtest/seed/main.go \
-//	  --db-url "postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable" \
+//	  --db-url "postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require" \
 //	  --email admin@loadtest.test \
 //	  --password AdminLoad123!
 //

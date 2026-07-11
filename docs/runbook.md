@@ -21,6 +21,7 @@ Operational guide for deploying, monitoring, troubleshooting, and maintaining th
 13. [Routine Maintenance](#13-routine-maintenance)
 14. [Kubernetes Operations](#14-kubernetes-operations)
 15. [Backup & Restore Operations](#15-backup--restore-operations)
+16. [TLS / Transport Security](#16-tls--transport-security)
 
 ---
 
@@ -95,7 +96,7 @@ Operational guide for deploying, monitoring, troubleshooting, and maintaining th
 
 | Variable | Example | Description |
 |----------|---------|-------------|
-| `DATABASE_URL` | `postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable` | PostgreSQL DSN |
+| `DATABASE_URL` | `postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require` | PostgreSQL DSN — `sslmode=require` since R-23 (see [§16](#16-tls--transport-security)) |
 | `REDIS_URL` | `localhost:6379` | Redis host:port |
 | `JWT_SECRET` | _(32+ char random string)_ | HS256 signing key — minimum 32 bytes |
 
@@ -207,7 +208,7 @@ Services start in dependency order: postgres → redis → api. Jaeger starts in
 Production DB:
 ```bash
 goose -dir migrations postgres \
-  "postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable" up
+  "postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require" up
 ```
 
 Test DB (required before any integration/e2e tests):
@@ -224,7 +225,7 @@ docker compose run --rm migrate-test
 ### Seed demo data
 
 ```bash
-DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable \
+DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require \
   go run ./cmd/seed/
 ```
 
@@ -237,7 +238,7 @@ Creates:
 ### Run the API locally (without Docker)
 
 ```bash
-export DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable
+export DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require
 export REDIS_URL=localhost:6379
 export JWT_SECRET=$(openssl rand -hex 32)
 go run ./cmd/api/
@@ -566,6 +567,8 @@ Jaeger UI: http://localhost:16686
 Traces cover the full request path: HTTP handler → queue enqueue/wait → repository SQL queries.
 
 **Trace–log correlation:** Every structured log line includes `trace_id` and `span_id` fields when a valid span context is active.
+
+**Trust boundary (R-23):** OTLP export (`otlptracegrpc.WithInsecure()`, `internal/tracing/tracing.go:46`) is plaintext gRPC — an accepted trust boundary, not an oversight. The api and jaeger containers share the same docker-compose bridge network, which never crosses a host boundary; the k8s deployment currently ships with `TRACING_ENABLED=false` (`deploy/k8s/base/config.env`), so this path isn't exposed in-cluster at all today. If tracing is ever pointed at a collector outside that boundary (a different host, a managed SaaS, cross-cluster), revisit this — either `otlptracegrpc.WithTLSCredentials` instead of `WithInsecure`, or route through an already-encrypted tunnel. See [§16](#16-tls--transport-security) for the full R-23 write-up.
 
 ### Structured Log Fields
 
@@ -927,12 +930,15 @@ them, not one command. Always use the `make k8s-*` targets below rather than raw
 invocations — they're the single source of truth for the correct order.
 
 ```bash
-make k8s-dev-deps-up      # docker compose up -d postgres redis (host-side deps for kind to reach)
-make k8s-cluster-up       # kind create cluster
-make k8s-image-load       # docker build + kind load docker-image (never pulls from a registry)
-make k8s-secrets-check    # verify deploy/k8s/overlays/dev/secret/secrets.env exists
-make k8s-migrate          # delete old Job (if any) -> apply migrate/ -> wait for completion
-make k8s-deploy           # apply the main overlay -> wait for rollout
+make k8s-dev-deps-up        # docker compose up -d postgres redis (host-side deps for kind to reach)
+make k8s-cluster-up         # kind create cluster
+make k8s-cert-manager-install  # install cert-manager (CRDs+controller+webhook), wait for it to be ready
+make k8s-cert-issuer-apply  # apply the ClusterIssuer (its own standalone kustomization — see §16)
+make k8s-image-load         # docker build + kind load docker-image (never pulls from a registry)
+make k8s-secrets-check      # verify deploy/k8s/overlays/dev/secret/secrets.env exists
+make k8s-migrate            # delete old Job (if any) -> apply migrate/ -> wait for completion
+make k8s-deploy             # apply the main overlay -> wait for rollout
+make k8s-cert-check         # verify the Ingress's Certificate reached Ready: True
 ```
 
 Or `make k8s-dev-up` to run all of the above in sequence. First-time setup: copy
@@ -966,6 +972,38 @@ nothing regressed:
   throwaway ConfigMap into a `grafana/k6` pod, `BASE_URL` pointed at the in-cluster Service DNS) spanning a
   `kubectl rollout restart deployment/ticket-api`. Expect the k6 summary's `checks` line at 100.00% and
   `http_req_failed` at 0.00%.
+
+### TLS / cert-manager
+
+`deploy/k8s/base/ingress.yaml` carries a `tls:` block and a `cert-manager.io/cluster-issuer` annotation
+(R-23). `ClusterIssuer` is cluster-scoped and isn't in kustomize's built-in list of recognized
+cluster-scoped Kinds, so it lives in its own standalone kustomization
+(`overlays/{dev,prod}/cert-issuer/`, no `namespace:` field anywhere in it) rather than as a `resources:`
+entry anywhere else — folding it into a tree that sets `namespace: ticket-system` would make kustomize
+incorrectly stamp a namespace onto a cluster-scoped object. `overlays/dev` backs the issuer with
+`selfSigned: {}`; `overlays/prod` carries an aspirational Let's Encrypt ACME issuer (same gap as the rest
+of `overlays/prod` — no real domain/VPS exists to actually complete an HTTP-01 challenge against).
+
+Verify issuance:
+```bash
+kubectl get pods -n cert-manager                                    # 3 Running: controller, webhook, cainjector
+kubectl get clusterissuer ticket-system-issuer                       # Ready: True
+kubectl get certificate ticket-api-tls -n ticket-system               # Ready: True
+kubectl get secret ticket-api-tls -n ticket-system -o jsonpath='{.data.tls\.crt}' \
+  | base64 -d | openssl x509 -noout -subject -issuer -dates
+```
+
+**What this proves vs. what it doesn't**: `Certificate: Ready=True` proves cert-manager's ingress-shim
+correctly watches the Ingress annotation and issues a real cert/key pair into the `ticket-api-tls` Secret
+— the wiring between Ingress, ClusterIssuer, and cert-manager is genuinely exercised. It does **not** prove
+that HTTPS traffic actually flows through the Ingress: this repo's kind setup has no ingress controller
+installed (unlike k3s, which ships Traefik built in), so nothing is actually listening on the Ingress's
+behalf. Standing up Traefik on kind just to re-prove that already-battle-tested software terminates TLS
+correctly was judged disproportionate to this item's scope — see `docs/roadmap.md` R-23. Consequently
+`testssl.sh` (the roadmap's literal acceptance criterion) is not run anywhere in this validation — there is
+no live HTTPS endpoint to point it at, on kind or otherwise (no real public domain exists either, which
+would be required for a real Let's Encrypt cert in any case). See [§16](#16-tls--transport-security) for
+the full acceptance-criteria accounting.
 
 ### Failure Modes
 
@@ -1026,6 +1064,42 @@ placeholder until that's set up.
    then add a matching `hostAliases` entry to the affected pod spec(s).
 2. prod: confirm the VPS's k3s node can reach the external DB/Redis host on its own network (this is a
    different failure surface than #1 — no kind, no `host.docker.internal` magic hostname involved at all)
+
+---
+
+**Symptom:** `make k8s-cert-issuer-apply` fails, or `kubectl apply -f .../cert-manager.yaml` succeeds but
+the ClusterIssuer never reaches `Ready`.
+
+**Cause:** cert-manager's webhook (which validates `ClusterIssuer`/`Certificate` objects on admission)
+wasn't actually serving yet when the apply ran — `k8s-cert-manager-install`'s `kubectl wait` only waits for
+the Deployments to report `Available`, which can trail slightly behind the webhook's own readiness.
+
+**Resolution:**
+1. `kubectl get pods -n cert-manager` — confirm all 3 (`cert-manager`, `cert-manager-webhook`,
+   `cert-manager-cainjector`) are `Running` and `1/1 Ready`, not just `Available` at the Deployment level
+2. Retry `make k8s-cert-issuer-apply` after a few seconds — this is a timing race, not a config error
+3. `kubectl describe clusterissuer ticket-system-issuer` — check `Status.Conditions` for the specific
+   rejection reason if it still fails
+
+---
+
+**Symptom:** `certificate/ticket-api-tls` stuck at `Ready: False`.
+
+**Cause (dev/kind, `selfSigned` issuer):** should self-heal within seconds — this issuer type does no
+external validation at all, so a persistent failure here almost always means the `ClusterIssuer` itself
+isn't `Ready` yet (see the failure mode above), not a Certificate-specific problem.
+
+**Cause (prod, aspirational ACME issuer):** expected and permanent until this repo has a real, publicly
+resolvable domain and a reachable port 80 — the HTTP-01 challenge cert-manager creates cannot be solved
+without both. This is not a bug to chase; it's the same "no real VPS/domain" gap as `overlays/prod`
+elsewhere (see [§16](#16-tls--transport-security)).
+
+**Resolution (dev/kind only):**
+1. `kubectl describe certificate ticket-api-tls -n ticket-system` — `Status.Conditions` names the specific
+   blocking reason
+2. `kubectl get certificaterequest -n ticket-system` and `kubectl describe` the newest one — cert-manager
+   creates an intermediate `CertificateRequest` per issuance attempt, which usually has a more specific error
+   than the `Certificate` object itself
 
 ---
 
@@ -1197,3 +1271,94 @@ running `make backup` (they live in `.env`/`.env.example` for documentation, but
 on the host directly, not through compose's automatic `.env` interpolation — `set -a && source .env && set
 +a` before `make backup` if you want them picked up). Remember this path is unverified in this repo — there
 is no real bucket to test against.
+
+---
+
+## 16. TLS / Transport Security
+
+R-23 addresses the three plaintext paths named in the roadmap's gap analysis: the Postgres connection, the
+Ingress (HTTP-only until now), and the OTLP exporter. Each is handled differently based on what's actually
+achievable without real production infrastructure (this repo has no VPS, no public domain, no git remote —
+the same constraint R-20/R-21/R-22 hit before it).
+
+### Postgres TLS
+
+The compose `postgres` service (port 5432, the one with the persistent `pgdata` volume — same one §15's
+backups are taken from) runs with a self-signed cert generated by `make db-certs`
+(`scripts/gen-dev-certs.sh`), and `DATABASE_URL` across all "production" config (`.env`, `docker-compose.yml`,
+`docker-compose.dual.yml`, `deploy/k8s/overlays/{dev,prod}/secret/`) now uses `sslmode=require` instead of
+`sslmode=disable`. `postgres-test` (port 5433, `TEST_DATABASE_URL`) and CI's test-integration job
+deliberately stay on `sslmode=disable` — that's the CLAUDE.md-protected, disposable test database, not
+production, and the roadmap's own acceptance wording targets the production DSN specifically.
+
+`sslmode=require` (not `verify-ca`/`verify-full`) is the deliberate choice: it forces the connection to be
+encrypted but never validates the server certificate against a CA, so a self-signed cert is sufficient and
+no CA bundle needs distributing to any client.
+
+Setup:
+```bash
+make db-certs           # generates certs/postgres/{server.crt,server.key} if they don't already exist
+docker compose up -d    # recreates postgres (new command:/volumes) and api (new DATABASE_URL) automatically
+```
+
+Verify:
+```bash
+docker compose exec postgres psql -U ticket -d ticketdb -c "SHOW ssl;"   # expect: on
+curl -sf http://localhost:8080/readyz && echo OK                          # app's own DB connection still works
+```
+
+To confirm a client connection is actually encrypted (not just that the server supports it), from a
+one-off container on the same compose network:
+```bash
+docker run --rm --network ticket-system_default postgres:16 \
+  psql "postgres://ticket:ticket@postgres:5432/ticketdb?sslmode=require" \
+  -c "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid();"
+# expect: ssl=t, a real TLS version and cipher name
+```
+
+**What's deliberately not done:** `pg_hba.conf` still has a plain `host all all all scram-sha-256` rule
+(confirmed via `docker exec ticket-postgres cat .../pg_hba.conf`), not `hostssl` — so the server technically
+still accepts a plaintext connection if a client explicitly requests `sslmode=disable`. Locking that down
+to reject plaintext outright is optional additional hardening beyond this item's scope (the roadmap's
+acceptance criterion targets the DSN *value*, not server-side enforcement), noted here rather than silently
+skipped.
+
+**Failure mode — Postgres won't start after enabling SSL (`FATAL: could not load private key file`
+or similar in `docker compose logs postgres`):** almost always a permissions problem on the mounted key
+file. Postgres refuses to start if the private key is group/world-readable unless owned appropriately
+(mode 0640, group `ssl-cert`/gid 101 for this image — see the comment header in
+`scripts/gen-dev-certs.sh` for why the cert is generated inside a throwaway container rather than with host
+`openssl`+`chown`). Re-run `FORCE=1 make db-certs` to regenerate, or inspect
+`ls -l certs/postgres/server.key` directly (expect `-rw-r-----` and group `101`/`ssl-cert` from the
+container's perspective — `docker run --rm -v "$(pwd)/certs/postgres:/certs" postgres:16 ls -l /certs`).
+
+### Ingress TLS
+
+Covered in [§14 "TLS / cert-manager"](#14-kubernetes-operations) — cert-manager + per-overlay
+`ClusterIssuer`, validated on local kind up through `Certificate: Ready=True`, with an explicit note on
+what's NOT verified (live HTTPS traffic through the Ingress — kind has no ingress controller installed,
+unlike k3s's built-in Traefik).
+
+### OTLP
+
+Covered in [§8 "Distributed Tracing"](#8-monitoring--observability) — stays plaintext by the roadmap's own
+design, with the trust boundary now spelled out explicitly rather than left implicit.
+
+### Verifying the Acceptance Criteria
+
+The roadmap's R-23 entry states two criteria. Accounting for both honestly:
+
+1. **"`sslmode=disable` disappears from production config"** — met. `grep -rn "sslmode=disable"` across
+   the repo now only matches `TEST_DATABASE_URL`/`postgres-test`(5433)-scoped locations (`.env.example`,
+   `docker-compose.yml`'s `migrate-test`/`postgres-test` block, `Makefile`, `CLAUDE.md`, CI's
+   `test-integration` job, test fixtures) — never a production `DATABASE_URL`.
+2. **"External scan (e.g. testssl.sh) grade A"** — **not met, and not achievable in this repo's current
+   state.** testssl.sh needs a live, publicly-or-at-least-network-reachable HTTPS endpoint to scan; grade A
+   specifically also weighs certificate trust, which a self-signed cert cannot achieve regardless of protocol
+   /cipher configuration. This repo has no real public domain, no VPS, and (deliberately, per this item's
+   scoped-down validation depth) no ingress controller running on the local kind cluster either — so there is
+   no HTTPS endpoint anywhere to point testssl.sh at, not even a locally-scannable one. This is the same
+   category of gap as R-20's real k3s VPS, R-21's real CD deploy target, and R-22's real object-storage
+   account: real value was delivered (Postgres connections are genuinely encrypted end-to-end; cert-manager's
+   issuance mechanics are genuinely proven on kind), but the literal external-scan criterion requires
+   infrastructure this project does not have.

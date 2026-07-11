@@ -1,0 +1,22 @@
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: ticket-system-issuer
+  labels:
+    app.kubernetes.io/part-of: ticket-system
+spec:
+  # Aspirational — this repo has no real public DNS/VPS yet (same gap as
+  # overlays/prod/kustomization.yaml's ghcr.io image reference and
+  # secret/secrets.env.example). ACME HTTP-01 needs a real, publicly
+  # resolvable hostname and a reachable port 80, neither of which exist
+  # here; this file has never been applied to a real cluster. CHANGE_ME:
+  # a real contact email before ever applying this for real.
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: CHANGE_ME_EMAIL@your-domain.example
+    privateKeySecretRef:
+      name: ticket-system-issuer-account-key
+    solvers:
+      - http01:
+          ingress:
+            ingressClassName: traefik

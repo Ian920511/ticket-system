@@ -230,6 +230,14 @@ make k8s-dev-down  # tear down the kind cluster
 or a rolling restart (`kubectl rollout restart deployment/ticket-api -n ticket-system`) should never
 produce a failed request; this is exactly what R-20's acceptance criteria verify.
 
+TLS termination is handled at the Ingress via cert-manager (R-23) — `make k8s-dev-up` now also installs
+cert-manager and applies a per-overlay `ClusterIssuer` (self-signed on dev/kind, an aspirational Let's
+Encrypt ACME issuer on prod) before deploying. On kind this proves cert-manager actually issues a working
+certificate (`make k8s-cert-check`), but doesn't prove live HTTPS traffic through the Ingress itself — kind
+has no ingress controller installed, unlike k3s's built-in Traefik. See `docs/runbook.md` ("TLS /
+cert-manager" and "16. TLS / Transport Security") for the full picture, including what's honestly left
+unverified.
+
 ---
 
 ## API Overview
@@ -474,6 +482,11 @@ Traces cover the full request path: HTTP handler → queue enqueue/wait → repo
 
 The queue decorator chain (`RedisZSetQueue → MetricsQueue → TracedQueue`) wraps each queue operation with spans.
 
+**Trust boundary (R-23):** OTLP export is plaintext gRPC (`otlptracegrpc.WithInsecure()`) — accepted
+because the API and Jaeger share the same docker-compose network and never cross a host boundary (the k8s
+deployment currently disables tracing entirely, so this isn't exposed in-cluster). See `docs/runbook.md`
+section 8 and "16. TLS / Transport Security" if this ever needs to change.
+
 ### Structured Logging
 
 Logs are JSON by default (`LOG_FORMAT=json`). Each request log includes:
@@ -527,7 +540,7 @@ All configuration is via environment variables. Required variables must be set; 
 Run the seed binary manually to insert demo users and activities (idempotent):
 
 ```bash
-DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=disable \
+DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require \
   go run ./cmd/seed/
 ```
 
