@@ -82,6 +82,22 @@ groups:
             connection — consider raising DB_MAX_OPEN_CONNS or investigating
             slow queries holding connections open.
 
+      - alert: StockCounterReconcileFailed
+        expr: increase(counter_reconcile_failed_total[15m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Counter reconciliation rejected by the stock CHECK constraint"
+          description: >-
+            ReconcileCounters could not repair {{ $value }} activity(ies) in
+            the last 15m: their real active-reservation rows violate the
+            stock invariant, a state no counter value can represent — data
+            corruption from outside the app (manual writes, bad restore).
+            The activities are quarantined from expiry processing; get their
+            IDs from the api ERROR logs and repair the rows by hand. See
+            runbook section 17.
+
       - alert: BackupJobFailed
         expr: >-
           backup_last_run_success == 0

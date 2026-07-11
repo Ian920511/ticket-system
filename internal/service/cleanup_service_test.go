@@ -8,7 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	appErr "ticket-system/internal/errors"
+	"ticket-system/internal/metrics"
 )
 
 // ── Mock type ─────────────────────────────────────────────────────────────────
@@ -19,15 +22,19 @@ type mockCleanupRepo struct {
 	results   []int64
 	errs      []error
 	callCount int
+	// excludes[i] records the excludeActivityIDs passed to the i-th call.
+	excludes [][]int64
 
 	reconcileResult int64
+	reconcileFailed []int64
 	reconcileErr    error
 	reconcileCalled int
 }
 
-func (m *mockCleanupRepo) ExpireReservationsBatch(_ context.Context, _ int) (int64, error) {
+func (m *mockCleanupRepo) ExpireReservationsBatch(_ context.Context, _ int, excludeActivityIDs []int64) (int64, error) {
 	i := m.callCount
 	m.callCount++
+	m.excludes = append(m.excludes, excludeActivityIDs)
 	if i < len(m.errs) && m.errs[i] != nil {
 		return 0, m.errs[i]
 	}
@@ -37,9 +44,9 @@ func (m *mockCleanupRepo) ExpireReservationsBatch(_ context.Context, _ int) (int
 	return 0, nil
 }
 
-func (m *mockCleanupRepo) ReconcileCounters(_ context.Context) (int64, error) {
+func (m *mockCleanupRepo) ReconcileCounters(_ context.Context) (int64, []int64, error) {
 	m.reconcileCalled++
-	return m.reconcileResult, m.reconcileErr
+	return m.reconcileResult, m.reconcileFailed, m.reconcileErr
 }
 
 // ── Helper ────────────────────────────────────────────────────────────────────
@@ -154,16 +161,47 @@ func TestCleanupRunOnce_DriftReconcileOnlyOnce(t *testing.T) {
 	}
 }
 
+// TestCleanupRunOnce_UnfixableActivityQuarantined verifies the retry after a
+// drift reconcile excludes the activities ReconcileCounters could not repair,
+// so one corrupt activity does not block everyone else's expiry for the tick.
+func TestCleanupRunOnce_UnfixableActivityQuarantined(t *testing.T) {
+	failedBefore := testutil.ToFloat64(metrics.CounterReconcileFailedTotal)
+	repo := &mockCleanupRepo{
+		errs:            []error{appErr.ErrActiveReservationsDrift},
+		results:         []int64{0, 3}, // call 0 uses errs[0]; call 1 (retry) succeeds
+		reconcileResult: 1,
+		reconcileFailed: []int64{42},
+	}
+	svc := newCleanupSvc(repo, 10)
+	svc.runOnce(context.Background())
+
+	if repo.reconcileCalled != 1 {
+		t.Errorf("expected reconcile called once, got %d", repo.reconcileCalled)
+	}
+	if repo.callCount != 2 {
+		t.Fatalf("expected 2 ExpireReservationsBatch calls, got %d", repo.callCount)
+	}
+	if len(repo.excludes[0]) != 0 {
+		t.Errorf("first call should have no exclusions, got %v", repo.excludes[0])
+	}
+	if got := repo.excludes[1]; len(got) != 1 || got[0] != 42 {
+		t.Errorf("retry should exclude activity 42, got %v", got)
+	}
+	if delta := testutil.ToFloat64(metrics.CounterReconcileFailedTotal) - failedBefore; delta != 1 {
+		t.Errorf("expected counter_reconcile_failed_total delta 1, got %v", delta)
+	}
+}
+
 // blockingRepo blocks ExpireReservationsBatch until ctx is cancelled.
 type blockingRepo struct{}
 
-func (b *blockingRepo) ExpireReservationsBatch(ctx context.Context, _ int) (int64, error) {
+func (b *blockingRepo) ExpireReservationsBatch(ctx context.Context, _ int, _ []int64) (int64, error) {
 	<-ctx.Done()
 	return 0, ctx.Err()
 }
 
-func (b *blockingRepo) ReconcileCounters(_ context.Context) (int64, error) {
-	return 0, nil
+func (b *blockingRepo) ReconcileCounters(_ context.Context) (int64, []int64, error) {
+	return 0, nil, nil
 }
 
 func TestCleanupRunOnce_RespectsContextTimeout(t *testing.T) {

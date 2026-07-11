@@ -178,6 +178,15 @@ var (
 		},
 	)
 
+	// No per-activity label: activity IDs go to the ERROR log instead,
+	// keeping this metric's cardinality fixed.
+	CounterReconcileFailedTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "counter_reconcile_failed_total",
+			Help: "Total activities whose counter correction was rejected by the stock CHECK constraint (data corruption suspected; manual intervention required).",
+		},
+	)
+
 	CleanupTickDuration = prometheus.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:    "cleanup_tick_duration_seconds",
@@ -262,6 +271,7 @@ func init() {
 		ReservationExpiredTotal,
 		CleanupExpiredPerRun,
 		CounterDriftReconcileTotal,
+		CounterReconcileFailedTotal,
 		CleanupTickDuration,
 		CleanupTickTotal,
 

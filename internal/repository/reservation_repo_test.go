@@ -454,7 +454,7 @@ func TestExpireReservationsBatch_Basic(t *testing.T) {
 		}
 	}
 
-	n, err := repo.ExpireReservationsBatch(ctx, 100)
+	n, err := repo.ExpireReservationsBatch(ctx, 100, nil)
 	if err != nil {
 		t.Fatalf("ExpireReservationsBatch: %v", err)
 	}
@@ -490,7 +490,7 @@ func TestExpireReservationsBatch_DoesNotTouchConfirmed(t *testing.T) {
 	repo.CreateReservation(ctx, activityID, u2, -1*time.Second)
 	repo.CreateReservation(ctx, activityID, u3, -1*time.Second)
 
-	n, err := repo.ExpireReservationsBatch(ctx, 100)
+	n, err := repo.ExpireReservationsBatch(ctx, 100, nil)
 	if err != nil {
 		t.Fatalf("ExpireReservationsBatch: %v", err)
 	}
@@ -508,7 +508,7 @@ func TestExpireReservationsBatch_DoesNotTouchConfirmed(t *testing.T) {
 func TestExpireReservationsBatch_ZeroLimit(t *testing.T) {
 	truncateAll(t)
 	repo := newRepo()
-	n, err := repo.ExpireReservationsBatch(context.Background(), 0)
+	n, err := repo.ExpireReservationsBatch(context.Background(), 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -527,7 +527,7 @@ func TestExpireReservationsBatch_NothingToExpire(t *testing.T) {
 	// Active reservation with a valid TTL – must NOT be expired.
 	repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
 
-	n, err := repo.ExpireReservationsBatch(ctx, 100)
+	n, err := repo.ExpireReservationsBatch(ctx, 100, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -560,7 +560,7 @@ func TestExpireReservationsBatch_AlsoExpiresOrder(t *testing.T) {
 		t.Fatalf("force expiry: %v", err)
 	}
 
-	n, err := repo.ExpireReservationsBatch(ctx, 100)
+	n, err := repo.ExpireReservationsBatch(ctx, 100, nil)
 	if err != nil {
 		t.Fatalf("ExpireReservationsBatch: %v", err)
 	}
@@ -1021,12 +1021,15 @@ func TestReconcileCounters_NoWork(t *testing.T) {
 	truncateAll(t)
 	ctx := context.Background()
 
-	n, err := newRepo().ReconcileCounters(ctx)
+	n, failed, err := newRepo().ReconcileCounters(ctx)
 	if err != nil {
 		t.Fatalf("ReconcileCounters: %v", err)
 	}
 	if n != 0 {
 		t.Errorf("expected 0 corrected, got %d", n)
+	}
+	if len(failed) != 0 {
+		t.Errorf("expected no failed activities, got %v", failed)
 	}
 }
 
@@ -1044,12 +1047,15 @@ func TestReconcileCounters_FixesDrift(t *testing.T) {
 		t.Fatalf("simulate drift: %v", err)
 	}
 
-	n, err := newRepo().ReconcileCounters(ctx)
+	n, failed, err := newRepo().ReconcileCounters(ctx)
 	if err != nil {
 		t.Fatalf("ReconcileCounters: %v", err)
 	}
 	if n != 1 {
 		t.Errorf("expected 1 activity corrected, got %d", n)
+	}
+	if len(failed) != 0 {
+		t.Errorf("expected no failed activities, got %v", failed)
 	}
 
 	// Counter should now reflect actual active reservation count (0).
@@ -1073,12 +1079,196 @@ func TestReconcileCounters_InSyncActivitiesNotUpdated(t *testing.T) {
 	}
 
 	// Counter should already be in sync (=1), so ReconcileCounters returns 0.
-	n, err := repo.ReconcileCounters(ctx)
+	n, failed, err := repo.ReconcileCounters(ctx)
 	if err != nil {
 		t.Fatalf("ReconcileCounters: %v", err)
 	}
 	if n != 0 {
 		t.Errorf("expected 0 corrected (already in sync), got %d", n)
+	}
+	if len(failed) != 0 {
+		t.Errorf("expected no failed activities, got %v", failed)
+	}
+}
+
+// TestReconcileCounters_PoisonedActivityDoesNotBlockOthers is the permanent
+// regression test for the live incident of 2026-07-11 (docs/runbook.md
+// section 17): an activity whose REAL rows violate the stock invariant
+// (possible only via out-of-band writes — the app can't create this state)
+// makes its counter un-recomputable under the CHECK constraint. The old
+// all-activities single UPDATE rolled back entirely, wedging reconciliation
+// for every healthy activity too. Per-activity isolation must fix the
+// healthy one and report the poisoned one, not fail wholesale.
+func TestReconcileCounters_PoisonedActivityDoesNotBlockOthers(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	poisoned := insertActivity(t, 1) // total_quantity = 1
+	healthy := insertActivity(t, 100)
+	userID := insertUser(t)
+
+	// Sell out the poisoned activity, then inject a phantom active row
+	// bypassing the app: reality is now 1 active + 1 confirmed > 1 total,
+	// so no counter value can represent it.
+	if _, err := testDB.Exec(
+		"UPDATE ticket_stock SET confirmed_quantity = 1 WHERE activity_id = $1", poisoned,
+	); err != nil {
+		t.Fatalf("sell out poisoned activity: %v", err)
+	}
+	if _, err := testDB.Exec(
+		`INSERT INTO reservations (id, activity_id, status, expires_at, user_id)
+		 VALUES ($1, $2, 'active', now() - interval '1 minute', $3)`,
+		uuid.New(), poisoned, userID,
+	); err != nil {
+		t.Fatalf("inject phantom reservation: %v", err)
+	}
+
+	// Plain fixable drift on the healthy activity: counter 5, actual 0.
+	if _, err := testDB.Exec(
+		"UPDATE ticket_stock SET active_reservations = 5 WHERE activity_id = $1", healthy,
+	); err != nil {
+		t.Fatalf("simulate healthy drift: %v", err)
+	}
+
+	fixed, failed, err := newRepo().ReconcileCounters(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileCounters: %v", err)
+	}
+	if fixed != 1 {
+		t.Errorf("expected 1 activity fixed (the healthy one), got %d", fixed)
+	}
+	if len(failed) != 1 || failed[0] != poisoned {
+		t.Errorf("expected failed=[%d], got %v", poisoned, failed)
+	}
+
+	var healthyCounter, poisonedCounter int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", healthy).Scan(&healthyCounter)
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", poisoned).Scan(&poisonedCounter)
+	if healthyCounter != 0 {
+		t.Errorf("healthy activity counter: expected corrected to 0, got %d", healthyCounter)
+	}
+	if poisonedCounter != 0 {
+		t.Errorf("poisoned activity counter: expected untouched (0), got %d", poisonedCounter)
+	}
+}
+
+// ── ExpireReservationsBatch exclusion ─────────────────────────────────────────
+
+func TestExpireReservationsBatch_ExcludesActivities(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	repo := newRepo()
+
+	actA := insertActivity(t, 10)
+	actB := insertActivity(t, 10)
+
+	// One pre-expired reservation on each activity (negative TTL idiom).
+	resA, err := repo.CreateReservation(ctx, actA, insertUser(t), -1*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation A: %v", err)
+	}
+	resB, err := repo.CreateReservation(ctx, actB, insertUser(t), -1*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation B: %v", err)
+	}
+
+	n, err := repo.ExpireReservationsBatch(ctx, 100, []int64{actA})
+	if err != nil {
+		t.Fatalf("ExpireReservationsBatch: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("expected 1 expired (B only), got %d", n)
+	}
+
+	var statusA, statusB string
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = $1", resA).Scan(&statusA)
+	testDB.QueryRow("SELECT status FROM reservations WHERE id = $1", resB).Scan(&statusB)
+	if statusA != "active" {
+		t.Errorf("excluded activity's reservation: expected still active, got %q", statusA)
+	}
+	if statusB != "expired" {
+		t.Errorf("non-excluded activity's reservation: expected expired, got %q", statusB)
+	}
+
+	var counterA, counterB int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", actA).Scan(&counterA)
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", actB).Scan(&counterB)
+	if counterA != 1 {
+		t.Errorf("excluded activity counter: expected 1 (untouched), got %d", counterA)
+	}
+	if counterB != 0 {
+		t.Errorf("expired activity counter: expected decremented to 0, got %d", counterB)
+	}
+}
+
+// TestReconcileCounters_ConcurrentWithCreateReservation exercises the
+// per-activity reconcile racing live reservation traffic on the same
+// activity (-race). Capacity comfortably exceeds the create volume, so
+// every create must succeed; afterwards a quiescent reconcile must
+// converge the counter to the actual row count with zero failures.
+func TestReconcileCounters_ConcurrentWithCreateReservation(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	repo := newRepo()
+
+	activityID := insertActivity(t, 100)
+	const creators = 20
+
+	// Seed fixable drift so the racing reconcile has real work.
+	if _, err := testDB.Exec(
+		"UPDATE ticket_stock SET active_reservations = 7 WHERE activity_id = $1", activityID,
+	); err != nil {
+		t.Fatalf("seed drift: %v", err)
+	}
+
+	userIDs := make([]uuid.UUID, creators)
+	for i := range userIDs {
+		userIDs[i] = insertUser(t)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, creators+1)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			if _, _, err := repo.ReconcileCounters(ctx); err != nil {
+				errCh <- fmt.Errorf("concurrent ReconcileCounters: %w", err)
+				return
+			}
+		}
+	}()
+	for i := 0; i < creators; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if _, err := repo.CreateReservation(ctx, activityID, userIDs[i], 30*time.Second); err != nil {
+				errCh <- fmt.Errorf("concurrent CreateReservation[%d]: %w", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+
+	// Quiesced: one final reconcile must fully converge with no failures.
+	if _, failed, err := repo.ReconcileCounters(ctx); err != nil {
+		t.Fatalf("final ReconcileCounters: %v", err)
+	} else if len(failed) != 0 {
+		t.Fatalf("final ReconcileCounters reported failed activities: %v", failed)
+	}
+
+	var counter, actual int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&counter)
+	testDB.QueryRow("SELECT COUNT(*) FROM reservations WHERE activity_id = $1 AND status = 'active'", activityID).Scan(&actual)
+	if actual != creators {
+		t.Errorf("expected %d actual active reservations, got %d", creators, actual)
+	}
+	if counter != actual {
+		t.Errorf("counter (%d) did not converge to actual active rows (%d)", counter, actual)
 	}
 }
 
@@ -1178,7 +1368,7 @@ func TestCancelReservation_AlreadyExpired(t *testing.T) {
 	}
 
 	// Run cleanup to transition the row to 'expired'.
-	if _, err := repo.ExpireReservationsBatch(ctx, 100); err != nil {
+	if _, err := repo.ExpireReservationsBatch(ctx, 100, nil); err != nil {
 		t.Fatalf("ExpireReservationsBatch: %v", err)
 	}
 

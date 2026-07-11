@@ -16,8 +16,8 @@ import (
 
 // cleanupRepository is the subset of repository.ReservationRepo used by CleanupService.
 type cleanupRepository interface {
-	ExpireReservationsBatch(ctx context.Context, limit int) (int64, error)
-	ReconcileCounters(ctx context.Context) (int64, error)
+	ExpireReservationsBatch(ctx context.Context, limit int, excludeActivityIDs []int64) (int64, error)
+	ReconcileCounters(ctx context.Context) (fixed int64, failed []int64, err error)
 }
 
 type CleanupService struct {
@@ -82,19 +82,30 @@ func (s *CleanupService) runOnce(ctx context.Context) {
 	var totalExpired int64
 	batchCount := 0
 	driftReconciled := false // reconcile at most once per tick
+	// Tick-local: activities whose counters ReconcileCounters could not
+	// repair (CHECK-violating reality). Excluded from expire batches for the
+	// rest of this tick so one corrupt activity can't wedge everyone else's
+	// expiry; next tick retries from scratch.
+	var quarantine []int64
 
 	for i := 0; i < s.maxBatchesPerTick; i++ {
 		batchCount++
-		expired, err := s.repo.ExpireReservationsBatch(ctx, s.batchSize)
+		expired, err := s.repo.ExpireReservationsBatch(ctx, s.batchSize, quarantine)
 		if err != nil {
 			if !driftReconciled && errors.Is(err, appErr.ErrActiveReservationsDrift) {
-				fixed, rErr := s.repo.ReconcileCounters(ctx)
+				fixed, failed, rErr := s.repo.ReconcileCounters(ctx)
 				if rErr != nil {
 					s.logger.ErrorContext(ctx, "counter reconciliation failed", "error", rErr)
 					break
 				}
 				metrics.CounterDriftReconcileTotal.Add(float64(fixed))
 				s.logger.WarnContext(ctx, "counter drift reconciled", "activities_fixed", fixed)
+				if len(failed) > 0 {
+					metrics.CounterReconcileFailedTotal.Add(float64(len(failed)))
+					quarantine = failed
+					s.logger.ErrorContext(ctx, "counter reconciliation rejected by CHECK constraint — data corruption suspected, manual intervention required",
+						"activity_ids", failed)
+				}
 				driftReconciled = true
 				continue
 			}
@@ -117,6 +128,7 @@ func (s *CleanupService) runOnce(ctx context.Context) {
 		attribute.Int64("cleanup.expired_count", totalExpired),
 		attribute.Int("cleanup.batch_count", batchCount),
 		attribute.Bool("cleanup.drift_reconciled", driftReconciled),
+		attribute.Int("cleanup.reconcile_failed_count", len(quarantine)),
 	)
 
 	// Always observe — even 0 confirms the cleanup loop is running.

@@ -536,6 +536,7 @@ reservation_confirm_total{result}                  # success | expired | drift |
 reservation_cancel_total{result}                   # success | already_confirmed | expired | already_cancelled | error
 reservation_expired_total                          # cumulative expirations from cleanup
 counter_drift_reconcile_total                      # auto-reconciliation events (alert if > 0 — see section 17 "Alerting")
+counter_reconcile_failed_total                     # activities whose counter the CHECK constraint made unrepairable (alert if > 0 — data corruption, see section 17)
 ```
 
 **Cleanup Service**
@@ -1401,6 +1402,7 @@ make alert-drill           # full acceptance drill — see "Verifying the Accept
 | Alert | Signal | Severity | Meaning |
 |---|---|---|---|
 | `StockCounterDriftDetected` | `counter_drift_reconcile_total` increase | critical | `ReconcileCounters` had to correct a `ticket_stock` row — the stock invariant's safety net caught real drift |
+| `StockCounterReconcileFailed` | `counter_reconcile_failed_total` increase | critical | An activity's counter could not be repaired: its real rows violate the stock invariant (data corruption from outside the app). Quarantined from expiry; needs manual surgery — see "Incident & Fix" below |
 | `HighErrorRate` | 5xx ratio of `http_requests_total` > 1% (5m) | warning | Error budget burn |
 | `ReadinessProbeFailing` | blackbox `probe_success` on `/readyz` == 0 (2m) | critical | Postgres or Redis dependency check is failing |
 | `QueueDepthNearCapacity` | `queue_depth` > 900 (5m) | warning | Hardcoded to ~90% of `QUEUE_SIZE`'s default (1000) — **must be updated by hand if `QUEUE_SIZE` is overridden**, since `QUEUE_SIZE` itself is not exposed as a metric |
@@ -1447,6 +1449,12 @@ Full PromQL is in `deploy/observability/prometheus/rules/alerts.yml`.
 **Cause:** The rule's `900` threshold is a hardcoded constant tracking `QUEUE_SIZE`'s *default* (1000) — `QUEUE_SIZE` itself isn't a Prometheus metric, so nothing keeps them in sync automatically.
 **Resolution:** If the deployment overrides `QUEUE_SIZE`, update the threshold in `deploy/observability/prometheus/rules/alerts.yml` to match (documented limitation, not a bug).
 
+---
+
+**Symptom:** `StockCounterReconcileFailed` is firing, and the api ERROR log repeats `counter reconciliation rejected by CHECK constraint` every cleanup tick with the same activity IDs.
+**Cause:** Those activities' *real* reservation rows violate the stock invariant (more active+confirmed than total) — a state the app cannot produce itself; something wrote rows out-of-band (manual SQL, inconsistent restore). No counter value can represent this, so auto-reconciliation is impossible by design and the activities are quarantined from expiry processing.
+**Resolution:** Manual data surgery, deliberately not automated. Follow the steps under "Incident & Fix: ReconcileCounters Cascade Wedge" at the end of this section; once the excess rows are repaired, the next tick reconciles and expiry resumes automatically.
+
 ### Verifying the Acceptance Criteria
 
 The roadmap's R-24 entry states two criteria:
@@ -1492,43 +1500,53 @@ The roadmap's R-24 entry states two criteria:
    run: `BackupJobFailed` genuinely fired on its own (zero setup) the first time the observability stack came
    up, because no backup had ever been pushed to Pushgateway yet (`absent_over_time` correctly treating "never
    ran" as failure) — and cleared itself within one scrape after a real `PUSHGATEWAY_URL=... make backup`.
-   **A real, separate bug was found and fixed while producing this evidence, not by this drill script itself
-   but by earlier manual reproduction of the same mechanism** — see "Known Issue: ReconcileCounters Is Not
-   Fault-Isolated Per Activity" below.
+   **A real, separate bug was found while producing this evidence** (by manual reproduction of the same
+   drift-injection mechanism, before the drill script's headroom check existed) — see "Incident &
+   Fix: ReconcileCounters Cascade Wedge" below. It has since been fixed.
 
-### Known Issue: ReconcileCounters Is Not Fault-Isolated Per Activity
+### Incident & Fix: ReconcileCounters Cascade Wedge (found and fixed 2026-07-11)
 
-Discovered 2026-07-11 while producing the acceptance evidence above (not introduced by R-24 — this is a
-latent defect in `ReconcileCounters` itself, `internal/repository/reservation_repo.go:698-725`, dating to
-R-16 / Decision 27). **Filed here as a finding, not fixed as part of R-24** — fixing it means changing
-reservation/stock repository logic, which is outside this item's scope (R-24 is alerting-only, zero Go
-changes) and deserves its own reviewed change.
+Discovered 2026-07-11 while producing the acceptance evidence above (not introduced by R-24 — a latent
+defect in `ReconcileCounters` dating to R-16 / Decision 27), **fixed the same day** as its own follow-up
+change (repository + cleanup-service logic, deterministic regression tests, plus the
+`StockCounterReconcileFailed` alert above).
 
-**The mechanism**: `ReconcileCounters` recomputes `active_reservations` for *every* activity in `ticket_stock`
-in a single `UPDATE ... FROM (SELECT ... GROUP BY activity_id) sub` statement. That statement is atomic — if
-recomputing *any one* activity's count would violate `chk_ts_active_plus_confirmed_le_total` (for example, a
-sold-out activity where `total_quantity == confirmed_quantity`, and something has left one extra `active`
-reservation attached to it), the *entire* statement fails and rolls back, for *every* activity, not just the
-offending one. Since `CleanupService.runOnce` only calls `ReconcileCounters` reactively (in response to an
-`ErrActiveReservationsDrift` from `ExpireReservationsBatch`), and that same bad row keeps producing the same
-drift error on every subsequent tick, the failure repeats forever: `ReconcileCounters` never succeeds again
-for *any* activity, system-wide, until the one bad row is fixed by hand. In this session it was reproduced
-directly (one manually-inserted phantom reservation against a sold-out activity), observed via 88 consecutive
-identical Jaeger `ReservationRepo.ReconcileCounters` error spans over ~7.5 minutes
-(`pq: new row for relation "ticket_stock" violates check constraint "chk_ts_active_plus_confirmed_le_total"`,
-one per `CLEANUP_INTERVAL` tick) and matching `"counter reconciliation failed"` WARN-level application logs,
-and resolved by marking the offending reservation `cancelled` by hand.
+**The original mechanism**: `ReconcileCounters` recomputed `active_reservations` for *every* activity in
+one atomic `UPDATE ... FROM (SELECT ... GROUP BY activity_id) sub` statement. If recomputing *any one*
+activity's count would violate `chk_ts_active_plus_confirmed_le_total` — possible only when the activity's
+*real rows* violate the stock invariant, e.g. a sold-out activity (`total_quantity == confirmed_quantity`)
+with an extra `active` reservation injected outside the app (manual SQL, bad restore) — the *entire*
+statement rolled back, for every activity. And because `ExpireReservationsBatch` was also all-or-nothing
+(one transaction per batch, oldest-first pick, so the poisoned row was selected every time and its counter
+decrement guard could never pass), *all* expiry stalled system-wide too. Both safety mechanisms repeated
+the same failure every `CLEANUP_INTERVAL` tick, forever, until manual cleanup. Observed live: 88
+consecutive identical Jaeger `ReservationRepo.ReconcileCounters` error spans over ~7.5 minutes
+(`pq: ... violates check constraint "chk_ts_active_plus_confirmed_le_total"`), matching
+`"counter reconciliation failed"` application logs, and reservations on *healthy* activities stuck
+`active` for 3+ minutes; resolved that day by hand-cancelling the phantom row.
 
-**Blast radius**: while wedged, *no* activity's counter drift gets fixed — not just the one that caused it.
-The stock invariant's designated safety net (drift auto-correction) is silently offline for the whole system
-until someone notices and manually intervenes. `StockCounterDriftDetected` (this section's own alert) does
-still fire correctly during the outage — `counter_drift_reconcile_total` staying flat while
-`ExpireReservationsBatch` keeps failing is itself visible via the `CleanupTickTimeout`-adjacent tick behavior
-and application error logs — but nothing currently alerts on "`ReconcileCounters` has been failing" directly
-as its own signal.
+**The fix (2026-07-11)**:
 
-**Suggested direction for a future fix** (not implemented here): make `ReconcileCounters` fault-isolate per
-activity — e.g. loop per-`activity_id` with its own statement/savepoint instead of one all-activities
-`UPDATE`, so one bad row can't block the rest — and/or add a dedicated `counter_reconcile_failed_total`
-metric with its own alert, so this specific failure mode is directly visible rather than only inferable from
-a flat `counter_drift_reconcile_total` plus application logs.
+1. `ReconcileCounters` (`internal/repository/reservation_repo.go`) now corrects each drifted activity in
+   its own statement. An activity whose recompute the CHECK constraint rejects (SQLSTATE `23514`) is
+   collected and reported (`fixed, failed, err` return) instead of rolling back the others.
+2. `ExpireReservationsBatch` accepts an exclusion list; `CleanupService.runOnce` quarantines the
+   unfixable activities for the remainder of the tick, so every healthy activity's expiry proceeds in the
+   *same* tick. The quarantine is tick-local — next tick retries from scratch (one ERROR log + metric
+   increment per tick until the corruption is repaired by hand, which is intentional: the condition is
+   un-auto-fixable by design, since silently clamping the counter would hide real oversell).
+3. New `counter_reconcile_failed_total` metric + `StockCounterReconcileFailed` critical alert (see
+   catalog above) make the failure mode directly visible instead of only inferable from logs.
+
+**Regression coverage**: `TestReconcileCounters_PoisonedActivityDoesNotBlockOthers` (repo),
+`TestExpireReservationsBatch_ExcludesActivities` (repo),
+`TestCleanupServiceRealDB_PoisonedActivityQuarantined` (service integration — the full live incident as a
+deterministic test), `TestCleanupRunOnce_UnfixableActivityQuarantined` (service unit), and
+`TestReconcileCounters_ConcurrentWithCreateReservation` (per-activity reconcile racing live creates,
+`-race`).
+
+**Manual surgery when `StockCounterReconcileFailed` fires**: get the activity IDs from the api ERROR log
+(`"counter reconciliation rejected by CHECK constraint..."`), inspect why the activity's real rows exceed
+its stock (`SELECT` the `active` reservations vs. `ticket_stock`), and repair the rows — typically by
+cancelling the injected/excess reservation (`UPDATE reservations SET status='cancelled' WHERE id=...`).
+The next cleanup tick then reconciles and expiry resumes for that activity automatically.

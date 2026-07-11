@@ -288,18 +288,32 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 	return nil
 }
 
-func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int) (int64, error) {
+// excludeActivityIDs quarantines activities whose counters ReconcileCounters
+// could not repair (CHECK-violating reality): their rows must not be expired
+// while the decrement below is guaranteed to fail, or the whole batch —
+// oldest-first, so a poisoned row is always picked — rolls back every tick
+// and no reservation anywhere ever expires (observed live; see
+// docs/runbook.md section 17). Empty/nil means no exclusion.
+func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int, excludeActivityIDs []int64) (int64, error) {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.ExpireReservationsBatch",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			semconv.DBSystemPostgreSQL,
 			attribute.Int("batch.limit", limit),
+			attribute.Int("batch.excluded_activities", len(excludeActivityIDs)),
 		),
 	)
 	defer span.End()
 
 	if limit <= 0 {
 		return 0, nil
+	}
+
+	// pq.Array(nil) binds SQL NULL, and `NOT (x = ANY(NULL))` is NULL —
+	// which WHERE treats as false, silently picking zero rows. An empty
+	// non-nil slice binds '{}', which behaves as "exclude nothing".
+	if excludeActivityIDs == nil {
+		excludeActivityIDs = []int64{}
 	}
 
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -320,6 +334,7 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 			FROM reservations
 			WHERE status = 'active'
 			  AND expires_at <= now()
+			  AND NOT (activity_id = ANY($2))
 			ORDER BY expires_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT $1
@@ -342,7 +357,7 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 		SELECT activity_id, COUNT(*) AS cnt
 		FROM updated
 		GROUP BY activity_id
-	`, limit)
+	`, limit, pq.Array(excludeActivityIDs))
 	if err != nil {
 		return 0, err
 	}
@@ -693,33 +708,88 @@ func diagnoseReservationForCaller(
 }
 
 // ReconcileCounters corrects active_reservations for any activity where the
-// counter has drifted from the actual count of active reservations.
-// Returns the number of activities corrected.
-func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, error) {
+// counter has drifted from the actual count of active reservations. Each
+// activity is corrected by its own statement: a single all-activities UPDATE
+// is atomic, so one activity whose recomputed count violates
+// chk_ts_active_plus_confirmed_le_total (reality itself breaks the invariant —
+// possible only for rows injected outside the app) would roll back every
+// other activity's correction too, wedging reconciliation system-wide until
+// manual cleanup (observed live; see docs/runbook.md section 17).
+// Returns the number of activities corrected and the IDs of activities whose
+// correction the CHECK constraint rejected — those need manual investigation,
+// not retries.
+func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, []int64, error) {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.ReconcileCounters",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(semconv.DBSystemPostgreSQL),
 	)
 	defer span.End()
 
-	res, err := r.db.ExecContext(ctx, `
-		UPDATE ticket_stock ts
-		SET active_reservations = sub.actual_count
-		FROM (
-			SELECT
-				ts2.activity_id,
-				COUNT(r.id) AS actual_count
-			FROM ticket_stock ts2
-			LEFT JOIN reservations r ON r.activity_id = ts2.activity_id AND r.status = 'active'
-			GROUP BY ts2.activity_id
-		) sub
-		WHERE ts.activity_id = sub.activity_id
-		  AND ts.active_reservations != sub.actual_count
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT ts.activity_id
+		FROM ticket_stock ts
+		LEFT JOIN reservations r ON r.activity_id = ts.activity_id AND r.status = 'active'
+		GROUP BY ts.activity_id, ts.active_reservations
+		HAVING ts.active_reservations != COUNT(r.id)
+		ORDER BY ts.activity_id
 	`)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		return 0, err
+		return 0, nil, err
 	}
-	return res.RowsAffected()
+	defer rows.Close()
+
+	var drifted []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return 0, nil, err
+		}
+		drifted = append(drifted, id)
+	}
+	if err := rows.Err(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return 0, nil, err
+	}
+
+	var fixed int64
+	var failed []int64
+	for _, id := range drifted {
+		// The count is re-derived inside the UPDATE (not reused from the
+		// SELECT above) and the != guard is kept, so an activity that
+		// converged in between is a harmless no-op.
+		res, err := r.db.ExecContext(ctx, `
+			UPDATE ticket_stock ts
+			SET active_reservations = sub.actual_count
+			FROM (
+				SELECT COUNT(*) AS actual_count
+				FROM reservations
+				WHERE activity_id = $1 AND status = 'active'
+			) sub
+			WHERE ts.activity_id = $1
+			  AND ts.active_reservations != sub.actual_count
+		`, id)
+		if err != nil {
+			if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23514" { // check_violation
+				failed = append(failed, id)
+				continue
+			}
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return fixed, failed, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			fixed += n
+		}
+	}
+
+	span.SetAttributes(
+		attribute.Int64("reconcile.fixed", fixed),
+		attribute.Int("reconcile.failed", len(failed)),
+	)
+	return fixed, failed, nil
 }

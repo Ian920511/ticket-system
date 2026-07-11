@@ -643,7 +643,7 @@ func TestConcurrentExpireAndWebhookSucceeded_NoCorruption(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			if _, err := resRepo.ExpireReservationsBatch(ctx, 1); err != nil {
+			if _, err := resRepo.ExpireReservationsBatch(ctx, 1, nil); err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()

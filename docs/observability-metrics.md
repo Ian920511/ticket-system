@@ -187,6 +187,7 @@ curl -s http://localhost:9090/metrics | grep 'cleanup_tick_total'
 | `cleanup_tick_total{result="ok"}` | cleanup tick 正常完成次數 |
 | `cleanup_tick_total{result="timeout"}` | cleanup tick 因 runTimeout 逾時次數 |
 | `counter_drift_reconcile_total` | CleanupService 偵測到 counter drift 後自動修正的次數 |
+| `counter_reconcile_failed_total` | counter 修正被 CHECK constraint 拒絕的活動數（實際列數本身違反庫存不變量，需人工介入，activity_id 見 ERROR log；對應告警 `StockCounterReconcileFailed`，見 runbook §17） |
 
 ---
 

@@ -13,6 +13,9 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
 	"github.com/pressly/goose/v3"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"ticket-system/internal/metrics"
 	"ticket-system/internal/repository"
 	"ticket-system/migrations"
 )
@@ -320,5 +323,77 @@ func TestCleanupServiceRealDB_DriftReconcile(t *testing.T) {
 	}
 	if got := getActiveCount(t, actID); got != 0 {
 		t.Errorf("active_reservations = %d, want 0", got)
+	}
+}
+
+// TestCleanupServiceRealDB_PoisonedActivityQuarantined is the end-to-end
+// regression for the 2026-07-11 live incident (docs/runbook.md section 17):
+// an activity whose REAL rows violate the stock invariant (only possible via
+// out-of-band writes) has an un-recomputable counter, and used to roll back
+// every expire batch containing its rows — wedging expiry system-wide, every
+// tick, until manual cleanup. With per-activity reconcile + tick-local
+// quarantine, other activities' expired reservations must be processed in
+// the SAME tick, and the corruption must be loudly reported via
+// counter_reconcile_failed_total.
+func TestCleanupServiceRealDB_PoisonedActivityQuarantined(t *testing.T) {
+	skipIfNoDB(t)
+	truncateAllSvc(t)
+	ctx := context.Background()
+	repo := repository.NewReservationRepo(testDB)
+	svc := newCleanupSvcDB(repo, 10)
+
+	fixedBefore := testutil.ToFloat64(metrics.CounterDriftReconcileTotal)
+	failedBefore := testutil.ToFloat64(metrics.CounterReconcileFailedTotal)
+
+	// Poisoned activity: sold out (confirmed == total), then a phantom
+	// active+already-expired row injected bypassing the app. Reality is now
+	// 1 active + 1 confirmed > 1 total: the counter (0) can never be
+	// reconciled to actual (1) under the CHECK constraint, and the expire
+	// decrement's guard (active_reservations >= 1) can never pass.
+	poisoned := insertActivitySvc(t, 1)
+	if _, err := testDB.Exec(
+		`UPDATE ticket_stock SET confirmed_quantity = 1 WHERE activity_id = $1`, poisoned,
+	); err != nil {
+		t.Fatalf("sell out poisoned activity: %v", err)
+	}
+	phantom := uuid.New()
+	if _, err := testDB.Exec(
+		`INSERT INTO reservations (id, activity_id, status, expires_at, user_id)
+		 VALUES ($1, $2, 'active', now() - interval '1 minute', $3)`,
+		phantom, poisoned, insertUserSvc(t),
+	); err != nil {
+		t.Fatalf("inject phantom reservation: %v", err)
+	}
+
+	// Healthy activity with a genuinely expired reservation.
+	healthy := insertActivitySvc(t, 5)
+	healthyRes, err := repo.CreateReservation(ctx, healthy, insertUserSvc(t), -1*time.Second)
+	if err != nil {
+		t.Fatalf("CreateReservation healthy: %v", err)
+	}
+
+	svc.runOnce(ctx)
+
+	// The healthy activity must be fully processed in the same tick.
+	if got := getReservationStatus(t, healthyRes); got != "expired" {
+		t.Errorf("healthy reservation status = %q, want %q", got, "expired")
+	}
+	if got := getActiveCount(t, healthy); got != 0 {
+		t.Errorf("healthy active_reservations = %d, want 0", got)
+	}
+
+	// The poisoned activity is quarantined and untouched: expiring its
+	// phantom without a matching decrement would hide the corruption.
+	if got := getReservationStatus(t, phantom); got != "active" {
+		t.Errorf("phantom reservation status = %q, want %q (quarantined for manual surgery)", got, "active")
+	}
+	if got := getActiveCount(t, poisoned); got != 0 {
+		t.Errorf("poisoned active_reservations = %d, want 0 (untouched)", got)
+	}
+	if delta := testutil.ToFloat64(metrics.CounterReconcileFailedTotal) - failedBefore; delta != 1 {
+		t.Errorf("counter_reconcile_failed_total delta = %v, want 1", delta)
+	}
+	if delta := testutil.ToFloat64(metrics.CounterDriftReconcileTotal) - fixedBefore; delta != 0 {
+		t.Errorf("counter_drift_reconcile_total delta = %v, want 0 (nothing fixable here)", delta)
 	}
 }

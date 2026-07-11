@@ -103,6 +103,11 @@
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "increase(counter_drift_reconcile_total[1h])",
           "legendFormat": "drift corrections / 1h"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "increase(counter_reconcile_failed_total[1h])",
+          "legendFormat": "unfixable (CHECK-violating) / 1h"
         }
       ],
       "fieldConfig": {
