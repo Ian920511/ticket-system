@@ -11,10 +11,12 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
 
 	apphttp "ticket-system/internal/http"
 	httpmw "ticket-system/internal/http/middleware"
+	"ticket-system/internal/metrics"
 )
 
 // newRLMiddleware creates a RedisRateLimiter backed by miniredis for wiring tests.
@@ -61,6 +63,204 @@ func TestRateLimitWiring_CreateReservation(t *testing.T) {
 	}
 	if code := send(); code != http.StatusTooManyRequests {
 		t.Errorf("expected 429 after limit, got %d", code)
+	}
+}
+
+// sendN drives limit allowed requests then one over, asserting the (limit+1)-th
+// is the first to be rejected. reqFn builds a fresh request per call (some
+// routes need a fresh path segment, e.g. a new UUID, per attempt).
+func sendN(t *testing.T, r *chi.Mux, limit int, reqFn func() *http.Request) {
+	t.Helper()
+	send := func() int {
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, reqFn())
+		return rr.Code
+	}
+	for i := 0; i < limit; i++ {
+		if code := send(); code == http.StatusTooManyRequests {
+			t.Fatalf("request %d: got 429 before limit reached", i+1)
+		}
+	}
+	if code := send(); code != http.StatusTooManyRequests {
+		t.Errorf("expected 429 after limit, got %d", code)
+	}
+}
+
+func TestRateLimitWiring_ConfirmReservation(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewReservationHandler(&mockReservationService{}, testRequestTimeout, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Post("/reservations/{id}/confirm", handler.ConfirmReservation)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/reservations/"+uuid.New().String()+"/confirm", nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_Checkout(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewReservationHandler(&mockReservationService{}, testRequestTimeout, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Post("/reservations/{id}/checkout", handler.Checkout)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/reservations/"+uuid.New().String()+"/checkout", nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_CancelReservation(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewReservationHandler(&mockReservationService{}, testRequestTimeout, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Delete("/reservations/{id}", handler.CancelReservation)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodDelete, "/reservations/"+uuid.New().String(), nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_Refund(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewOrderHandler(&mockOrderRepository{}, &mockOrderService{}, testRequestTimeout, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Post("/orders/{id}/refund", handler.Refund)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/orders/1/refund", nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_ActivityCreate(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewActivityHandler(&mockActivityRepository{}, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Post("/activities", handler.CreateActivity)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/activities", bytes.NewBufferString(`{"name":"Test","total_tickets":10,"price_cents":100}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_ActivityUpdate(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewActivityHandler(&mockActivityRepository{}, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Put("/activities/{id}", handler.UpdateActivity)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodPut, "/activities/1", bytes.NewBufferString(`{"name":"Test","total_tickets":10,"price_cents":100}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_UpdateUserRole(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewUserHandler(&mockUserProfileRepository{}, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Post("/users/{id}/role", handler.UpdateUserRole)
+
+	targetID := uuid.New().String()
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/users/"+targetID+"/role", bytes.NewBufferString(`{"role":"admin"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_BanUser(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewUserHandler(&mockUserProfileRepository{}, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Post("/users/{id}/ban", handler.BanUser)
+
+	targetID := uuid.New().String()
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/users/"+targetID+"/ban", nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_UnbanUser(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewUserHandler(&mockUserProfileRepository{}, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Delete("/users/{id}/ban", handler.UnbanUser)
+
+	targetID := uuid.New().String()
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodDelete, "/users/"+targetID+"/ban", nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+// TestRateLimitWiring_MetricLabelUsesRoutePattern guards against the
+// unbounded-cardinality bug a raw r.URL.Path label would reintroduce now
+// that rate-limited routes carry {id} path segments: hitting the same route
+// pattern with a different UUID in the path each time must still accumulate
+// under one fixed label, not fan out into one series per UUID.
+func TestRateLimitWiring_MetricLabelUsesRoutePattern(t *testing.T) {
+	const limit = 1
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewReservationHandler(&mockReservationService{}, testRequestTimeout, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Post("/reservations/{id}/confirm", handler.ConfirmReservation)
+
+	const pattern = "/reservations/{id}/confirm"
+	before := testutil.ToFloat64(metrics.RateLimitedRequestsTotal.WithLabelValues(pattern))
+
+	send := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/reservations/"+uuid.New().String()+"/confirm", nil)
+		req.RemoteAddr = "42.42.42.42:1"
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		return rr.Code
+	}
+
+	if code := send(); code == http.StatusTooManyRequests {
+		t.Fatalf("first request got 429 before limit reached")
+	}
+	if code := send(); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after limit, got %d", code)
+	}
+
+	after := testutil.ToFloat64(metrics.RateLimitedRequestsTotal.WithLabelValues(pattern))
+	if after-before != 1 {
+		t.Errorf("metric under route-pattern label %q: want delta 1, got %v (raw-path cardinality regression?)", pattern, after-before)
 	}
 }
 

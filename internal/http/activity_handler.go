@@ -66,6 +66,8 @@ type CreateActivityRequest struct {
 //	@Failure		401		{object}	ErrorResponse	"Unauthorized"
 //	@Failure		403		{object}	ErrorResponse	"Forbidden - admin only"
 //	@Failure		413		{object}	ErrorResponse	"Request body too large"
+//	@Failure		429		{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429		{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
 //	@Router			/activities [post]
 func (h *ActivityHandler) CreateActivity(w http.ResponseWriter, r *http.Request) {
@@ -200,6 +202,8 @@ type UpdateActivityRequest struct {
 //	@Failure		404		{object}	ErrorResponse	"Activity not found"
 //	@Failure		409		{object}	ErrorResponse	"total_tickets below current capacity"
 //	@Failure		413		{object}	ErrorResponse	"Request body too large"
+//	@Failure		429		{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429		{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
 //	@Router			/activities/{id} [put]
 func (h *ActivityHandler) UpdateActivity(w http.ResponseWriter, r *http.Request) {

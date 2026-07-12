@@ -59,10 +59,12 @@ type Config struct {
 
 	PaymentWebhookSecret string
 
-	RateLimitEnabled    bool
-	RateLimitRequests   int
-	RateLimitWindow     time.Duration
-	RateLimitTrustProxy bool
+	RateLimitEnabled             bool
+	RateLimitRequests            int
+	RateLimitWindow              time.Duration
+	RateLimitTrustProxy          bool
+	RateLimitReservationRequests int
+	RateLimitReservationWindow   time.Duration
 
 	CORSAllowedOrigins   []string
 	CORSAllowedMethods   []string
@@ -155,10 +157,12 @@ func Load() Config {
 
 		PaymentWebhookSecret: webhookSecret,
 
-		RateLimitEnabled:    getEnvBool("RATE_LIMIT_ENABLED", false),
-		RateLimitRequests:   getEnvInt("RATE_LIMIT_REQUESTS", 10),
-		RateLimitWindow:     getEnvDuration("RATE_LIMIT_WINDOW", time.Minute),
-		RateLimitTrustProxy: getEnvBool("RATE_LIMIT_TRUST_PROXY", false),
+		RateLimitEnabled:             getEnvBool("RATE_LIMIT_ENABLED", true),
+		RateLimitRequests:            getEnvInt("RATE_LIMIT_REQUESTS", 10),
+		RateLimitWindow:              getEnvDuration("RATE_LIMIT_WINDOW", time.Minute),
+		RateLimitTrustProxy:          getEnvBool("RATE_LIMIT_TRUST_PROXY", false),
+		RateLimitReservationRequests: getEnvInt("RATE_LIMIT_RESERVATION_REQUESTS", 90),
+		RateLimitReservationWindow:   getEnvDuration("RATE_LIMIT_RESERVATION_WINDOW", time.Minute),
 
 		CORSAllowedOrigins:   getEnvStringSlice("CORS_ALLOWED_ORIGINS", []string{"*"}),
 		CORSAllowedMethods:   getEnvStringSlice("CORS_ALLOWED_METHODS", []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"}),
@@ -174,6 +178,14 @@ func Load() Config {
 		}
 		if cfg.RateLimitWindow <= 0 {
 			slog.Error("RATE_LIMIT_WINDOW must be > 0 when rate limiting is enabled", "value", cfg.RateLimitWindow)
+			os.Exit(1)
+		}
+		if cfg.RateLimitReservationRequests <= 0 {
+			slog.Error("RATE_LIMIT_RESERVATION_REQUESTS must be > 0 when rate limiting is enabled", "value", cfg.RateLimitReservationRequests)
+			os.Exit(1)
+		}
+		if cfg.RateLimitReservationWindow <= 0 {
+			slog.Error("RATE_LIMIT_RESERVATION_WINDOW must be > 0 when rate limiting is enabled", "value", cfg.RateLimitReservationWindow)
 			os.Exit(1)
 		}
 	}

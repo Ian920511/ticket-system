@@ -390,6 +390,146 @@ func TestRefreshTokenRetentionZero(t *testing.T) {
 	assertExitCode(t, err, 1)
 }
 
+// Rate limiting (R-28): three buckets share RateLimitRequests/RateLimitWindow
+// (auth + default); the reservation bucket has its own dedicated pair.
+// RateLimitEnabled now defaults to true, so the *Zero tests below don't need
+// to set it explicitly — but TestRateLimitDisabledSkipsValidation does set it
+// false explicitly to prove the opt-out escape hatch still works.
+
+func TestRateLimitDefaults(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+
+	cfg := config.Load()
+	if !cfg.RateLimitEnabled {
+		t.Error("expected RateLimitEnabled=true by default (R-28)")
+	}
+	if cfg.RateLimitRequests != 10 {
+		t.Errorf("expected RateLimitRequests=10, got %d", cfg.RateLimitRequests)
+	}
+	if cfg.RateLimitWindow != time.Minute {
+		t.Errorf("expected RateLimitWindow=1m, got %v", cfg.RateLimitWindow)
+	}
+	if cfg.RateLimitTrustProxy {
+		t.Error("expected RateLimitTrustProxy=false by default")
+	}
+	if cfg.RateLimitReservationRequests != 90 {
+		t.Errorf("expected RateLimitReservationRequests=90, got %d", cfg.RateLimitReservationRequests)
+	}
+	if cfg.RateLimitReservationWindow != time.Minute {
+		t.Errorf("expected RateLimitReservationWindow=1m, got %v", cfg.RateLimitReservationWindow)
+	}
+}
+
+func TestRateLimitOverrides(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+	t.Setenv("RATE_LIMIT_ENABLED", "false")
+	t.Setenv("RATE_LIMIT_REQUESTS", "20")
+	t.Setenv("RATE_LIMIT_WINDOW", "30s")
+	t.Setenv("RATE_LIMIT_TRUST_PROXY", "true")
+	t.Setenv("RATE_LIMIT_RESERVATION_REQUESTS", "150")
+	t.Setenv("RATE_LIMIT_RESERVATION_WINDOW", "2m")
+
+	cfg := config.Load()
+	if cfg.RateLimitEnabled {
+		t.Error("expected RateLimitEnabled=false override")
+	}
+	if cfg.RateLimitRequests != 20 {
+		t.Errorf("expected RateLimitRequests=20, got %d", cfg.RateLimitRequests)
+	}
+	if cfg.RateLimitWindow != 30*time.Second {
+		t.Errorf("expected RateLimitWindow=30s, got %v", cfg.RateLimitWindow)
+	}
+	if !cfg.RateLimitTrustProxy {
+		t.Error("expected RateLimitTrustProxy=true override")
+	}
+	if cfg.RateLimitReservationRequests != 150 {
+		t.Errorf("expected RateLimitReservationRequests=150, got %d", cfg.RateLimitReservationRequests)
+	}
+	if cfg.RateLimitReservationWindow != 2*time.Minute {
+		t.Errorf("expected RateLimitReservationWindow=2m, got %v", cfg.RateLimitReservationWindow)
+	}
+}
+
+func TestRateLimitDisabledSkipsValidation(t *testing.T) {
+	// With rate limiting off, an otherwise-invalid RATE_LIMIT_REQUESTS=0
+	// must not block startup — the validation block is gated behind
+	// RateLimitEnabled.
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+	t.Setenv("RATE_LIMIT_ENABLED", "false")
+	t.Setenv("RATE_LIMIT_REQUESTS", "0")
+	t.Setenv("RATE_LIMIT_RESERVATION_REQUESTS", "0")
+
+	cfg := config.Load()
+	if cfg.RateLimitEnabled {
+		t.Fatal("expected RateLimitEnabled=false")
+	}
+}
+
+func TestRateLimitRequestsZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("RATE_LIMIT_REQUESTS", "0")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
+func TestRateLimitWindowZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("RATE_LIMIT_WINDOW", "0s")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
+func TestRateLimitReservationRequestsZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("RATE_LIMIT_RESERVATION_REQUESTS", "0")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
+func TestRateLimitReservationWindowZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("RATE_LIMIT_RESERVATION_WINDOW", "0s")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
 func assertExitCode(t *testing.T, err error, want int) {
 	t.Helper()
 	if err == nil {

@@ -361,6 +361,14 @@ paths:
           description: Request body too large
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal error
           schema:
@@ -448,6 +456,14 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "413":
           description: Request body too large
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":
@@ -652,6 +668,14 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "409":
           description: Order not refundable
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":
@@ -900,6 +924,14 @@ paths:
           description: Reservation already expired or cancelled
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal error
           schema:
@@ -997,6 +1029,14 @@ paths:
           description: Reservation expired or already cancelled
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal error
           schema:
@@ -1050,6 +1090,14 @@ paths:
           description: Reservation expired or already confirmed
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal error
           schema:
@@ -1090,6 +1138,14 @@ paths:
           description: User not found
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal error
           schema:
@@ -1127,6 +1183,14 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "404":
           description: User not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":
@@ -1182,6 +1246,14 @@ paths:
           description: Request body too large
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal error
           schema:
@@ -1204,6 +1276,14 @@ paths:
             $ref: '#/definitions/http.MeResponse'
         "401":
           description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "500":

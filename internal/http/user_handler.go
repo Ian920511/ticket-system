@@ -71,6 +71,8 @@ type MeResponse struct {
 //	@Security		BearerAuth
 //	@Success		200	{object}	MeResponse
 //	@Failure		401	{object}	ErrorResponse	"Unauthorized"
+//	@Failure		429	{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429	{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/users/me [get]
 func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
@@ -191,6 +193,8 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 //	@Failure		401	{object}	ErrorResponse	"Unauthorized"
 //	@Failure		403	{object}	ErrorResponse	"Forbidden - admin only or self-ban"
 //	@Failure		404	{object}	ErrorResponse	"User not found"
+//	@Failure		429	{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429	{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/users/{id}/ban [post]
 func (h *UserHandler) BanUser(w http.ResponseWriter, r *http.Request) {
@@ -231,6 +235,8 @@ func (h *UserHandler) BanUser(w http.ResponseWriter, r *http.Request) {
 //	@Failure		401	{object}	ErrorResponse	"Unauthorized"
 //	@Failure		403	{object}	ErrorResponse	"Forbidden - admin only"
 //	@Failure		404	{object}	ErrorResponse	"User not found"
+//	@Failure		429	{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429	{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/users/{id}/ban [delete]
 func (h *UserHandler) UnbanUser(w http.ResponseWriter, r *http.Request) {
@@ -278,6 +284,8 @@ type UpdateUserRoleRequest struct {
 //	@Failure		403	{object}	ErrorResponse	"Forbidden - admin only or self-change"
 //	@Failure		404	{object}	ErrorResponse	"User not found"
 //	@Failure		413	{object}	ErrorResponse	"Request body too large"
+//	@Failure		429	{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429	{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/users/{id}/role [post]
 func (h *UserHandler) UpdateUserRole(w http.ResponseWriter, r *http.Request) {

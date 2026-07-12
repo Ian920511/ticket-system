@@ -18,12 +18,14 @@ images:
   - name: ticket-system
     newTag: local
 
-# Optional: easier local troubleshooting. Deliberately NOT setting
-# RATE_LIMIT_ENABLED=true here — keeps the k6 rolling-update smoke test's
-# pass/fail signal unambiguous (a stray 429 would otherwise be easy to
-# confuse with a genuine 5xx during verification).
+# Optional: easier local troubleshooting. Explicit override — base/config.env
+# now defaults RATE_LIMIT_ENABLED=true (R-28, mirroring config.go's default)
+# but dev deliberately turns it back off here to keep the k6 rolling-update
+# smoke test's pass/fail signal unambiguous (a stray 429 would otherwise be
+# easy to confuse with a genuine 5xx during verification).
 configMapGenerator:
   - name: ticket-config
     behavior: merge
     literals:
       - LOG_LEVEL=debug
+      - RATE_LIMIT_ENABLED=false

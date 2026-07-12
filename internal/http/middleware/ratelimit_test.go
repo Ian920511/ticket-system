@@ -1,6 +1,7 @@
 package middleware_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
 
@@ -38,6 +40,31 @@ func newTestRedisLimiter(t *testing.T, limit int, window time.Duration, trustPro
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { rdb.Close() })
 	return middleware.NewRedisRateLimiter(rdb, limit, window, trustProxy), mr
+}
+
+// newUserRequest builds a test request with an AuthenticatedUser for the
+// given userID injected into context, the same way RequireAuth would.
+func newUserRequest(userID uuid.UUID) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/reservations", nil)
+	user := middleware.AuthenticatedUser{ID: userID, Email: "user@example.com", Role: "user"}
+	ctx := context.WithValue(req.Context(), middleware.UserContextKey, user)
+	return req.WithContext(ctx)
+}
+
+// newTestRedisUserLimiter creates a user-keyed RedisRateLimiter backed by an
+// in-process miniredis.
+func newTestRedisUserLimiter(t *testing.T, rdb *redis.Client, bucket string, limit int, window time.Duration) *middleware.RedisRateLimiter {
+	t.Helper()
+	return middleware.NewRedisUserRateLimiter(rdb, bucket, limit, window)
+}
+
+// newTestRedis creates an in-process miniredis client, cleaned up via t.Cleanup.
+func newTestRedis(t *testing.T) *redis.Client {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { rdb.Close() })
+	return rdb
 }
 
 func TestRateLimit_AllowsUnderLimit(t *testing.T) {
@@ -295,5 +322,108 @@ func TestRateLimit_FallbackToMemory_WhenRedisUnavailable(t *testing.T) {
 	handler.ServeHTTP(rr, newRequest("9.9.9.9:1"))
 	if rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("fallback: request %d got %d, want 429", limit+1, rr.Code)
+	}
+}
+
+func TestRateLimit_UserKey_DeniesAtLimit(t *testing.T) {
+	const limit = 3
+	rdb := newTestRedis(t)
+	rl := newTestRedisUserLimiter(t, rdb, "default", limit, time.Minute)
+	handler := rl.Middleware()(rlOKHandler)
+
+	userID := uuid.New()
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newUserRequest(userID))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("request %d (should be allowed): got %d, want 200", i+1, rr.Code)
+		}
+	}
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, newUserRequest(userID))
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("request %d (should be denied): got %d, want 429", limit+1, rr.Code)
+	}
+}
+
+func TestRateLimit_UserKey_IsolatesUsers(t *testing.T) {
+	const limit = 3
+	rdb := newTestRedis(t)
+	rl := newTestRedisUserLimiter(t, rdb, "default", limit, time.Minute)
+	handler := rl.Middleware()(rlOKHandler)
+
+	userA, userB := uuid.New(), uuid.New()
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newUserRequest(userA))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("user-A request %d: got %d, want 200", i+1, rr.Code)
+		}
+	}
+	// user-A is now exhausted; user-B must have its own independent budget.
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, newUserRequest(userB))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("user-B request %d: got %d, want 200", i+1, rr.Code)
+		}
+	}
+}
+
+// TestRateLimit_BucketIsolation proves the bucket namespacing in the Redis
+// key (not just the key-func) is doing real work: two limiter instances for
+// different buckets, keyed by the SAME user ID, must maintain independent
+// counters. Without the "ticket:ratelimit:"+bucket+":" prefix, hitting the
+// "default" bucket's limit would also silently exhaust the "reservation"
+// bucket's budget for that user.
+func TestRateLimit_BucketIsolation(t *testing.T) {
+	const limit = 3
+	rdb := newTestRedis(t)
+	rlDefault := newTestRedisUserLimiter(t, rdb, "default", limit, time.Minute)
+	rlReservation := newTestRedisUserLimiter(t, rdb, "reservation", limit, time.Minute)
+	handlerDefault := rlDefault.Middleware()(rlOKHandler)
+	handlerReservation := rlReservation.Middleware()(rlOKHandler)
+
+	userID := uuid.New()
+
+	// Exhaust the "default" bucket for this user.
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handlerDefault.ServeHTTP(rr, newUserRequest(userID))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("default bucket request %d: got %d, want 200", i+1, rr.Code)
+		}
+	}
+	rr := httptest.NewRecorder()
+	handlerDefault.ServeHTTP(rr, newUserRequest(userID))
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("default bucket should now be exhausted: got %d, want 429", rr.Code)
+	}
+
+	// The same user against the "reservation" bucket must be unaffected.
+	for i := 0; i < limit; i++ {
+		rr := httptest.NewRecorder()
+		handlerReservation.ServeHTTP(rr, newUserRequest(userID))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("reservation bucket request %d: got %d, want 200 (bucket namespacing broken)", i+1, rr.Code)
+		}
+	}
+}
+
+// TestRateLimit_UserKey_MissingContextDoesNotPanic covers the defensive
+// empty-string fallback in userKeyFunc. Unreachable in production (this
+// bucket is only ever wired onto routes mounted after RequireAuth), but
+// cheap to confirm it degrades rather than panicking.
+func TestRateLimit_UserKey_MissingContextDoesNotPanic(t *testing.T) {
+	const limit = 1
+	rdb := newTestRedis(t)
+	rl := newTestRedisUserLimiter(t, rdb, "default", limit, time.Minute)
+	handler := rl.Middleware()(rlOKHandler)
+
+	req := httptest.NewRequest(http.MethodPost, "/reservations", nil) // no AuthenticatedUser in context
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("got %d, want 200", rr.Code)
 	}
 }

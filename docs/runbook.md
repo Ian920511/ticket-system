@@ -188,12 +188,19 @@ openssl rand -hex 32
 
 ### Rate Limiting
 
+Three buckets (R-28): `auth` (per-IP, pre-login routes), `default` (per-user,
+general authenticated write routes), `reservation` (per-user, `POST
+/reservations` only — see README.md's Rate Limiting section for the full
+route breakdown).
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RATE_LIMIT_ENABLED` | `false` | Enable per-IP rate limiting |
-| `RATE_LIMIT_REQUESTS` | `10` | Requests per window |
-| `RATE_LIMIT_WINDOW` | `1m` | Window duration |
-| `RATE_LIMIT_TRUST_PROXY` | `false` | Use X-Forwarded-For for IP |
+| `RATE_LIMIT_ENABLED` | `true` | Enable rate limiting |
+| `RATE_LIMIT_REQUESTS` | `10` | Requests per window, `auth`/`default` buckets |
+| `RATE_LIMIT_WINDOW` | `1m` | Window duration, `auth`/`default` buckets |
+| `RATE_LIMIT_TRUST_PROXY` | `false` | Use X-Forwarded-For for IP (`auth` bucket only) |
+| `RATE_LIMIT_RESERVATION_REQUESTS` | `90` | Requests per window, `reservation` bucket |
+| `RATE_LIMIT_RESERVATION_WINDOW` | `1m` | Window duration, `reservation` bucket |
 
 ---
 
@@ -726,7 +733,7 @@ GitHub Actions runs on every push/PR:
 1. Check `queue_depth` — if depth is persistently high, the system is receiving more requests than it can process
 2. Increase `QUEUE_ADMISSION_WINDOW` to admit more tokens concurrently (trade-off: more concurrent load on the DB hot row)
 3. Increase `REQUEST_TIMEOUT` to allow longer waits (trade-off: slower failures; also raises how long a saturated request can hold a DB transaction before being cancelled — see R-27 note in roadmap)
-4. Reduce incoming traffic via rate limiting (`RATE_LIMIT_ENABLED=true`)
+4. Rate limiting is on by default (R-28) — tighten it further if traffic is the driver: lower `RATE_LIMIT_RESERVATION_REQUESTS` (the `POST /reservations` bucket) or `RATE_LIMIT_REQUESTS` (everything else)
 5. Scale horizontally (multi-instance safe since Decision 26) or vertically (faster DB queries reduce time per token)
 
 ---

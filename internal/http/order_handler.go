@@ -121,6 +121,8 @@ func (h *OrderHandler) GetOrders(w http.ResponseWriter, r *http.Request) {
 //	@Failure		404	{object}	ErrorResponse	"Order not found"
 //	@Failure		408	{object}	ErrorResponse	"Request timed out"
 //	@Failure		409	{object}	ErrorResponse	"Order not refundable"
+//	@Failure		429	{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429	{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Failure		502	{object}	ErrorResponse	"Payment provider unavailable"
 //	@Router			/orders/{id}/refund [post]

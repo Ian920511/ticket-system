@@ -233,17 +233,30 @@ func main() {
 	orderHandler := httpHandler.NewOrderHandler(orderRepo, orderService, cfg.RequestTimeout, logger)
 	paymentHandler := httpHandler.NewPaymentHandler(paymentProvider, paymentRepo, "mock", logger)
 
-	// --- Rate limiter (applied per-route to /login and /register) ---
-	var rlMiddleware func(http.Handler) http.Handler
+	// --- Rate limiters (R-28) ---
+	// Three buckets, each with its own Redis key namespace: "auth" (per-IP,
+	// pre-login routes), "default" (per-user, the general authenticated
+	// write bucket), and "reservation" (per-user, POST /reservations only —
+	// sized more generously than "default" because it's the only route that
+	// interacts with the admission queue, and the server's own
+	// Retry-After: 1 guidance on 429/408 implies a materially higher
+	// legitimate retry rate than other routes; see roadmap.md R-28). When
+	// disabled, all three stay no-ops so every route below can use the same
+	// unconditional r.With(...) call.
+	noopMiddleware := func(next http.Handler) http.Handler { return next }
+	authRateLimiter := noopMiddleware
+	defaultRateLimiter := noopMiddleware
+	reservationRateLimiter := noopMiddleware
 	if cfg.RateLimitEnabled {
-		rateLimiter := appmiddleware.NewRedisRateLimiter(
-			rdb,
-			cfg.RateLimitRequests,
-			cfg.RateLimitWindow,
-			cfg.RateLimitTrustProxy,
-		)
-		rlMiddleware = rateLimiter.Middleware()
-		rateLimiter.StartCleanup(ctx, 5*time.Minute)
+		auth := appmiddleware.NewRedisRateLimiter(rdb, cfg.RateLimitRequests, cfg.RateLimitWindow, cfg.RateLimitTrustProxy)
+		def := appmiddleware.NewRedisUserRateLimiter(rdb, "default", cfg.RateLimitRequests, cfg.RateLimitWindow)
+		res := appmiddleware.NewRedisUserRateLimiter(rdb, "reservation", cfg.RateLimitReservationRequests, cfg.RateLimitReservationWindow)
+		auth.StartCleanup(ctx, 5*time.Minute)
+		def.StartCleanup(ctx, 5*time.Minute)
+		res.StartCleanup(ctx, 5*time.Minute)
+		authRateLimiter = auth.Middleware()
+		defaultRateLimiter = def.Middleware()
+		reservationRateLimiter = res.Middleware()
 	}
 
 	// --- Auth state cache (RequireActive + RequireAdmin share one cache) ---
@@ -281,18 +294,14 @@ func main() {
 	// --- Versioned API ---
 	r.Route("/v1", func(r chi.Router) {
 		// Public routes
-		if rlMiddleware != nil {
-			r.With(rlMiddleware).Post("/register", authHandler.Register)
-			r.With(rlMiddleware).Post("/login", authHandler.Login)
-			r.With(rlMiddleware).Post("/refresh", authHandler.Refresh)
-		} else {
-			r.Post("/register", authHandler.Register)
-			r.Post("/login", authHandler.Login)
-			r.Post("/refresh", authHandler.Refresh)
-		}
-		// Logout needs no rate limit of its own: it only ever revokes the
-		// single token presented, the same "no amplification" shape as the
-		// authenticated write routes below.
+		r.With(authRateLimiter).Post("/register", authHandler.Register)
+		r.With(authRateLimiter).Post("/login", authHandler.Login)
+		r.With(authRateLimiter).Post("/refresh", authHandler.Refresh)
+		// Logout needs no rate limit of its own: it identifies the caller by
+		// the refresh token in the body (RequireAuth never runs for this
+		// route, so there's no user_id to key by anyway) and only ever
+		// revokes the single token presented — the same "no amplification"
+		// shape as the authenticated write routes below.
 		r.Post("/logout", authHandler.Logout)
 		r.Get("/activities", activityHandler.ListActivities)
 		r.Get("/activities/{id}", activityHandler.GetActivity)
@@ -304,19 +313,14 @@ func main() {
 		r.Group(func(r chi.Router) {
 			r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
 			r.Use(appmiddleware.RequireActive(authStateCache))
-			if rlMiddleware != nil {
-				r.With(rlMiddleware).Post("/reservations", reservationHandler.CreateReservation)
-				r.With(rlMiddleware).Get("/users/me", userHandler.GetMe)
-			} else {
-				r.Post("/reservations", reservationHandler.CreateReservation)
-				r.Get("/users/me", userHandler.GetMe)
-			}
-			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
-			r.Post("/reservations/{id}/checkout", reservationHandler.Checkout)
+			r.With(reservationRateLimiter).Post("/reservations", reservationHandler.CreateReservation)
+			r.With(defaultRateLimiter).Get("/users/me", userHandler.GetMe)
+			r.With(defaultRateLimiter).Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
+			r.With(defaultRateLimiter).Post("/reservations/{id}/checkout", reservationHandler.Checkout)
 			r.Get("/reservations/{id}", reservationHandler.GetReservation)
-			r.Delete("/reservations/{id}", reservationHandler.CancelReservation)
+			r.With(defaultRateLimiter).Delete("/reservations/{id}", reservationHandler.CancelReservation)
 			r.Get("/orders", orderHandler.GetOrders)
-			r.Post("/orders/{id}/refund", orderHandler.Refund)
+			r.With(defaultRateLimiter).Post("/orders/{id}/refund", orderHandler.Refund)
 		})
 
 		// Admin-only routes
@@ -324,12 +328,12 @@ func main() {
 			r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
 			r.Use(appmiddleware.RequireActive(authStateCache))
 			r.Use(appmiddleware.RequireAdmin(authStateCache))
-			r.Post("/activities", activityHandler.CreateActivity)
-			r.Put("/activities/{id}", activityHandler.UpdateActivity)
-			r.Post("/users/{id}/role", userHandler.UpdateUserRole)
+			r.With(defaultRateLimiter).Post("/activities", activityHandler.CreateActivity)
+			r.With(defaultRateLimiter).Put("/activities/{id}", activityHandler.UpdateActivity)
+			r.With(defaultRateLimiter).Post("/users/{id}/role", userHandler.UpdateUserRole)
 			r.Get("/admin/users", userHandler.ListUsers)
-			r.Post("/users/{id}/ban", userHandler.BanUser)
-			r.Delete("/users/{id}/ban", userHandler.UnbanUser)
+			r.With(defaultRateLimiter).Post("/users/{id}/ban", userHandler.BanUser)
+			r.With(defaultRateLimiter).Delete("/users/{id}/ban", userHandler.UnbanUser)
 		})
 	})
 

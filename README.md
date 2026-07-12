@@ -602,14 +602,20 @@ queue-side timeout. See `docs/experiments.md` for measurements.
 
 ### Rate Limiting
 
-Applied per IP to `POST /v1/register`, `POST /v1/login`, `POST /v1/reservations`, and `GET /v1/users/me`. Backed by Redis with Lua-script atomicity.
+Three independent Redis-backed (Lua-script atomic) fixed-window buckets, each with its own key namespace:
+
+- **`auth`** (per-IP): `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh`.
+- **`default`** (per authenticated user ID): `GET /v1/users/me`, `POST /v1/reservations/{id}/confirm`, `POST /v1/reservations/{id}/checkout`, `DELETE /v1/reservations/{id}`, `POST /v1/orders/{id}/refund`, and the admin-only write routes (`POST /v1/activities`, `PUT /v1/activities/{id}`, `POST /v1/users/{id}/role`, `POST`/`DELETE /v1/users/{id}/ban`).
+- **`reservation`** (per authenticated user ID): `POST /v1/reservations` only — sized more generously than `default` since it's the only route that interacts with the admission queue, and a saturated sale legitimately drives a higher per-user retry rate (see `docs/roadmap.md` R-28).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RATE_LIMIT_ENABLED` | `false` | Enable rate limiting (note: `docker-compose.yml` sets this to `true`) |
-| `RATE_LIMIT_REQUESTS` | `10` | Requests allowed per window |
-| `RATE_LIMIT_WINDOW` | `1m` | Fixed window duration |
-| `RATE_LIMIT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers |
+| `RATE_LIMIT_ENABLED` | `true` | Enable rate limiting |
+| `RATE_LIMIT_REQUESTS` | `10` | Requests allowed per window, `auth`/`default` buckets |
+| `RATE_LIMIT_WINDOW` | `1m` | Fixed window duration, `auth`/`default` buckets |
+| `RATE_LIMIT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers (`auth` bucket only — user-keyed buckets can't be IP-spoofed) |
+| `RATE_LIMIT_RESERVATION_REQUESTS` | `90` | Requests allowed per window, `reservation` bucket |
+| `RATE_LIMIT_RESERVATION_WINDOW` | `1m` | Fixed window duration, `reservation` bucket |
 
 ### Auth (JWT)
 

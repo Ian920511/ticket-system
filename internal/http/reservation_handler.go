@@ -183,6 +183,8 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 //	@Failure		404	{object}	ErrorResponse	"Reservation not found"
 //	@Failure		408	{object}	ErrorResponse	"Request timed out"
 //	@Failure		410	{object}	ErrorResponse	"Reservation expired or already confirmed"
+//	@Failure		429	{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429	{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/reservations/{id}/confirm [post]
 func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.Request) {
@@ -273,6 +275,8 @@ type CheckoutResponse struct {
 //	@Failure		408	{object}	ErrorResponse	"Request timed out"
 //	@Failure		409	{object}	ErrorResponse	"Reservation already confirmed"
 //	@Failure		410	{object}	ErrorResponse	"Reservation expired or already cancelled"
+//	@Failure		429	{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429	{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Failure		502	{object}	ErrorResponse	"Payment provider unavailable"
 //	@Router			/reservations/{id}/checkout [post]
@@ -446,6 +450,8 @@ func (h *ReservationHandler) GetReservation(w http.ResponseWriter, r *http.Reque
 //	@Failure		404	{object}	ErrorResponse	"Reservation not found"
 //	@Failure		409	{object}	ErrorResponse	"Reservation already confirmed"
 //	@Failure		410	{object}	ErrorResponse	"Reservation already expired or cancelled"
+//	@Failure		429	{object}	ErrorResponse	"Rate limit exceeded"
+//	@Header			429	{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/reservations/{id} [delete]
 func (h *ReservationHandler) CancelReservation(w http.ResponseWriter, r *http.Request) {
