@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
@@ -154,14 +155,14 @@ func (r *PaymentRepo) RecordWebhookEvent(ctx context.Context, event WebhookEvent
 // why a post-confirm loss of the orders guard must roll back the whole
 // transaction instead of silently no-op'ing like the failed/refunded branch.
 func recordSucceededPayment(ctx context.Context, tx *sql.Tx, span trace.Span, orderID int64) (recorded bool, transitioned bool, err error) {
-	var activityID int64
+	var activityID, tierID, quantity int64
 	err = tx.QueryRowContext(ctx, `
 		UPDATE reservations
 		SET status = 'confirmed'
 		WHERE id = (SELECT reservation_id FROM orders WHERE id = $1 AND status = 'pending_payment')
 		  AND status = 'active'
-		RETURNING activity_id
-	`, orderID).Scan(&activityID)
+		RETURNING activity_id, tier_id, quantity
+	`, orderID).Scan(&activityID, &tierID, &quantity)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// Lost the race, or the order already left pending_payment: the
@@ -183,7 +184,7 @@ func recordSucceededPayment(ctx context.Context, tx *sql.Tx, span trace.Span, or
 		return true, false, err
 	}
 
-	if err := confirmTicketStock(ctx, tx, activityID); err != nil {
+	if err := confirmTicketStock(ctx, tx, activityID, tierID, quantity); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return true, false, err
@@ -227,14 +228,15 @@ func recordSucceededPayment(ctx context.Context, tx *sql.Tx, span trace.Span, or
 // the same reason (see Decision 24), and a post-cancel loss of the orders
 // guard rolls back the whole transaction rather than silently no-op'ing.
 func recordRefundedPayment(ctx context.Context, tx *sql.Tx, span trace.Span, orderID int64) (recorded bool, transitioned bool, err error) {
-	var activityID int64
+	var activityID, tierID, quantity int64
+	var userID uuid.UUID
 	err = tx.QueryRowContext(ctx, `
 		UPDATE reservations
 		SET status = 'cancelled'
 		WHERE id = (SELECT reservation_id FROM orders WHERE id = $1 AND status = 'paid')
 		  AND status = 'confirmed'
-		RETURNING activity_id
-	`, orderID).Scan(&activityID)
+		RETURNING activity_id, tier_id, user_id, quantity
+	`, orderID).Scan(&activityID, &tierID, &userID, &quantity)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// The order already left 'paid' (an earlier refund event already
@@ -252,7 +254,20 @@ func recordRefundedPayment(ctx context.Context, tx *sql.Tx, span trace.Span, ord
 		return true, false, err
 	}
 
-	if err := releaseConfirmedTicketStock(ctx, tx, activityID); err != nil {
+	if err := releaseConfirmedTicketStock(ctx, tx, activityID, tierID, quantity); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return true, false, err
+	}
+
+	// Release the per-user purchase-limit counter (harmless no-op if this
+	// activity has no configured limit — see ReservationRepo.CreateReservation;
+	// a zero-row result here is the expected common case, not an error).
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE user_activity_ticket_counts
+		SET reserved_quantity = reserved_quantity - $3
+		WHERE user_id = $1 AND activity_id = $2 AND reserved_quantity >= $3
+	`, userID, activityID, quantity); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return true, false, err

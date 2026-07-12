@@ -20,19 +20,19 @@ func newOrderRepo() *repository.OrderRepo {
 // assertions are deterministic. Returns the reservation ID.
 func insertOrder(t *testing.T, userID uuid.UUID, createdAt time.Time) uuid.UUID {
 	t.Helper()
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	resID := uuid.New()
 	if _, err := testDB.Exec(
-		`INSERT INTO reservations (id, user_id, activity_id, status, expires_at)
-		 VALUES ($1, $2, $3, 'confirmed', now() + interval '1 hour')`,
-		resID, userID, activityID,
+		`INSERT INTO reservations (id, user_id, activity_id, tier_id, status, expires_at)
+		 VALUES ($1, $2, $3, $4, 'confirmed', now() + interval '1 hour')`,
+		resID, userID, activityID, activityIDTier,
 	); err != nil {
 		t.Fatalf("insertOrder reservation: %v", err)
 	}
 	if _, err := testDB.Exec(
-		`INSERT INTO orders (user_id, activity_id, status, reservation_id, created_at)
-		 VALUES ($1, $2, 'created', $3, $4)`,
-		userID, activityID, resID, createdAt,
+		`INSERT INTO orders (user_id, activity_id, tier_id, status, reservation_id, created_at)
+		 VALUES ($1, $2, $3, 'created', $4, $5)`,
+		userID, activityID, activityIDTier, resID, createdAt,
 	); err != nil {
 		t.Fatalf("insertOrder order: %v", err)
 	}
@@ -240,13 +240,13 @@ func TestGetOrders_UserIsolation(t *testing.T) {
 func TestGetOrders_ViaConfirmFlow(t *testing.T) {
 	truncateAll(t)
 	userID := insertUser(t)
-	activityID := insertActivity(t, 5)
-	if _, err := testDB.Exec(`UPDATE activities SET price_cents = 250000, currency = 'TWD' WHERE id = $1`, activityID); err != nil {
+	activityID, activityIDTier := insertActivity(t, 5)
+	if _, err := testDB.Exec(`UPDATE ticket_tiers SET price_cents = 250000, currency = 'TWD' WHERE id = $1`, activityIDTier); err != nil {
 		t.Fatalf("set price: %v", err)
 	}
 
 	ctx := context.Background()
-	resID, err := newRepo().CreateReservation(ctx, activityID, userID, time.Minute)
+	resID, err := newRepo().CreateReservation(ctx, activityID, activityIDTier, userID, time.Minute, 2)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -267,8 +267,14 @@ func TestGetOrders_ViaConfirmFlow(t *testing.T) {
 	if orders[0].ActivityID != activityID {
 		t.Errorf("expected activity %d, got %d", activityID, orders[0].ActivityID)
 	}
-	if orders[0].AmountCents != 250000 {
-		t.Errorf("expected amount_cents 250000, got %d", orders[0].AmountCents)
+	// quantity=2, so amount_cents must be the unit price (250000) times 2 —
+	// this is the only test proving Order.Quantity round-trips through
+	// GetOrders' SELECT/Scan, not just the repo-internal SQL.
+	if orders[0].Quantity != 2 {
+		t.Errorf("expected quantity 2, got %d", orders[0].Quantity)
+	}
+	if orders[0].AmountCents != 500000 {
+		t.Errorf("expected amount_cents 500000 (250000*2), got %d", orders[0].AmountCents)
 	}
 	if orders[0].Currency != "TWD" {
 		t.Errorf("expected currency TWD, got %q", orders[0].Currency)

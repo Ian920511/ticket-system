@@ -200,6 +200,8 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 			r.Use(appmiddleware.RequireActive(userRepo))
 			r.Use(appmiddleware.RequireAdmin(userRepo))
 			r.Post("/activities", activityHandler.CreateActivity)
+			r.Post("/activities/{id}/tiers", activityHandler.CreateTier)
+			r.Put("/activities/{id}/tiers/{tierId}", activityHandler.UpdateTier)
 			r.Get("/admin/users", userHandler.ListUsers)
 			r.Post("/users/{id}/ban", userHandler.BanUser)
 			r.Delete("/users/{id}/ban", userHandler.UnbanUser)
@@ -326,29 +328,71 @@ func (s *testServer) mustLoginFull(t *testing.T, email, password string) (access
 	return result.AccessToken, result.RefreshToken
 }
 
-// mustCreateActivity creates an activity as admin and returns its ID.
-func (s *testServer) mustCreateActivity(t *testing.T, name string, totalTickets int, adminToken string) int64 {
+// mustCreateActivity creates an activity (with a single default-priced tier)
+// as admin and returns its activity ID and that first tier's ID.
+func (s *testServer) mustCreateActivity(t *testing.T, name string, totalTickets int, adminToken string) (int64, int64) {
 	t.Helper()
-	body := fmt.Sprintf(`{"name":%q,"total_tickets":%d}`, name, totalTickets)
+	return s.mustCreateActivityWithPrice(t, name, totalTickets, 0, "TWD", adminToken)
+}
+
+// mustCreateActivityWithPrice is mustCreateActivity generalized to a
+// caller-chosen tier price, kept separate so mustCreateActivity's existing
+// callers stay untouched.
+func (s *testServer) mustCreateActivityWithPrice(t *testing.T, name string, totalTickets int, priceCents int64, currency string, adminToken string) (int64, int64) {
+	t.Helper()
+	body := fmt.Sprintf(`{"name":%q,"tier":{"name":"General","total_tickets":%d,"price_cents":%d,"currency":%q}}`, name, totalTickets, priceCents, currency)
 	resp := s.post(t, "/v1/activities", body, adminToken)
 	if resp.StatusCode != http.StatusCreated {
 		resp.Body.Close()
 		t.Fatalf("create activity: expected 201, got %d", resp.StatusCode)
 	}
 	var result struct {
-		ID int64 `json:"id"`
+		ID    int64 `json:"id"`
+		Tiers []struct {
+			ID int64 `json:"id"`
+		} `json:"tiers"`
 	}
 	decodeBody(t, resp, &result)
 	if result.ID == 0 {
 		t.Fatalf("create activity: got zero id")
 	}
+	if len(result.Tiers) != 1 || result.Tiers[0].ID == 0 {
+		t.Fatalf("create activity: expected exactly 1 tier with non-zero id, got %+v", result.Tiers)
+	}
+	return result.ID, result.Tiers[0].ID
+}
+
+// mustCreateTier adds a second tier to an existing activity and returns its ID.
+func (s *testServer) mustCreateTier(t *testing.T, activityID int64, name string, totalTickets int, priceCents int64, currency string, adminToken string) int64 {
+	t.Helper()
+	body := fmt.Sprintf(`{"name":%q,"total_tickets":%d,"price_cents":%d,"currency":%q}`, name, totalTickets, priceCents, currency)
+	resp := s.post(t, fmt.Sprintf("/v1/activities/%d/tiers", activityID), body, adminToken)
+	if resp.StatusCode != http.StatusCreated {
+		resp.Body.Close()
+		t.Fatalf("create tier: expected 201, got %d", resp.StatusCode)
+	}
+	var result struct {
+		ID int64 `json:"id"`
+	}
+	decodeBody(t, resp, &result)
+	if result.ID == 0 {
+		t.Fatalf("create tier: got zero id")
+	}
 	return result.ID
 }
 
 // mustCreateReservation creates a reservation and returns its UUID string.
-func (s *testServer) mustCreateReservation(t *testing.T, activityID int64, token string) string {
+func (s *testServer) mustCreateReservation(t *testing.T, activityID, tierID int64, token string) string {
 	t.Helper()
-	body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
+	return s.mustCreateReservationWithQuantity(t, activityID, tierID, 1, token)
+}
+
+// mustCreateReservationWithQuantity is mustCreateReservation generalized to a
+// caller-chosen quantity, kept separate so mustCreateReservation's existing
+// callers stay untouched.
+func (s *testServer) mustCreateReservationWithQuantity(t *testing.T, activityID, tierID, quantity int64, token string) string {
+	t.Helper()
+	body := fmt.Sprintf(`{"activity_id":%d,"tier_id":%d,"quantity":%d}`, activityID, tierID, quantity)
 	resp := s.post(t, "/v1/reservations", body, token)
 	if resp.StatusCode != http.StatusCreated {
 		resp.Body.Close()
@@ -397,12 +441,12 @@ func TestE2E_HappyPath(t *testing.T) {
 	srv := setupServer(t, 30*time.Second)
 
 	adminToken := srv.seedAdmin(t)
-	activityID := srv.mustCreateActivity(t, "Concert Night", 10, adminToken)
+	activityID, tierID := srv.mustCreateActivity(t, "Concert Night", 10, adminToken)
 
 	srv.mustRegister(t, "user@e2e.test", "userpass123")
 	userToken := srv.mustLogin(t, "user@e2e.test", "userpass123")
 
-	reservationID := srv.mustCreateReservation(t, activityID, userToken)
+	reservationID := srv.mustCreateReservation(t, activityID, tierID, userToken)
 
 	confirmResp := srv.post(t, "/v1/reservations/"+reservationID+"/confirm", "", userToken)
 	defer confirmResp.Body.Close()
@@ -436,12 +480,12 @@ func TestE2E_CheckoutHappyPath(t *testing.T) {
 	srv := setupServer(t, 30*time.Second)
 
 	adminToken := srv.seedAdmin(t)
-	activityID := srv.mustCreateActivity(t, "Priced Concert", 10, adminToken)
+	activityID, tierID := srv.mustCreateActivity(t, "Priced Concert", 10, adminToken)
 
 	srv.mustRegister(t, "checkout-user@e2e.test", "userpass123")
 	userToken := srv.mustLogin(t, "checkout-user@e2e.test", "userpass123")
 
-	reservationID := srv.mustCreateReservation(t, activityID, userToken)
+	reservationID := srv.mustCreateReservation(t, activityID, tierID, userToken)
 
 	checkoutResp := srv.post(t, "/v1/reservations/"+reservationID+"/checkout", "", userToken)
 	if checkoutResp.StatusCode != http.StatusCreated {
@@ -493,12 +537,12 @@ func TestE2E_PaymentWebhookMarksOrderPaid(t *testing.T) {
 	srv := setupServer(t, 30*time.Second)
 
 	adminToken := srv.seedAdmin(t)
-	activityID := srv.mustCreateActivity(t, "Webhook Concert", 10, adminToken)
+	activityID, tierID := srv.mustCreateActivity(t, "Webhook Concert", 10, adminToken)
 
 	srv.mustRegister(t, "webhook-user@e2e.test", "userpass123")
 	userToken := srv.mustLogin(t, "webhook-user@e2e.test", "userpass123")
 
-	reservationID := srv.mustCreateReservation(t, activityID, userToken)
+	reservationID := srv.mustCreateReservation(t, activityID, tierID, userToken)
 
 	checkoutResp := srv.post(t, "/v1/reservations/"+reservationID+"/checkout", "", userToken)
 	if checkoutResp.StatusCode != http.StatusCreated {
@@ -566,6 +610,123 @@ func TestE2E_PaymentWebhookMarksOrderPaid(t *testing.T) {
 	}
 }
 
+// TestE2E_QuantityGreaterThanOne_FullLifecycle exercises a reservation for
+// quantity > 1 tickets end to end: create → checkout → payment succeeded
+// webhook, asserting both the HTTP responses (CheckoutResponse and
+// GET /orders) and ticket_stock directly agree that quantity multiplies
+// through consistently, then a second user racing for more tickets than
+// remain gets a clean 409.
+func TestE2E_QuantityGreaterThanOne_FullLifecycle(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	adminToken := srv.seedAdmin(t)
+	activityID, tierID := srv.mustCreateActivityWithPrice(t, "Bulk Concert", 5, 1000, "TWD", adminToken)
+
+	srv.mustRegister(t, "bulk-user@e2e.test", "userpass123")
+	userToken := srv.mustLogin(t, "bulk-user@e2e.test", "userpass123")
+
+	reservationID := srv.mustCreateReservationWithQuantity(t, activityID, tierID, 3, userToken)
+
+	checkoutResp := srv.post(t, "/v1/reservations/"+reservationID+"/checkout", "", userToken)
+	if checkoutResp.StatusCode != http.StatusCreated {
+		checkoutResp.Body.Close()
+		t.Fatalf("checkout: expected 201, got %d", checkoutResp.StatusCode)
+	}
+	var checkout struct {
+		OrderID     int64 `json:"order_id"`
+		AmountCents int64 `json:"amount_cents"`
+		Quantity    int64 `json:"quantity"`
+	}
+	decodeBody(t, checkoutResp, &checkout)
+	if checkout.Quantity != 3 {
+		t.Errorf("checkout response: expected quantity=3, got %d", checkout.Quantity)
+	}
+	if checkout.AmountCents != 3000 {
+		t.Errorf("checkout response: expected amount_cents=3000 (1000*3), got %d", checkout.AmountCents)
+	}
+
+	mac := hmac.New(sha256.New, []byte(e2ePaymentWebhookSecret))
+	payload := []byte(fmt.Sprintf(
+		`{"id":"evt_qty_e2e_1","type":"payment_intent.succeeded","payment_id":"pi_qty_e2e_1","order_id":%d,"amount_cents":%d}`,
+		checkout.OrderID, checkout.AmountCents,
+	))
+	mac.Write(payload)
+	signature := hex.EncodeToString(mac.Sum(nil))
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/payments/webhook", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("new webhook request: %v", err)
+	}
+	req.Header.Set("X-Webhook-Signature", signature)
+	webhookResp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST webhook: %v", err)
+	}
+	defer webhookResp.Body.Close()
+	if webhookResp.StatusCode != http.StatusOK {
+		t.Fatalf("webhook: expected 200, got %d", webhookResp.StatusCode)
+	}
+
+	// HTTP response: GET /orders must show the same quantity/amount snapshot.
+	ordersResp := srv.get(t, "/v1/orders", userToken)
+	if ordersResp.StatusCode != http.StatusOK {
+		ordersResp.Body.Close()
+		t.Fatalf("get orders: expected 200, got %d", ordersResp.StatusCode)
+	}
+	var ordersResult struct {
+		Orders []struct {
+			ID          int64  `json:"id"`
+			Status      string `json:"status"`
+			AmountCents int64  `json:"amount_cents"`
+			Quantity    int64  `json:"quantity"`
+		} `json:"orders"`
+	}
+	decodeBody(t, ordersResp, &ordersResult)
+	if len(ordersResult.Orders) != 1 {
+		t.Fatalf("expected exactly 1 order, got %d", len(ordersResult.Orders))
+	}
+	if ordersResult.Orders[0].Status != "paid" {
+		t.Errorf("expected order status paid, got %q", ordersResult.Orders[0].Status)
+	}
+	if ordersResult.Orders[0].Quantity != 3 {
+		t.Errorf("GET /orders: expected quantity=3, got %d", ordersResult.Orders[0].Quantity)
+	}
+	if ordersResult.Orders[0].AmountCents != 3000 {
+		t.Errorf("GET /orders: expected amount_cents=3000, got %d", ordersResult.Orders[0].AmountCents)
+	}
+
+	// Direct SQL: ticket_stock must reflect exactly 3 confirmed, 0 active.
+	var confirmedQty, activeRes int
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID,
+	).Scan(&confirmedQty, &activeRes); err != nil {
+		t.Fatalf("query ticket_stock: %v", err)
+	}
+	if confirmedQty != 3 || activeRes != 0 {
+		t.Errorf("expected confirmed_quantity=3 active_reservations=0, got %d/%d", confirmedQty, activeRes)
+	}
+
+	// Only 2 of the original 5 tickets remain; a second user racing for 3 more
+	// must be cleanly rejected, not partially fulfilled.
+	srv.mustRegister(t, "bulk-user-2@e2e.test", "userpass123")
+	secondToken := srv.mustLogin(t, "bulk-user-2@e2e.test", "userpass123")
+	secondResp := srv.post(t, "/v1/reservations", fmt.Sprintf(`{"activity_id":%d,"tier_id":%d,"quantity":3}`, activityID, tierID), secondToken)
+	defer secondResp.Body.Close()
+	if secondResp.StatusCode != http.StatusConflict {
+		t.Errorf("second user over-request: expected 409, got %d", secondResp.StatusCode)
+	}
+
+	var confirmedQtyAfter, activeResAfter int
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID,
+	).Scan(&confirmedQtyAfter, &activeResAfter); err != nil {
+		t.Fatalf("query ticket_stock after rejected over-request: %v", err)
+	}
+	if confirmedQtyAfter != 3 || activeResAfter != 0 {
+		t.Errorf("rejected over-request must not touch stock: expected confirmed_quantity=3 active_reservations=0, got %d/%d", confirmedQtyAfter, activeResAfter)
+	}
+}
+
 // TestE2E_RefundHappyPath exercises the full refund flow: checkout → payment
 // succeeded webhook → POST /orders/{id}/refund → refund webhook, end to end
 // over HTTP. Asserts the released stock is actually grabbable by another
@@ -577,12 +738,12 @@ func TestE2E_RefundHappyPath(t *testing.T) {
 	adminToken := srv.seedAdmin(t)
 	// total_tickets=1 deliberately: proves the refund releases the specific
 	// slot it consumed, not that there happened to be spare capacity.
-	activityID := srv.mustCreateActivity(t, "Refund Concert", 1, adminToken)
+	activityID, tierID := srv.mustCreateActivity(t, "Refund Concert", 1, adminToken)
 
 	srv.mustRegister(t, "refund-user@e2e.test", "userpass123")
 	userToken := srv.mustLogin(t, "refund-user@e2e.test", "userpass123")
 
-	reservationID := srv.mustCreateReservation(t, activityID, userToken)
+	reservationID := srv.mustCreateReservation(t, activityID, tierID, userToken)
 
 	checkoutResp := srv.post(t, "/v1/reservations/"+reservationID+"/checkout", "", userToken)
 	if checkoutResp.StatusCode != http.StatusCreated {
@@ -676,7 +837,7 @@ func TestE2E_RefundHappyPath(t *testing.T) {
 	// R-13 acceptance criterion: the freed slot must be grabbable by another user.
 	srv.mustRegister(t, "second-user@e2e.test", "userpass123")
 	secondToken := srv.mustLogin(t, "second-user@e2e.test", "userpass123")
-	secondReserveResp := srv.post(t, "/v1/reservations", fmt.Sprintf(`{"activity_id":%d}`, activityID), secondToken)
+	secondReserveResp := srv.post(t, "/v1/reservations", fmt.Sprintf(`{"activity_id":%d,"tier_id":%d,"quantity":1}`, activityID, tierID), secondToken)
 	defer secondReserveResp.Body.Close()
 	if secondReserveResp.StatusCode != http.StatusCreated {
 		t.Errorf("second user reservation after refund: expected 201, got %d", secondReserveResp.StatusCode)
@@ -706,7 +867,7 @@ func TestE2E_SoldOut(t *testing.T) {
 	srv := setupServer(t, 30*time.Second)
 
 	adminToken := srv.seedAdmin(t)
-	activityID := srv.mustCreateActivity(t, "Sold-Out Show", 1, adminToken)
+	activityID, tierID := srv.mustCreateActivity(t, "Sold-Out Show", 1, adminToken)
 
 	srv.mustRegister(t, "user1@e2e.test", "userpass123")
 	token1 := srv.mustLogin(t, "user1@e2e.test", "userpass123")
@@ -724,7 +885,7 @@ func TestE2E_SoldOut(t *testing.T) {
 
 	reserve := func(idx int, token string) {
 		defer wg.Done()
-		body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
+		body := fmt.Sprintf(`{"activity_id":%d,"tier_id":%d,"quantity":1}`, activityID, tierID)
 		resp := srv.post(t, "/v1/reservations", body, token)
 		resp.Body.Close()
 		results[idx] = result{status: resp.StatusCode}
@@ -754,18 +915,107 @@ func TestE2E_SoldOut(t *testing.T) {
 	}
 }
 
+// TestE2E_MultiTier_IndependentStockPools verifies that two ticket tiers on
+// the same activity have fully independent stock pools: selling out one tier
+// must not block purchases of the other, proven via HTTP responses, a real
+// payment webhook, and direct SQL against ticket_stock.
+func TestE2E_MultiTier_IndependentStockPools(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	adminToken := srv.seedAdmin(t)
+	activityID, vipTierID := srv.mustCreateActivityWithPrice(t, "Multi-Tier Show", 1, 500000, "TWD", adminToken)
+	generalTierID := srv.mustCreateTier(t, activityID, "General", 1, 100000, "TWD", adminToken)
+
+	// Buyer A takes the only VIP ticket, all the way through to a paid order.
+	srv.mustRegister(t, "vip-buyer@e2e.test", "userpass123")
+	vipToken := srv.mustLogin(t, "vip-buyer@e2e.test", "userpass123")
+	vipReservationID := srv.mustCreateReservation(t, activityID, vipTierID, vipToken)
+
+	checkoutResp := srv.post(t, "/v1/reservations/"+vipReservationID+"/checkout", "", vipToken)
+	if checkoutResp.StatusCode != http.StatusCreated {
+		checkoutResp.Body.Close()
+		t.Fatalf("VIP checkout: expected 201, got %d", checkoutResp.StatusCode)
+	}
+	var checkout struct {
+		OrderID     int64 `json:"order_id"`
+		AmountCents int64 `json:"amount_cents"`
+	}
+	decodeBody(t, checkoutResp, &checkout)
+
+	payload := []byte(fmt.Sprintf(
+		`{"id":"evt_tier_e2e_1","type":"payment_intent.succeeded","payment_id":"pi_tier_e2e_1","order_id":%d,"amount_cents":%d}`,
+		checkout.OrderID, checkout.AmountCents,
+	))
+	mac := hmac.New(sha256.New, []byte(e2ePaymentWebhookSecret))
+	mac.Write(payload)
+	signature := hex.EncodeToString(mac.Sum(nil))
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/payments/webhook", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("new webhook request: %v", err)
+	}
+	req.Header.Set("X-Webhook-Signature", signature)
+	webhookResp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST webhook: %v", err)
+	}
+	defer webhookResp.Body.Close()
+	if webhookResp.StatusCode != http.StatusOK {
+		t.Fatalf("webhook: expected 200, got %d", webhookResp.StatusCode)
+	}
+
+	// VIP is now sold out: a second buyer racing for VIP must get a clean 409.
+	srv.mustRegister(t, "vip-latecomer@e2e.test", "userpass123")
+	lateVIPToken := srv.mustLogin(t, "vip-latecomer@e2e.test", "userpass123")
+	vipRejectResp := srv.post(t, "/v1/reservations", fmt.Sprintf(`{"activity_id":%d,"tier_id":%d,"quantity":1}`, activityID, vipTierID), lateVIPToken)
+	defer vipRejectResp.Body.Close()
+	if vipRejectResp.StatusCode != http.StatusConflict {
+		t.Errorf("VIP after sellout: expected 409, got %d", vipRejectResp.StatusCode)
+	}
+
+	// General is a completely independent stock pool: still purchasable.
+	srv.mustRegister(t, "general-buyer@e2e.test", "userpass123")
+	generalToken := srv.mustLogin(t, "general-buyer@e2e.test", "userpass123")
+	generalResp := srv.post(t, "/v1/reservations", fmt.Sprintf(`{"activity_id":%d,"tier_id":%d,"quantity":1}`, activityID, generalTierID), generalToken)
+	defer generalResp.Body.Close()
+	if generalResp.StatusCode != http.StatusCreated {
+		t.Errorf("General tier purchase despite VIP sellout: expected 201, got %d", generalResp.StatusCode)
+	}
+
+	// Direct SQL: each tier's ticket_stock row must reflect only its own sales.
+	var vipConfirmed, vipActive int
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE tier_id = $1", vipTierID,
+	).Scan(&vipConfirmed, &vipActive); err != nil {
+		t.Fatalf("query VIP ticket_stock: %v", err)
+	}
+	if vipConfirmed != 1 || vipActive != 0 {
+		t.Errorf("VIP tier: expected confirmed_quantity=1 active_reservations=0, got %d/%d", vipConfirmed, vipActive)
+	}
+
+	var generalConfirmed, generalActive int
+	if err := srv.db.QueryRowContext(context.Background(),
+		"SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE tier_id = $1", generalTierID,
+	).Scan(&generalConfirmed, &generalActive); err != nil {
+		t.Fatalf("query General ticket_stock: %v", err)
+	}
+	if generalConfirmed != 0 || generalActive != 1 {
+		t.Errorf("General tier: expected confirmed_quantity=0 active_reservations=1 (still just reserved, not checked out), got %d/%d", generalConfirmed, generalActive)
+	}
+}
+
 // TestE2E_ExpiredReservation verifies that confirming after the TTL expires returns 410 Gone.
 func TestE2E_ExpiredReservation(t *testing.T) {
 	const ttl = 2 * time.Second
 	srv := setupServer(t, ttl)
 
 	adminToken := srv.seedAdmin(t)
-	activityID := srv.mustCreateActivity(t, "Expiry Test Show", 5, adminToken)
+	activityID, tierID := srv.mustCreateActivity(t, "Expiry Test Show", 5, adminToken)
 
 	srv.mustRegister(t, "expiry@e2e.test", "userpass123")
 	token := srv.mustLogin(t, "expiry@e2e.test", "userpass123")
 
-	reservationID := srv.mustCreateReservation(t, activityID, token)
+	reservationID := srv.mustCreateReservation(t, activityID, tierID, token)
 
 	// Wait for the reservation to expire (TTL + buffer).
 	time.Sleep(ttl + time.Second)
@@ -783,16 +1033,16 @@ func TestE2E_DuplicateReservation(t *testing.T) {
 	srv := setupServer(t, 30*time.Second)
 
 	adminToken := srv.seedAdmin(t)
-	activityID := srv.mustCreateActivity(t, "Duplicate Test", 10, adminToken)
+	activityID, tierID := srv.mustCreateActivity(t, "Duplicate Test", 10, adminToken)
 
 	srv.mustRegister(t, "dup@e2e.test", "userpass123")
 	token := srv.mustLogin(t, "dup@e2e.test", "userpass123")
 
 	// First reservation should succeed.
-	srv.mustCreateReservation(t, activityID, token)
+	srv.mustCreateReservation(t, activityID, tierID, token)
 
 	// Second reservation for the same activity should be rejected.
-	body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
+	body := fmt.Sprintf(`{"activity_id":%d,"tier_id":%d,"quantity":1}`, activityID, tierID)
 	resp := srv.post(t, "/v1/reservations", body, token)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusConflict {
@@ -805,7 +1055,7 @@ func TestE2E_BannedUser(t *testing.T) {
 	srv := setupServer(t, 30*time.Second)
 
 	adminToken := srv.seedAdmin(t)
-	activityID := srv.mustCreateActivity(t, "Ban Test Show", 10, adminToken)
+	activityID, tierID := srv.mustCreateActivity(t, "Ban Test Show", 10, adminToken)
 
 	srv.mustRegister(t, "banned@e2e.test", "userpass123")
 	userToken := srv.mustLogin(t, "banned@e2e.test", "userpass123")
@@ -832,7 +1082,7 @@ func TestE2E_BannedUser(t *testing.T) {
 	}
 
 	// Banned user's request to create a reservation should now be rejected.
-	body := fmt.Sprintf(`{"activity_id":%d}`, activityID)
+	body := fmt.Sprintf(`{"activity_id":%d,"tier_id":%d,"quantity":1}`, activityID, tierID)
 	resp := srv.post(t, "/v1/reservations", body, userToken)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
@@ -945,7 +1195,7 @@ func TestE2E_DemotedAdmin_LosesAdminAccess(t *testing.T) {
 
 	// The demoted admin's still-unexpired access token must now be rejected
 	// by an admin-only route -- proving role freshness, not just the claim.
-	resp := srv.post(t, "/v1/activities", `{"name":"Post-Demotion Show","total_tickets":5}`, targetAdminToken)
+	resp := srv.post(t, "/v1/activities", `{"name":"Post-Demotion Show","tier":{"name":"General","total_tickets":5}}`, targetAdminToken)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("demoted admin creating activity: expected 403, got %d", resp.StatusCode)

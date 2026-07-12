@@ -42,9 +42,9 @@ const PASSWORD = 'LoadTest123!';
 export function setup() {
   const adminToken = login(__ENV.ADMIN_EMAIL, __ENV.ADMIN_PASSWORD);
   if (!adminToken) throw new Error('admin login failed — run loadtest/seed against this DB first');
-  const activityId = createActivity(`queue-full-${Date.now()}`, 1000000, adminToken);
-  if (!activityId) throw new Error('create activity failed');
-  return { activityId };
+  const activity = createActivity(`queue-full-${Date.now()}`, 1000000, adminToken);
+  if (!activity) throw new Error('create activity failed');
+  return { activityId: activity.id, tierId: activity.tierId };
 }
 
 let token = null; // per-VU: each VU registers its own user once
@@ -59,7 +59,7 @@ export default function (data) {
 
   const res = http.post(
     `${BASE_URL}/v1/reservations`,
-    JSON.stringify({ activity_id: data.activityId }),
+    JSON.stringify({ activity_id: data.activityId, tier_id: data.tierId, quantity: 1 }),
     {
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       tags: { name: 'create_reservation' },

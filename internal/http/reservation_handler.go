@@ -24,7 +24,7 @@ import (
 const retryAfterSeconds = "1"
 
 type reservationService interface {
-	CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID) (uuid.UUID, error)
+	CreateReservation(ctx context.Context, activityID int64, tierID int64, userID uuid.UUID, quantity int64) (uuid.UUID, error)
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 	GetReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
 	CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
@@ -58,6 +58,8 @@ func (h *ReservationHandler) requestCtx(r *http.Request) (context.Context, conte
 // CreateReservationRequest is the request body for POST /reservations.
 type CreateReservationRequest struct {
 	ActivityID int64 `json:"activity_id" example:"1"`
+	TierID     int64 `json:"tier_id" example:"1"`
+	Quantity   int64 `json:"quantity" example:"2"`
 }
 
 // CreateReservationResponse is the response body for POST /reservations.
@@ -73,13 +75,13 @@ type CreateReservationResponse struct {
 //	@Accept			json
 //	@Produce		json
 //	@Security		BearerAuth
-//	@Param			body	body		CreateReservationRequest	true	"Activity to reserve"
+//	@Param			body	body		CreateReservationRequest	true	"Activity, tier, and quantity to reserve"
 //	@Success		201		{object}	CreateReservationResponse
 //	@Failure		400		{object}	ErrorResponse	"Invalid request"
 //	@Failure		401		{object}	ErrorResponse	"Unauthorized"
 //	@Failure		403		{object}	ErrorResponse	"Forbidden / user banned"
 //	@Failure		408		{object}	ErrorResponse	"Queue timeout or request timed out"
-//	@Failure		409		{object}	ErrorResponse	"Sold out / already purchased / already in queue"
+//	@Failure		409		{object}	ErrorResponse	"Sold out / already purchased / already in queue / purchase limit exceeded"
 //	@Failure		413		{object}	ErrorResponse	"Request body too large"
 //	@Failure		429		{object}	ErrorResponse	"Queue full or retry exceeded"
 //	@Header			429		{string}	Retry-After		"Seconds to wait before retrying"
@@ -97,6 +99,16 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	if err := validator.PositiveInt64(req.TierID); err != nil {
+		writeError(w, "invalid tier_id", http.StatusBadRequest)
+		return
+	}
+
+	if err := validator.PositiveInt64(req.Quantity); err != nil {
+		writeError(w, "invalid quantity", http.StatusBadRequest)
+		return
+	}
+
 	user, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser)
 	if !ok {
 		writeError(w, "unauthorized", http.StatusUnauthorized)
@@ -105,7 +117,7 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 
 	ctx, cancel := h.requestCtx(r)
 	defer cancel()
-	id, err := h.svc.CreateReservation(ctx, req.ActivityID, user.ID)
+	id, err := h.svc.CreateReservation(ctx, req.ActivityID, req.TierID, user.ID, req.Quantity)
 	if err != nil {
 		reqID := chimiddleware.GetReqID(r.Context())
 
@@ -136,6 +148,10 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 		case errors.Is(err, appErr.ErrAlreadyPurchased):
 			h.logger.WarnContext(r.Context(), "already purchased", "activity_id", req.ActivityID, "request_id", reqID)
 			writeError(w, "already purchased a ticket for this activity", http.StatusConflict)
+
+		case errors.Is(err, appErr.ErrPurchaseLimitExceeded):
+			h.logger.WarnContext(r.Context(), "purchase limit exceeded", "activity_id", req.ActivityID, "request_id", reqID)
+			writeError(w, "purchase would exceed the per-user ticket limit for this activity", http.StatusConflict)
 
 		case errors.Is(err, appErr.ErrAlreadyInQueue):
 			h.logger.WarnContext(r.Context(), "already in queue", "activity_id", req.ActivityID, "request_id", reqID)
@@ -251,8 +267,10 @@ type CheckoutResponse struct {
 	OrderID         int64  `json:"order_id" example:"42"`
 	ReservationID   string `json:"reservation_id" example:"550e8400-e29b-41d4-a716-446655440000"`
 	Status          string `json:"status" example:"pending_payment"`
+	TierID          int64  `json:"tier_id" example:"1"`
 	AmountCents     int64  `json:"amount_cents" example:"150000"`
 	Currency        string `json:"currency" example:"TWD"`
+	Quantity        int64  `json:"quantity" example:"2"`
 	PaymentIntentID string `json:"payment_intent_id" example:"pi_mock_..."`
 	PaymentStatus   string `json:"payment_status" example:"pending"`
 }
@@ -319,8 +337,10 @@ func (h *ReservationHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 			OrderID:         result.OrderID,
 			ReservationID:   reservationID.String(),
 			Status:          result.Status,
+			TierID:          result.TierID,
 			AmountCents:     result.AmountCents,
 			Currency:        result.Currency,
+			Quantity:        result.Quantity,
 			PaymentIntentID: intent.ID,
 			PaymentStatus:   intent.Status,
 		})
@@ -375,9 +395,11 @@ func (h *ReservationHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 type GetReservationResponse struct {
 	ID         string `json:"id"`
 	ActivityID int64  `json:"activity_id"`
+	TierID     int64  `json:"tier_id"`
 	Status     string `json:"status"`
 	ExpiresAt  string `json:"expires_at"`
 	CreatedAt  string `json:"created_at"`
+	Quantity   int64  `json:"quantity"`
 }
 
 // GetReservation returns the details of a reservation owned by the authenticated user.
@@ -429,9 +451,11 @@ func (h *ReservationHandler) GetReservation(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, GetReservationResponse{
 		ID:         res.ID.String(),
 		ActivityID: res.ActivityID,
+		TierID:     res.TierID,
 		Status:     res.Status,
 		ExpiresAt:  res.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
 		CreatedAt:  res.CreatedAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
+		Quantity:   res.Quantity,
 	})
 }
 

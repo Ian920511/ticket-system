@@ -39,32 +39,40 @@ definitions:
       payment_status:
         example: pending
         type: string
+      quantity:
+        example: 2
+        type: integer
       reservation_id:
         example: 550e8400-e29b-41d4-a716-446655440000
         type: string
       status:
         example: pending_payment
         type: string
+      tier_id:
+        example: 1
+        type: integer
     type: object
   http.CreateActivityRequest:
     properties:
-      currency:
-        example: TWD
-        type: string
+      max_tickets_per_user:
+        example: 4
+        type: integer
       name:
         example: Concert Night
         maxLength: 255
         type: string
-      price_cents:
-        example: 150000
-        type: integer
-      total_tickets:
-        example: 100
-        type: integer
+      tier:
+        $ref: '#/definitions/http.TierRequest'
     type: object
   http.CreateReservationRequest:
     properties:
       activity_id:
+        example: 1
+        type: integer
+      quantity:
+        example: 2
+        type: integer
+      tier_id:
         example: 1
         type: integer
     type: object
@@ -91,8 +99,12 @@ definitions:
         type: string
       id:
         type: string
+      quantity:
+        type: integer
       status:
         type: string
+      tier_id:
+        type: integer
     type: object
   http.ListActivitiesResponse:
     properties:
@@ -229,14 +241,38 @@ definitions:
         example: 550e8400-e29b-41d4-a716-446655440000
         type: string
     type: object
-  http.UpdateActivityRequest:
+  http.TierRequest:
     properties:
       currency:
         example: TWD
         type: string
       name:
+        example: VIP
+        type: string
+      price_cents:
+        example: 150000
+        type: integer
+      total_tickets:
+        example: 100
+        type: integer
+    type: object
+  http.UpdateActivityRequest:
+    properties:
+      max_tickets_per_user:
+        example: 4
+        type: integer
+      name:
         example: Concert Night
         maxLength: 255
+        type: string
+    type: object
+  http.UpdateTierRequest:
+    properties:
+      currency:
+        example: TWD
+        type: string
+      name:
+        example: VIP
         type: string
       price_cents:
         example: 150000
@@ -264,14 +300,16 @@ definitions:
         type: integer
       confirmed_tickets:
         type: integer
-      currency:
-        type: string
       id:
+        type: integer
+      max_tickets_per_user:
         type: integer
       name:
         type: string
-      price_cents:
-        type: integer
+      tiers:
+        items:
+          $ref: '#/definitions/repository.Tier'
+        type: array
       total_tickets:
         type: integer
     type: object
@@ -287,10 +325,35 @@ definitions:
         type: string
       id:
         type: integer
+      quantity:
+        type: integer
       reservation_id:
         type: string
       status:
         type: string
+      tier_id:
+        type: integer
+    type: object
+  repository.Tier:
+    properties:
+      active_reservations:
+        type: integer
+      activity_id:
+        type: integer
+      available_tickets:
+        type: integer
+      confirmed_tickets:
+        type: integer
+      currency:
+        type: string
+      id:
+        type: integer
+      name:
+        type: string
+      price_cents:
+        type: integer
+      total_tickets:
+        type: integer
     type: object
 host: localhost:8080
 info:
@@ -330,9 +393,10 @@ paths:
     post:
       consumes:
       - application/json
-      description: Create a new ticketed activity. Admin only.
+      description: Create a new ticketed activity with its first ticket tier. Admin
+        only.
       parameters:
-      - description: Activity details
+      - description: Activity and first tier details
         in: body
         name: body
         required: true
@@ -413,7 +477,7 @@ paths:
     put:
       consumes:
       - application/json
-      description: Update an activity's name and total_tickets. Admin only.
+      description: Update an activity's name and per-user purchase limit. Admin only.
       parameters:
       - description: Activity ID
         example: 1
@@ -450,6 +514,138 @@ paths:
           description: Activity not found
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update activity
+      tags:
+      - activities
+  /activities/{id}/tiers:
+    post:
+      consumes:
+      - application/json
+      description: Adds one new ticket tier to an existing activity. One tier per
+        call — batch tier creation is not supported.
+      parameters:
+      - description: Activity ID
+        example: 1
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: Tier details
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.TierRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/repository.Tier'
+        "400":
+          description: Invalid request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden - admin only
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Activity not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: string
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create tier
+      tags:
+      - activities
+  /activities/{id}/tiers/{tierId}:
+    put:
+      consumes:
+      - application/json
+      description: Updates one ticket tier. total_tickets cannot be reduced below
+        what's already confirmed+active for that tier.
+      parameters:
+      - description: Activity ID
+        example: 1
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: Tier ID
+        example: 1
+        in: path
+        name: tierId
+        required: true
+        type: integer
+      - description: Updated tier details
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.UpdateTierRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/repository.Tier'
+        "400":
+          description: Invalid request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden - admin only
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: Tier not found for this activity
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "409":
           description: total_tickets below current capacity
           schema:
@@ -472,7 +668,7 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
       security:
       - BearerAuth: []
-      summary: Update activity
+      summary: Update tier
       tags:
       - activities
   /admin/users:
@@ -826,7 +1022,7 @@ paths:
       description: Enqueues the authenticated user and creates a pending reservation.
         Must be confirmed within the TTL.
       parameters:
-      - description: Activity to reserve
+      - description: Activity, tier, and quantity to reserve
         in: body
         name: body
         required: true
@@ -856,7 +1052,8 @@ paths:
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "409":
-          description: Sold out / already purchased / already in queue
+          description: Sold out / already purchased / already in queue / purchase
+            limit exceeded
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "413":

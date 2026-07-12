@@ -331,6 +331,8 @@ func main() {
 			r.Use(appmiddleware.RequireAdmin(authStateCache))
 			r.With(defaultRateLimiter).Post("/activities", activityHandler.CreateActivity)
 			r.With(defaultRateLimiter).Put("/activities/{id}", activityHandler.UpdateActivity)
+			r.With(defaultRateLimiter).Post("/activities/{id}/tiers", activityHandler.CreateTier)
+			r.With(defaultRateLimiter).Put("/activities/{id}/tiers/{tierId}", activityHandler.UpdateTier)
 			r.With(defaultRateLimiter).Post("/users/{id}/role", userHandler.UpdateUserRole)
 			r.Get("/admin/users", userHandler.ListUsers)
 			r.With(defaultRateLimiter).Post("/users/{id}/ban", userHandler.BanUser)

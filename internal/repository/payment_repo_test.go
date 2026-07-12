@@ -20,13 +20,13 @@ func newPaymentRepo() *repository.PaymentRepo {
 	return repository.NewPaymentRepo(testDB)
 }
 
-// checkoutOrder is a small helper: reserve + checkout an activity for a user,
-// returning the resulting order ID.
-func checkoutOrder(t *testing.T, activityID int64, userID uuid.UUID) int64 {
+// checkoutOrder is a small helper: reserve + checkout an activity/tier for a
+// user, returning the resulting order ID.
+func checkoutOrder(t *testing.T, activityID, tierID int64, userID uuid.UUID) int64 {
 	t.Helper()
 	ctx := context.Background()
 	repo := newRepo()
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, tierID, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -40,10 +40,10 @@ func checkoutOrder(t *testing.T, activityID int64, userID uuid.UUID) int64 {
 // paidOrder is a small helper: reserve + checkout + deliver a succeeded
 // webhook for a user, returning the resulting order ID already in 'paid'
 // state (reservation confirmed, stock moved to confirmed_quantity).
-func paidOrder(t *testing.T, activityID int64, userID uuid.UUID) int64 {
+func paidOrder(t *testing.T, activityID, tierID int64, userID uuid.UUID) int64 {
 	t.Helper()
 	ctx := context.Background()
-	orderID := checkoutOrder(t, activityID, userID)
+	orderID := checkoutOrder(t, activityID, tierID, userID)
 	payRepo := newPaymentRepo()
 	_, transitioned, err := payRepo.RecordWebhookEvent(ctx, repository.WebhookEvent{
 		OrderID: orderID, Provider: "mock", ProviderPaymentID: fmt.Sprintf("pi_paid_%d", orderID),
@@ -58,11 +58,48 @@ func paidOrder(t *testing.T, activityID int64, userID uuid.UUID) int64 {
 	return orderID
 }
 
+// checkoutOrderWithQuantity is checkoutOrder generalized to a caller-chosen
+// quantity, kept separate so checkoutOrder's existing callers stay untouched.
+func checkoutOrderWithQuantity(t *testing.T, activityID, tierID int64, userID uuid.UUID, quantity int64) (orderID int64, amountCents int64) {
+	t.Helper()
+	ctx := context.Background()
+	repo := newRepo()
+	resID, err := repo.CreateReservation(ctx, activityID, tierID, userID, 30*time.Second, quantity)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	result, err := repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
+	if err != nil {
+		t.Fatalf("Checkout: %v", err)
+	}
+	return result.OrderID, result.AmountCents
+}
+
+// paidOrderWithQuantity is paidOrder generalized to a caller-chosen quantity,
+// kept separate so paidOrder's existing callers stay untouched.
+func paidOrderWithQuantity(t *testing.T, activityID, tierID int64, userID uuid.UUID, quantity int64) (orderID int64, amountCents int64) {
+	t.Helper()
+	ctx := context.Background()
+	orderID, amountCents = checkoutOrderWithQuantity(t, activityID, tierID, userID, quantity)
+	payRepo := newPaymentRepo()
+	_, transitioned, err := payRepo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: fmt.Sprintf("pi_paid_qty_%d", orderID),
+		AmountCents: amountCents, PaymentStatus: repository.PaymentStatusSucceeded,
+	})
+	if err != nil {
+		t.Fatalf("RecordWebhookEvent (succeeded): %v", err)
+	}
+	if !transitioned {
+		t.Fatalf("expected order %d to transition to paid", orderID)
+	}
+	return orderID, amountCents
+}
+
 func TestRecordWebhookEvent_Basic(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := checkoutOrder(t, activityID, userID)
+	orderID := checkoutOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -108,14 +145,55 @@ func TestRecordWebhookEvent_Basic(t *testing.T) {
 	}
 }
 
+// TestRecordWebhookEvent_QuantityGreaterThanOne_ConfirmsExactQuantity
+// verifies the webhook-driven confirm path (recordSucceededPayment) moves
+// exactly N units of stock for a quantity=N checkout, not 1.
+func TestRecordWebhookEvent_QuantityGreaterThanOne_ConfirmsExactQuantity(t *testing.T) {
+	truncateAll(t)
+	activityID, activityIDTier := insertActivity(t, 10)
+	if _, err := testDB.Exec(`UPDATE ticket_tiers SET price_cents = 1000 WHERE id = $1`, activityIDTier); err != nil {
+		t.Fatalf("set price: %v", err)
+	}
+	userID := insertUser(t)
+	orderID, amountCents := checkoutOrderWithQuantity(t, activityID, activityIDTier, userID, 3)
+	if amountCents != 3000 {
+		t.Fatalf("setup: expected checkout amount_cents=3000, got %d", amountCents)
+	}
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	_, transitioned, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_qty_succeed",
+		AmountCents: amountCents, PaymentStatus: repository.PaymentStatusSucceeded,
+	})
+	if err != nil {
+		t.Fatalf("RecordWebhookEvent: %v", err)
+	}
+	if !transitioned {
+		t.Error("expected transitioned=true")
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty != 3 || activeRes != 0 {
+		t.Errorf("expected confirmed_quantity=3 active_reservations=0, got %d/%d", confirmedQty, activeRes)
+	}
+
+	var orderAmount int64
+	testDB.QueryRow("SELECT amount_cents FROM orders WHERE id = $1", orderID).Scan(&orderAmount)
+	if orderAmount != 3000 {
+		t.Errorf("expected orders.amount_cents=3000, got %d", orderAmount)
+	}
+}
+
 // TestRecordWebhookEvent_PaymentFailedDoesNotTouchReservationOrStock verifies
 // a failed payment leaves the reservation and stock exactly as checkout left
 // them — only the order transitions.
 func TestRecordWebhookEvent_PaymentFailedDoesNotTouchReservationOrStock(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := checkoutOrder(t, activityID, userID)
+	orderID := checkoutOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -152,9 +230,9 @@ func TestRecordWebhookEvent_PaymentFailedDoesNotTouchReservationOrStock(t *testi
 // move it to paid — the WHERE guard blocks it, not application logic.
 func TestRecordWebhookEvent_SucceededAfterExpired_Blocked(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := checkoutOrder(t, activityID, userID)
+	orderID := checkoutOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -191,9 +269,9 @@ func TestRecordWebhookEvent_SucceededAfterExpired_Blocked(t *testing.T) {
 // never reach paid once payment_failed has landed. See Decision 24.
 func TestRecordWebhookEvent_SucceededAfterFailed_DoesNotConfirmReservation(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := checkoutOrder(t, activityID, userID)
+	orderID := checkoutOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -238,9 +316,9 @@ func TestRecordWebhookEvent_SucceededAfterFailed_DoesNotConfirmReservation(t *te
 
 func TestRecordWebhookEvent_Replay(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := checkoutOrder(t, activityID, userID)
+	orderID := checkoutOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -281,9 +359,9 @@ func TestRecordWebhookEvent_Replay(t *testing.T) {
 // reaches 'paid' afterward.
 func TestRecordWebhookEvent_OutOfOrderRefund(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := checkoutOrder(t, activityID, userID)
+	orderID := checkoutOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -329,9 +407,9 @@ func TestRecordWebhookEvent_OutOfOrderRefund(t *testing.T) {
 // releases the confirmed stock, and refunds the order — all atomically.
 func TestRecordWebhookEvent_RefundHappyPath(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := paidOrder(t, activityID, userID)
+	orderID := paidOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -368,6 +446,41 @@ func TestRecordWebhookEvent_RefundHappyPath(t *testing.T) {
 	}
 }
 
+// TestRecordWebhookEvent_RefundHappyPath_QuantityGreaterThanOne extends
+// TestRecordWebhookEvent_RefundHappyPath to a quantity=N order: refunding
+// must release exactly N units of confirmed_quantity, not 1.
+func TestRecordWebhookEvent_RefundHappyPath_QuantityGreaterThanOne(t *testing.T) {
+	truncateAll(t)
+	activityID, activityIDTier := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID, amountCents := paidOrderWithQuantity(t, activityID, activityIDTier, userID, 4)
+	repo := newPaymentRepo()
+	ctx := context.Background()
+
+	var confirmedBefore int
+	testDB.QueryRow("SELECT confirmed_quantity FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedBefore)
+	if confirmedBefore != 4 {
+		t.Fatalf("setup: expected confirmed_quantity=4 before refund, got %d", confirmedBefore)
+	}
+
+	_, transitioned, err := repo.RecordWebhookEvent(ctx, repository.WebhookEvent{
+		OrderID: orderID, Provider: "mock", ProviderPaymentID: "pi_test_refund_qty",
+		AmountCents: amountCents, PaymentStatus: repository.PaymentStatusRefunded,
+	})
+	if err != nil {
+		t.Fatalf("RecordWebhookEvent (refund): %v", err)
+	}
+	if !transitioned {
+		t.Error("expected transitioned=true")
+	}
+
+	var confirmedQty, activeRes int
+	testDB.QueryRow("SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&confirmedQty, &activeRes)
+	if confirmedQty != 0 || activeRes != 0 {
+		t.Errorf("expected all 4 units released (confirmed_quantity=0 active_reservations=0), got %d/%d", confirmedQty, activeRes)
+	}
+}
+
 // TestRecordWebhookEvent_DoubleRefund_DistinctEvents_NoOp verifies repeated
 // refunds are idempotent even when the second delivery uses a distinct
 // provider_payment_id (e.g. the client re-triggered the refund endpoint) —
@@ -375,9 +488,9 @@ func TestRecordWebhookEvent_RefundHappyPath(t *testing.T) {
 // ticket_stock from being decremented twice.
 func TestRecordWebhookEvent_DoubleRefund_DistinctEvents_NoOp(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := paidOrder(t, activityID, userID)
+	orderID := paidOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -428,9 +541,9 @@ func TestRecordWebhookEvent_DoubleRefund_DistinctEvents_NoOp(t *testing.T) {
 // in exactly 1 payments row and exactly 1 order transition.
 func TestConcurrentRecordWebhookEvent_SameEvent(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := checkoutOrder(t, activityID, userID)
+	orderID := checkoutOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -482,9 +595,9 @@ func TestConcurrentRecordWebhookEvent_SameEvent(t *testing.T) {
 // exactly 1 payments row and exactly 1 order transition.
 func TestConcurrentRecordWebhookEvent_SameRefundEvent(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := paidOrder(t, activityID, userID)
+	orderID := paidOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -548,9 +661,9 @@ func TestConcurrentRecordWebhookEvent_SameRefundEvent(t *testing.T) {
 // regression signal, not accepted noise.
 func TestConcurrentRefund_DistinctEvents_SameOrder_NoCorruption(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := paidOrder(t, activityID, userID)
+	orderID := paidOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 
@@ -611,13 +724,15 @@ func TestConcurrentRefund_DistinctEvents_SameOrder_NoCorruption(t *testing.T) {
 // versa) is structurally impossible, not just unlikely. See Decision 24.
 func TestConcurrentExpireAndWebhookSucceeded_NoCorruption(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	resRepo := newRepo()
 	payRepo := newPaymentRepo()
 	ctx := context.Background()
 
-	resID, err := resRepo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	// quantity=3 (not 1): proves the race resolves consistently for the
+	// stock-quantity case too, not just the historical single-ticket shape.
+	resID, err := resRepo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 3)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -697,8 +812,8 @@ func TestConcurrentExpireAndWebhookSucceeded_NoCorruption(t *testing.T) {
 	}
 	switch reservationStatus {
 	case "confirmed":
-		if confirmedQty != 1 || activeRes != 0 {
-			t.Errorf("expected confirmed_quantity=1 active_reservations=0 for the paid outcome, got %d/%d", confirmedQty, activeRes)
+		if confirmedQty != 3 || activeRes != 0 {
+			t.Errorf("expected confirmed_quantity=3 active_reservations=0 for the paid outcome, got %d/%d", confirmedQty, activeRes)
 		}
 	case "expired":
 		if confirmedQty != 0 || activeRes != 0 {
@@ -714,9 +829,9 @@ func TestConcurrentExpireAndWebhookSucceeded_NoCorruption(t *testing.T) {
 // rollback path under real concurrency. See Decision 24.
 func TestConcurrentFailedAndSucceeded_SameOrder_NoCorruption(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
-	orderID := checkoutOrder(t, activityID, userID)
+	orderID := checkoutOrder(t, activityID, activityIDTier, userID)
 	repo := newPaymentRepo()
 	ctx := context.Background()
 

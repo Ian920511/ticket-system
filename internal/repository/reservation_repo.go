@@ -21,10 +21,12 @@ var repoTracer = tracing.Tracer("ticket-system/repository")
 type Reservation struct {
 	ID         uuid.UUID
 	ActivityID int64
+	TierID     int64
 	UserID     uuid.UUID
 	Status     string
 	ExpiresAt  time.Time
 	CreatedAt  time.Time
+	Quantity   int64
 }
 
 type ReservationRepo struct {
@@ -35,18 +37,27 @@ func NewReservationRepo(db *sql.DB) *ReservationRepo {
 	return &ReservationRepo{db: db}
 }
 
-type activityExpireCount struct {
+// expiredReservation is one row expired by ExpireReservationsBatch. The
+// batch needs two different aggregations of the same expired set (per
+// tier for the stock release, per user+activity for the purchase-limit
+// release), which a single SQL GROUP BY can't produce at once — so the
+// raw per-row set is aggregated in Go instead.
+type expiredReservation struct {
 	ActivityID int64
-	Cnt        int64
+	TierID     int64
+	UserID     uuid.UUID
+	Quantity   int64
 }
 
-func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID, ttl time.Duration) (uuid.UUID, error) {
+func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int64, tierID int64, userID uuid.UUID, ttl time.Duration, quantity int64) (uuid.UUID, error) {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.CreateReservation",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			semconv.DBSystemPostgreSQL,
 			attribute.Int64("activity.id", activityID),
+			attribute.Int64("tier.id", tierID),
 			attribute.String("user.id", userID.String()),
+			attribute.Int64("reservation.quantity", quantity),
 		),
 	)
 	defer span.End()
@@ -76,15 +87,18 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 		return uuid.Nil, appErr.ErrUserBanned
 	}
 
-	// 檢查 user 是否已對此 activity 有 confirmed 或 active(未過期) 的預約
+	// 檢查 user 是否已對此票種有 confirmed 或 active(未過期) 的預約。依使用者
+	// 決策，唯一性放寬到「每人每票種一筆」而非「每人每活動一筆」，所以這裡
+	// 保留 activity_id 條件的同時加上 tier_id——同一使用者可以對同活動的
+	// 不同票種各自持有一筆已確認 reservation。
 	var alreadyPurchased bool
 	err = tx.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM reservations
-			WHERE user_id = $1 AND activity_id = $2
+			WHERE user_id = $1 AND activity_id = $2 AND tier_id = $3
 			  AND (status = 'confirmed' OR (status = 'active' AND expires_at > now()))
 		)
-	`, userID, activityID).Scan(&alreadyPurchased)
+	`, userID, activityID, tierID).Scan(&alreadyPurchased)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -96,21 +110,70 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 		return uuid.Nil, appErr.ErrAlreadyPurchased
 	}
 
+	// 每人限購上限（跨票種加總，見 docs 設計說明）。activities.max_tickets_per_user
+	// 是很少變動的管理端設定值，這裡的普通讀取不是併發熱點；真正的併發安全性
+	// 完全靠下面對 user_activity_ticket_counts 的 atomic upsert，不是這個
+	// SELECT 本身。sql.ErrNoRows（activityID 根本不存在）刻意不視為錯誤——當
+	// 作沒有限制處理，讓後面既有的 ticket_stock guard 用既有邏輯正確地把
+	// 不存在的活動/票種擋下來（維持原本的行為，不在這裡新增一條錯誤路徑）。
+	var maxTicketsPerUser sql.NullInt64
+	err = tx.QueryRowContext(ctx,
+		`SELECT max_tickets_per_user FROM activities WHERE id = $1`, activityID,
+	).Scan(&maxTicketsPerUser)
+	if err != nil && err != sql.ErrNoRows {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return uuid.Nil, err
+	}
+	if maxTicketsPerUser.Valid {
+		if quantity > maxTicketsPerUser.Int64 {
+			span.RecordError(appErr.ErrPurchaseLimitExceeded)
+			span.SetStatus(codes.Error, appErr.ErrPurchaseLimitExceeded.Error())
+			return uuid.Nil, appErr.ErrPurchaseLimitExceeded
+		}
+		// atomic conditional upsert — same "check + increment in one
+		// statement" idiom ticket_stock itself uses. The WHERE guard only
+		// protects the ON CONFLICT (update) branch; a brand-new row's
+		// INSERT branch has no existing value to compare against, which is
+		// exactly why the quantity>max check above must happen first.
+		var newReserved int64
+		err = tx.QueryRowContext(ctx, `
+			INSERT INTO user_activity_ticket_counts (user_id, activity_id, reserved_quantity)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (user_id, activity_id) DO UPDATE
+			SET reserved_quantity = user_activity_ticket_counts.reserved_quantity + $3
+			WHERE user_activity_ticket_counts.reserved_quantity + $3 <= $4
+			RETURNING reserved_quantity
+		`, userID, activityID, quantity, maxTicketsPerUser.Int64).Scan(&newReserved)
+		if err != nil {
+			if err == sql.ErrNoRows {
+				span.RecordError(appErr.ErrPurchaseLimitExceeded)
+				span.SetStatus(codes.Error, appErr.ErrPurchaseLimitExceeded.Error())
+				return uuid.Nil, appErr.ErrPurchaseLimitExceeded
+			}
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return uuid.Nil, err
+		}
+	}
+
 	// 檢查 availability：counter-based guard (Decision 27). A cross-table
 	// COUNT(*) subquery here would be re-evaluated by PostgreSQL's
 	// EvalPlanQual against a stale snapshot when this UPDATE has to wait on
 	// a concurrent writer's row lock — confirmed by a deterministic
 	// pg_sleep repro (TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck).
 	// Referencing only this row's own columns keeps the re-check correct,
-	// since EvalPlanQual always re-fetches the current row itself.
+	// since EvalPlanQual always re-fetches the current row itself — adding
+	// tier_id to the WHERE clause doesn't change this, it's still the same
+	// row's own column, not a cross-table read.
 	var newActive int
 	err = tx.QueryRowContext(ctx, `
 		UPDATE ticket_stock
-		SET active_reservations = active_reservations + 1
-		WHERE activity_id = $1
-		  AND (total_quantity - confirmed_quantity - active_reservations) > 0
+		SET active_reservations = active_reservations + $3
+		WHERE activity_id = $1 AND tier_id = $2
+		  AND (total_quantity - confirmed_quantity - active_reservations) >= $3
 		RETURNING active_reservations
-	`, activityID).Scan(&newActive)
+	`, activityID, tierID, quantity).Scan(&newActive)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -125,9 +188,9 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 
 	//建立 reservation
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
-		VALUES ($1, $2, $3, 'active', now() + ($4 * interval '1 second'))
-	`, id, activityID, userID, int64(ttl.Seconds()))
+		INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at, quantity)
+		VALUES ($1, $2, $3, $4, 'active', now() + ($5 * interval '1 second'), $6)
+	`, id, activityID, tierID, userID, int64(ttl.Seconds()), quantity)
 
 	if err != nil {
 		span.RecordError(err)
@@ -145,18 +208,19 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 	return id, nil
 }
 
-// confirmTicketStock moves one unit of stock from active_reservations to
-// confirmed_quantity for activityID, inside the caller's transaction. Shared
-// by ConfirmReservation and PaymentRepo.RecordWebhookEvent's succeeded path.
-func confirmTicketStock(ctx context.Context, tx *sql.Tx, activityID int64) error {
+// confirmTicketStock moves quantity units of stock from active_reservations
+// to confirmed_quantity for the (activityID, tierID) row, inside the
+// caller's transaction. Shared by ConfirmReservation and
+// PaymentRepo.RecordWebhookEvent's succeeded path.
+func confirmTicketStock(ctx context.Context, tx *sql.Tx, activityID, tierID int64, quantity int64) error {
 	res, err := tx.ExecContext(ctx, `
 		UPDATE ticket_stock
-		SET confirmed_quantity  = confirmed_quantity + 1,
-		    active_reservations = active_reservations - 1
-		WHERE activity_id = $1
-		  AND confirmed_quantity  < total_quantity
-		  AND active_reservations > 0
-	`, activityID)
+		SET confirmed_quantity  = confirmed_quantity + $3,
+		    active_reservations = active_reservations - $3
+		WHERE activity_id = $1 AND tier_id = $2
+		  AND confirmed_quantity + $3 <= total_quantity
+		  AND active_reservations >= $3
+	`, activityID, tierID, quantity)
 	if err != nil {
 		return err
 	}
@@ -167,18 +231,18 @@ func confirmTicketStock(ctx context.Context, tx *sql.Tx, activityID int64) error
 	return nil
 }
 
-// releaseConfirmedTicketStock reverses one unit of confirmed_quantity for
-// activityID, inside the caller's transaction. Mirror image of
-// confirmTicketStock, used by PaymentRepo.RecordWebhookEvent's refunded
-// path. Only confirmed_quantity moves — a refund cancels the reservation, it
-// does not resurrect active_reservations.
-func releaseConfirmedTicketStock(ctx context.Context, tx *sql.Tx, activityID int64) error {
+// releaseConfirmedTicketStock reverses quantity units of confirmed_quantity
+// for the (activityID, tierID) row, inside the caller's transaction. Mirror
+// image of confirmTicketStock, used by PaymentRepo.RecordWebhookEvent's
+// refunded path. Only confirmed_quantity moves — a refund cancels the
+// reservation, it does not resurrect active_reservations.
+func releaseConfirmedTicketStock(ctx context.Context, tx *sql.Tx, activityID, tierID int64, quantity int64) error {
 	res, err := tx.ExecContext(ctx, `
 		UPDATE ticket_stock
-		SET confirmed_quantity = confirmed_quantity - 1
-		WHERE activity_id = $1
-		  AND confirmed_quantity > 0
-	`, activityID)
+		SET confirmed_quantity = confirmed_quantity - $3
+		WHERE activity_id = $1 AND tier_id = $2
+		  AND confirmed_quantity >= $3
+	`, activityID, tierID, quantity)
 	if err != nil {
 		return err
 	}
@@ -230,7 +294,7 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 	}
 
 	//reservation：active -> confirmed (must belong to user)
-	var activityID int64
+	var activityID, tierID, quantity int64
 	err = tx.QueryRowContext(ctx, `
 		UPDATE reservations
 		SET status = 'confirmed'
@@ -238,8 +302,8 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 		  AND user_id = $2
 		  AND status = 'active'
 		  AND expires_at > now()
-		RETURNING activity_id
-	`, reservationID, userID).Scan(&activityID)
+		RETURNING activity_id, tier_id, quantity
+	`, reservationID, userID).Scan(&activityID, &tierID, &quantity)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -256,23 +320,24 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 		return err
 	}
 
-	// ticket_stock：confirmed +1 / active -1
-	if err := confirmTicketStock(ctx, tx, activityID); err != nil {
+	// ticket_stock：confirmed +quantity / active -quantity
+	if err := confirmTicketStock(ctx, tx, activityID, tierID, quantity); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return err
 	}
 
-	// create order — amount_cents/currency snapshot the activity's price at
-	// confirm time (no separate checkout step exists yet); a.id = $2 is
+	// create order — amount_cents/currency snapshot the tier's price at
+	// confirm time (no separate checkout step exists yet); tt.id = $3 is
 	// FK-guaranteed to match exactly one row, so this never inserts 0 rows.
+	// amount_cents is the tier's unit price times the reservation's quantity.
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO orders (reservation_id, activity_id, user_id, status, amount_cents, currency)
-		SELECT $1, a.id, $3, 'created', a.price_cents, a.currency
-		FROM activities a
-		WHERE a.id = $2
+		INSERT INTO orders (reservation_id, activity_id, tier_id, user_id, status, amount_cents, currency, quantity)
+		SELECT $1, $2, $3, $4, 'created', tt.price_cents * $5, tt.currency, $5
+		FROM ticket_tiers tt
+		WHERE tt.id = $3
 		ON CONFLICT (reservation_id) DO NOTHING
-	`, reservationID, activityID, userID)
+	`, reservationID, activityID, tierID, userID, quantity)
 
 	if err != nil {
 		span.RecordError(err)
@@ -288,19 +353,21 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 	return nil
 }
 
-// excludeActivityIDs quarantines activities whose counters ReconcileCounters
-// could not repair (CHECK-violating reality): their rows must not be expired
+// excludeTierIDs quarantines tiers whose counters ReconcileCounters could
+// not repair (CHECK-violating reality): their rows must not be expired
 // while the decrement below is guaranteed to fail, or the whole batch —
 // oldest-first, so a poisoned row is always picked — rolls back every tick
 // and no reservation anywhere ever expires (observed live; see
-// docs/runbook.md section 17). Empty/nil means no exclusion.
-func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int, excludeActivityIDs []int64) (int64, error) {
+// docs/runbook.md section 17). Quarantine is tier-scoped, not
+// activity-scoped, so one poisoned tier no longer blocks a healthy sibling
+// tier of the same activity. Empty/nil means no exclusion.
+func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int, excludeTierIDs []int64) (int64, error) {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.ExpireReservationsBatch",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			semconv.DBSystemPostgreSQL,
 			attribute.Int("batch.limit", limit),
-			attribute.Int("batch.excluded_activities", len(excludeActivityIDs)),
+			attribute.Int("batch.excluded_tiers", len(excludeTierIDs)),
 		),
 	)
 	defer span.End()
@@ -312,8 +379,8 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 	// pq.Array(nil) binds SQL NULL, and `NOT (x = ANY(NULL))` is NULL —
 	// which WHERE treats as false, silently picking zero rows. An empty
 	// non-nil slice binds '{}', which behaves as "exclude nothing".
-	if excludeActivityIDs == nil {
-		excludeActivityIDs = []int64{}
+	if excludeTierIDs == nil {
+		excludeTierIDs = []int64{}
 	}
 
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -324,17 +391,18 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 
 	//Pick expired active rows (lock them), update them to expired, cascade the
 	//expiry to any pending_payment order riding on them (payment-timeout
-	//release, see docs/decisions.md Decision 24), and return grouped counts
-	//per activity. orders_expired is intentionally unreferenced by the final
-	//SELECT — Postgres still executes a data-modifying CTE to completion for
-	//its side effect even when nothing reads its output.
+	//release, see docs/decisions.md Decision 24), and return the raw expired
+	//set (ungrouped — grouped two different ways in Go below).
+	//orders_expired is intentionally unreferenced by the final SELECT —
+	//Postgres still executes a data-modifying CTE to completion for its
+	//side effect even when nothing reads its output.
 	rows, err := tx.QueryContext(ctx, `
 		WITH picked AS (
-			SELECT id, activity_id
+			SELECT id, activity_id, tier_id, user_id, quantity
 			FROM reservations
 			WHERE status = 'active'
 			  AND expires_at <= now()
-			  AND NOT (activity_id = ANY($2))
+			  AND NOT (tier_id = ANY($2))
 			ORDER BY expires_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT $1
@@ -344,7 +412,7 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 			SET status = 'expired'
 			FROM picked p
 			WHERE r.id = p.id
-			RETURNING p.activity_id, r.id AS reservation_id
+			RETURNING p.activity_id, p.tier_id, p.user_id, p.quantity, r.id AS reservation_id
 		),
 		orders_expired AS (
 			UPDATE orders o
@@ -354,25 +422,24 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 			  AND o.status = 'pending_payment'
 			RETURNING o.id
 		)
-		SELECT activity_id, COUNT(*) AS cnt
+		SELECT activity_id, tier_id, user_id, quantity
 		FROM updated
-		GROUP BY activity_id
-	`, limit, pq.Array(excludeActivityIDs))
+	`, limit, pq.Array(excludeTierIDs))
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
 
-	var groups []activityExpireCount
+	var expired []expiredReservation
 	var expiredTotal int64
 
 	for rows.Next() {
-		var g activityExpireCount
-		if err := rows.Scan(&g.ActivityID, &g.Cnt); err != nil {
+		var e expiredReservation
+		if err := rows.Scan(&e.ActivityID, &e.TierID, &e.UserID, &e.Quantity); err != nil {
 			return 0, err
 		}
-		groups = append(groups, g)
-		expiredTotal += g.Cnt
+		expired = append(expired, e)
+		expiredTotal += e.Quantity
 	}
 	if err := rows.Err(); err != nil {
 		return 0, err
@@ -386,14 +453,33 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 		return 0, nil
 	}
 
-	//Decrement active_reservations per activity (still in same tx)
-	for _, g := range groups {
+	// Aggregate the same expired set two ways: per (activity, tier) for the
+	// ticket_stock release, per (user, activity) for the purchase-limit
+	// counter release. A single SQL GROUP BY can't serve both shapes at
+	// once, so it's done here over the bounded (<= limit) result set.
+	type tierKey struct {
+		ActivityID int64
+		TierID     int64
+	}
+	type userActivityKey struct {
+		UserID     uuid.UUID
+		ActivityID int64
+	}
+	tierTotals := make(map[tierKey]int64)
+	userTotals := make(map[userActivityKey]int64)
+	for _, e := range expired {
+		tierTotals[tierKey{e.ActivityID, e.TierID}] += e.Quantity
+		userTotals[userActivityKey{e.UserID, e.ActivityID}] += e.Quantity
+	}
+
+	//Decrement active_reservations per tier (still in same tx)
+	for k, cnt := range tierTotals {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE ticket_stock
-			SET active_reservations = active_reservations - $2
-			WHERE activity_id = $1
-			  AND active_reservations >= $2
-		`, g.ActivityID, g.Cnt)
+			SET active_reservations = active_reservations - $3
+			WHERE activity_id = $1 AND tier_id = $2
+			  AND active_reservations >= $3
+		`, k.ActivityID, k.TierID, cnt)
 		if err != nil {
 			return 0, err
 		}
@@ -402,6 +488,18 @@ func (r *ReservationRepo) ExpireReservationsBatch(ctx context.Context, limit int
 		if affected == 0 {
 			//counter drift or manual data corruption.
 			return 0, appErr.ErrActiveReservationsDrift
+		}
+	}
+
+	// Release the per-user purchase-limit counter (harmless no-op for
+	// activities with no configured limit — see CreateReservation).
+	for k, cnt := range userTotals {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE user_activity_ticket_counts
+			SET reserved_quantity = reserved_quantity - $3
+			WHERE user_id = $1 AND activity_id = $2 AND reserved_quantity >= $3
+		`, k.UserID, k.ActivityID, cnt); err != nil {
+			return 0, err
 		}
 	}
 
@@ -424,10 +522,10 @@ func (r *ReservationRepo) GetReservationByID(ctx context.Context, reservationID 
 
 	var res Reservation
 	err := r.db.QueryRowContext(ctx, `
-		SELECT id, activity_id, user_id, status, expires_at, created_at
+		SELECT id, activity_id, tier_id, user_id, status, expires_at, created_at, quantity
 		FROM reservations
 		WHERE id = $1
-	`, reservationID).Scan(&res.ID, &res.ActivityID, &res.UserID, &res.Status, &res.ExpiresAt, &res.CreatedAt)
+	`, reservationID).Scan(&res.ID, &res.ActivityID, &res.TierID, &res.UserID, &res.Status, &res.ExpiresAt, &res.CreatedAt, &res.Quantity)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -467,15 +565,15 @@ func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID u
 	defer tx.Rollback()
 
 	// Atomically transition active → cancelled for the owning user.
-	var activityID int64
+	var activityID, tierID, quantity int64
 	err = tx.QueryRowContext(ctx, `
 		UPDATE reservations
 		SET status = 'cancelled'
 		WHERE id = $1
 		  AND user_id = $2
 		  AND status = 'active'
-		RETURNING activity_id
-	`, reservationID, userID).Scan(&activityID)
+		RETURNING activity_id, tier_id, quantity
+	`, reservationID, userID).Scan(&activityID, &tierID, &quantity)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -503,13 +601,13 @@ func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID u
 		return err
 	}
 
-	// Decrement active_reservations for the activity.
+	// Decrement active_reservations for the tier.
 	res, err := tx.ExecContext(ctx, `
 		UPDATE ticket_stock
-		SET active_reservations = active_reservations - 1
-		WHERE activity_id = $1
-		  AND active_reservations > 0
-	`, activityID)
+		SET active_reservations = active_reservations - $3
+		WHERE activity_id = $1 AND tier_id = $2
+		  AND active_reservations >= $3
+	`, activityID, tierID, quantity)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -520,6 +618,19 @@ func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID u
 		span.RecordError(appErr.ErrActiveReservationsDrift)
 		span.SetStatus(codes.Error, appErr.ErrActiveReservationsDrift.Error())
 		return appErr.ErrActiveReservationsDrift
+	}
+
+	// Release the per-user purchase-limit counter (harmless no-op if this
+	// activity has no configured limit — see CreateReservation; a
+	// zero-row result here is the expected common case, not an error).
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE user_activity_ticket_counts
+		SET reserved_quantity = reserved_quantity - $3
+		WHERE user_id = $1 AND activity_id = $2 AND reserved_quantity >= $3
+	`, userID, activityID, quantity); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -534,15 +645,17 @@ func (r *ReservationRepo) CancelReservation(ctx context.Context, reservationID u
 // possibly pre-existing, on an idempotent repeat call for the same reservation.
 type CheckoutResult struct {
 	OrderID     int64
+	TierID      int64
 	AmountCents int64
 	Currency    string
 	Status      string
+	Quantity    int64
 }
 
 // Checkout extends the reservation's expiry into a payment window (reusing
 // the existing expiry/cleanup machinery — no new reclaim path needed) and
 // atomically creates (or, on a repeat call, fetches) a pending_payment order
-// snapshotting the activity's current price. It does not transition
+// snapshotting the tier's current price. It does not transition
 // reservations.status: the reservation stays 'active' throughout the payment
 // window, exactly like before checkout existed.
 func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL time.Duration, idempotencyKey *uuid.UUID) (CheckoutResult, error) {
@@ -590,7 +703,7 @@ func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID,
 	// without it, a client could hammer checkout to resurrect a reservation
 	// whose TTL already lapsed but hasn't yet been swept by the cleanup
 	// worker, defeating expiry entirely.
-	var activityID int64
+	var activityID, tierID, quantity int64
 	err = tx.QueryRowContext(ctx, `
 		UPDATE reservations
 		SET expires_at = now() + ($3 * interval '1 second')
@@ -598,8 +711,8 @@ func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID,
 		  AND user_id = $2
 		  AND status = 'active'
 		  AND expires_at > now()
-		RETURNING activity_id
-	`, reservationID, userID, int64(paymentTTL.Seconds())).Scan(&activityID)
+		RETURNING activity_id, tier_id, quantity
+	`, reservationID, userID, int64(paymentTTL.Seconds())).Scan(&activityID, &tierID, &quantity)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -641,13 +754,13 @@ func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID,
 	// survives every replay untouched.
 	var result CheckoutResult
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO orders (reservation_id, activity_id, user_id, status, amount_cents, currency, idempotency_key)
-		SELECT $1, a.id, $3, 'pending_payment', a.price_cents, a.currency, $4
-		FROM activities a
-		WHERE a.id = $2
+		INSERT INTO orders (reservation_id, activity_id, tier_id, user_id, status, amount_cents, currency, idempotency_key, quantity)
+		SELECT $1, $2, $3, $4, 'pending_payment', tt.price_cents * $6, tt.currency, $5, $6
+		FROM ticket_tiers tt
+		WHERE tt.id = $3
 		ON CONFLICT (reservation_id) DO UPDATE SET status = orders.status
-		RETURNING id, amount_cents, currency, status
-	`, reservationID, activityID, userID, idempotencyKey).Scan(&result.OrderID, &result.AmountCents, &result.Currency, &result.Status)
+		RETURNING id, tier_id, amount_cents, currency, status, quantity
+	`, reservationID, activityID, tierID, userID, idempotencyKey, quantity).Scan(&result.OrderID, &result.TierID, &result.AmountCents, &result.Currency, &result.Status, &result.Quantity)
 	if err != nil {
 		if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23505" {
 			// reservation_id's own conflict is absorbed by ON CONFLICT above,
@@ -707,15 +820,16 @@ func diagnoseReservationForCaller(
 	return status, nil
 }
 
-// ReconcileCounters corrects active_reservations for any activity where the
-// counter has drifted from the actual count of active reservations. Each
-// activity is corrected by its own statement: a single all-activities UPDATE
-// is atomic, so one activity whose recomputed count violates
-// chk_ts_active_plus_confirmed_le_total (reality itself breaks the invariant —
-// possible only for rows injected outside the app) would roll back every
-// other activity's correction too, wedging reconciliation system-wide until
-// manual cleanup (observed live; see docs/runbook.md section 17).
-// Returns the number of activities corrected and the IDs of activities whose
+// ReconcileCounters corrects active_reservations for any tier where the
+// counter has drifted from the actual sum of active reservation quantities.
+// Each tier is corrected by its own statement: tier_id alone uniquely
+// identifies a ticket_stock row (it's a foreign key to ticket_tiers.id, a
+// global serial PK), so a per-tier UPDATE failing its CHECK constraint
+// (reality itself breaks the invariant — possible only for rows injected
+// outside the app) only quarantines that one tier, never a whole activity's
+// other tiers (observed live pre-tiers, at the activity granularity; see
+// docs/runbook.md section 17).
+// Returns the number of tiers corrected and the IDs of tiers whose
 // correction the CHECK constraint rejected — those need manual investigation,
 // not retries.
 func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, []int64, error) {
@@ -726,12 +840,12 @@ func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, []int64
 	defer span.End()
 
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT ts.activity_id
+		SELECT ts.tier_id
 		FROM ticket_stock ts
-		LEFT JOIN reservations r ON r.activity_id = ts.activity_id AND r.status = 'active'
-		GROUP BY ts.activity_id, ts.active_reservations
-		HAVING ts.active_reservations != COUNT(r.id)
-		ORDER BY ts.activity_id
+		LEFT JOIN reservations r ON r.tier_id = ts.tier_id AND r.status = 'active'
+		GROUP BY ts.tier_id, ts.active_reservations
+		HAVING ts.active_reservations != COALESCE(SUM(r.quantity), 0)
+		ORDER BY ts.tier_id
 	`)
 	if err != nil {
 		span.RecordError(err)
@@ -742,13 +856,13 @@ func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, []int64
 
 	var drifted []int64
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var tierID int64
+		if err := rows.Scan(&tierID); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return 0, nil, err
 		}
-		drifted = append(drifted, id)
+		drifted = append(drifted, tierID)
 	}
 	if err := rows.Err(); err != nil {
 		span.RecordError(err)
@@ -758,24 +872,24 @@ func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, []int64
 
 	var fixed int64
 	var failed []int64
-	for _, id := range drifted {
-		// The count is re-derived inside the UPDATE (not reused from the
-		// SELECT above) and the != guard is kept, so an activity that
-		// converged in between is a harmless no-op.
+	for _, tierID := range drifted {
+		// The sum is re-derived inside the UPDATE (not reused from the
+		// SELECT above) and the != guard is kept, so a tier that converged
+		// in between is a harmless no-op.
 		res, err := r.db.ExecContext(ctx, `
 			UPDATE ticket_stock ts
 			SET active_reservations = sub.actual_count
 			FROM (
-				SELECT COUNT(*) AS actual_count
+				SELECT COALESCE(SUM(quantity), 0) AS actual_count
 				FROM reservations
-				WHERE activity_id = $1 AND status = 'active'
+				WHERE tier_id = $1 AND status = 'active'
 			) sub
-			WHERE ts.activity_id = $1
+			WHERE ts.tier_id = $1
 			  AND ts.active_reservations != sub.actual_count
-		`, id)
+		`, tierID)
 		if err != nil {
 			if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23514" { // check_violation
-				failed = append(failed, id)
+				failed = append(failed, tierID)
 				continue
 			}
 			span.RecordError(err)

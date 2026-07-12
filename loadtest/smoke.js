@@ -34,12 +34,12 @@ export function setup() {
     throw new Error(`Admin login failed for ${adminEmail}`);
   }
 
-  const activityId = createActivity('Smoke Test Event', 100, token);
-  if (!activityId) {
+  const activity = createActivity('Smoke Test Event', 100, token);
+  if (!activity) {
     throw new Error('Failed to create activity in setup()');
   }
 
-  return { activityId };
+  return { activityId: activity.id, tierId: activity.tierId };
 }
 
 export default function (data) {
@@ -65,7 +65,7 @@ export default function (data) {
   check({ ok: token !== null }, { 'login succeeds': (v) => v.ok });
 
   if (token) {
-    const resId = createReservation(data.activityId, token);
+    const resId = createReservation(data.activityId, data.tierId, token);
     check({ ok: resId !== null }, { 'create reservation 201': (v) => v.ok });
 
     if (resId) {

@@ -20,11 +20,13 @@ var orderTracer = tracing.Tracer("ticket-system/repository")
 type Order struct {
 	ID            int64      `json:"id"`
 	ActivityID    int64      `json:"activity_id"`
+	TierID        int64      `json:"tier_id"`
 	Status        string     `json:"status"`
 	AmountCents   int64      `json:"amount_cents"`
 	Currency      string     `json:"currency"`
 	ReservationID *uuid.UUID `json:"reservation_id"`
 	CreatedAt     time.Time  `json:"created_at"`
+	Quantity      int64      `json:"quantity"`
 }
 
 type OrderRepo struct {
@@ -57,7 +59,7 @@ func (r *OrderRepo) GetOrders(ctx context.Context, userID uuid.UUID, limit int, 
 	var err error
 	if afterCreatedAt != nil && afterID != nil {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, activity_id, status, amount_cents, currency, reservation_id, created_at
+			SELECT id, activity_id, tier_id, status, amount_cents, currency, reservation_id, created_at, quantity
 			FROM orders
 			WHERE user_id = $1
 			  AND (created_at, id) < ($2, $3)
@@ -66,7 +68,7 @@ func (r *OrderRepo) GetOrders(ctx context.Context, userID uuid.UUID, limit int, 
 		`, userID, *afterCreatedAt, *afterID, limit+1)
 	} else {
 		rows, err = r.db.QueryContext(ctx, `
-			SELECT id, activity_id, status, amount_cents, currency, reservation_id, created_at
+			SELECT id, activity_id, tier_id, status, amount_cents, currency, reservation_id, created_at, quantity
 			FROM orders
 			WHERE user_id = $1
 			ORDER BY created_at DESC, id DESC
@@ -83,7 +85,7 @@ func (r *OrderRepo) GetOrders(ctx context.Context, userID uuid.UUID, limit int, 
 	var result []Order
 	for rows.Next() {
 		var o Order
-		if err := rows.Scan(&o.ID, &o.ActivityID, &o.Status, &o.AmountCents, &o.Currency, &o.ReservationID, &o.CreatedAt); err != nil {
+		if err := rows.Scan(&o.ID, &o.ActivityID, &o.TierID, &o.Status, &o.AmountCents, &o.Currency, &o.ReservationID, &o.CreatedAt, &o.Quantity); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return nil, false, err

@@ -18,7 +18,7 @@ import (
 // seeded to exactly b.N so stock is never exhausted mid-run.
 func BenchmarkCreateReservation(b *testing.B) {
 	truncateAll(b)
-	activityID := insertActivity(b, b.N)
+	activityID, activityIDTier := insertActivity(b, b.N)
 	users := make([]uuid.UUID, b.N)
 	for i := range users {
 		users[i] = insertUser(b)
@@ -28,7 +28,7 @@ func BenchmarkCreateReservation(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := repo.CreateReservation(ctx, activityID, users[i], 30*time.Second); err != nil {
+		if _, err := repo.CreateReservation(ctx, activityID, activityIDTier, users[i], 30*time.Second, 1); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -42,7 +42,7 @@ func BenchmarkCreateReservation(b *testing.B) {
 // with an atomic counter is race-free and exhausts it exactly once.
 func BenchmarkCreateReservation_Parallel(b *testing.B) {
 	truncateAll(b)
-	activityID := insertActivity(b, b.N)
+	activityID, activityIDTier := insertActivity(b, b.N)
 	users := make([]uuid.UUID, b.N)
 	for i := range users {
 		users[i] = insertUser(b)
@@ -55,7 +55,7 @@ func BenchmarkCreateReservation_Parallel(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			i := idx.Add(1) - 1
-			if _, err := repo.CreateReservation(ctx, activityID, users[i], 30*time.Second); err != nil {
+			if _, err := repo.CreateReservation(ctx, activityID, activityIDTier, users[i], 30*time.Second, 1); err != nil {
 				b.Fatal(err)
 			}
 		}

@@ -48,7 +48,7 @@ func TestRateLimitWiring_CreateReservation(t *testing.T) {
 	r.With(rl).Post("/reservations", handler.CreateReservation)
 
 	send := func() int {
-		req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(`{"activity_id":1}`))
+		req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(`{"activity_id":1,"quantity":1}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.RemoteAddr = "1.2.3.4:9000"
 		rr := httptest.NewRecorder()

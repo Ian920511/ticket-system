@@ -71,22 +71,27 @@ export function refresh(refreshToken) {
   );
 }
 
-// Returns activity id (number) on success, null otherwise.
+// Returns { id, tierId } on success, null otherwise. totalTickets seeds the
+// activity's single (default) tier — every tier-creating call accepts
+// exactly one tier object, never an array (R-31).
 export function createActivity(name, totalTickets, token) {
   const res = http.post(
     `${baseURL()}/v1/activities`,
-    JSON.stringify({ name, total_tickets: totalTickets }),
+    JSON.stringify({ name, tier: { name: 'General', total_tickets: totalTickets } }),
     { headers: authHeaders(token) },
   );
   if (res.status !== 201) return null;
-  return res.json('id') || null;
+  const id = res.json('id');
+  const tiers = res.json('tiers');
+  if (!id || !tiers || !tiers.length) return null;
+  return { id, tierId: tiers[0].id };
 }
 
 // Returns reservation_id (UUID string) on success, null otherwise.
-export function createReservation(activityId, token) {
+export function createReservation(activityId, tierId, token) {
   const res = http.post(
     `${baseURL()}/v1/reservations`,
-    JSON.stringify({ activity_id: activityId }),
+    JSON.stringify({ activity_id: activityId, tier_id: tierId, quantity: 1 }),
     { headers: authHeaders(token), tags: { name: 'create_reservation' } },
   );
   if (res.status !== 201) return null;

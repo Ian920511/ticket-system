@@ -22,7 +22,7 @@ type mockCleanupRepo struct {
 	results   []int64
 	errs      []error
 	callCount int
-	// excludes[i] records the excludeActivityIDs passed to the i-th call.
+	// excludes[i] records the excludeTierIDs passed to the i-th call.
 	excludes [][]int64
 
 	reconcileResult int64
@@ -31,10 +31,10 @@ type mockCleanupRepo struct {
 	reconcileCalled int
 }
 
-func (m *mockCleanupRepo) ExpireReservationsBatch(_ context.Context, _ int, excludeActivityIDs []int64) (int64, error) {
+func (m *mockCleanupRepo) ExpireReservationsBatch(_ context.Context, _ int, excludeTierIDs []int64) (int64, error) {
 	i := m.callCount
 	m.callCount++
-	m.excludes = append(m.excludes, excludeActivityIDs)
+	m.excludes = append(m.excludes, excludeTierIDs)
 	if i < len(m.errs) && m.errs[i] != nil {
 		return 0, m.errs[i]
 	}

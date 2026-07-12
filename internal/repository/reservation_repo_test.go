@@ -80,29 +80,46 @@ func TestMain(m *testing.M) {
 // truncateAll removes all rows between test cases.
 func truncateAll(t testing.TB) {
 	t.Helper()
-	if _, err := testDB.Exec("TRUNCATE payments, orders, reservations, ticket_stock, activities, refresh_tokens, users RESTART IDENTITY CASCADE"); err != nil {
+	if _, err := testDB.Exec("TRUNCATE payments, orders, reservations, ticket_stock, user_activity_ticket_counts, ticket_tiers, activities, refresh_tokens, users RESTART IDENTITY CASCADE"); err != nil {
 		t.Fatalf("truncateAll: %v", err)
 	}
 }
 
-// insertActivity inserts a test activity and returns its ID.
-func insertActivity(t testing.TB, totalTickets int) int64 {
+// insertActivity inserts a test activity together with one tier and returns
+// (activityID, tierID).
+func insertActivity(t testing.TB, totalTickets int) (int64, int64) {
 	t.Helper()
-	var id int64
+	var activityID int64
 	err := testDB.QueryRow(
 		`INSERT INTO activities (name) VALUES ($1) RETURNING id`,
 		fmt.Sprintf("test-%d", time.Now().UnixNano()),
-	).Scan(&id)
+	).Scan(&activityID)
 	if err != nil {
 		t.Fatalf("insertActivity: %v", err)
 	}
-	if _, err := testDB.Exec(
-		`INSERT INTO ticket_stock (activity_id, total_quantity) VALUES ($1, $2)`,
-		id, totalTickets,
-	); err != nil {
-		t.Fatalf("insertActivity ticket_stock: %v", err)
+	tierID := insertTier(t, activityID, totalTickets)
+	return activityID, tierID
+}
+
+// insertTier adds an additional tier (with its own independent stock pool)
+// to an existing activity and returns the new tier's ID.
+func insertTier(t testing.TB, activityID int64, totalTickets int) int64 {
+	t.Helper()
+	var tierID int64
+	err := testDB.QueryRow(
+		`INSERT INTO ticket_tiers (activity_id, name, price_cents, currency) VALUES ($1, $2, 0, 'TWD') RETURNING id`,
+		activityID, fmt.Sprintf("tier-%d", time.Now().UnixNano()),
+	).Scan(&tierID)
+	if err != nil {
+		t.Fatalf("insertTier: %v", err)
 	}
-	return id
+	if _, err := testDB.Exec(
+		`INSERT INTO ticket_stock (activity_id, tier_id, total_quantity) VALUES ($1, $2, $3)`,
+		activityID, tierID, totalTickets,
+	); err != nil {
+		t.Fatalf("insertTier ticket_stock: %v", err)
+	}
+	return tierID
 }
 
 // insertUser creates a test user and returns its UUID.
@@ -127,12 +144,12 @@ func newRepo() *repository.ReservationRepo {
 
 func TestCreateReservation_Basic(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	id, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	id, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -155,18 +172,18 @@ func TestCreateReservation_Basic(t *testing.T) {
 
 func TestCreateReservation_SoldOut(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 1)
+	activityID, activityIDTier := insertActivity(t, 1)
 	user1 := insertUser(t)
 	user2 := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	_, err := repo.CreateReservation(ctx, activityID, user1, 30*time.Second)
+	_, err := repo.CreateReservation(ctx, activityID, activityIDTier, user1, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("first reservation failed: %v", err)
 	}
 
-	_, err = repo.CreateReservation(ctx, activityID, user2, 30*time.Second)
+	_, err = repo.CreateReservation(ctx, activityID, activityIDTier, user2, 30*time.Second, 1)
 	if !errors.Is(err, appErr.ErrSoldOut) {
 		t.Fatalf("expected ErrSoldOut, got %v", err)
 	}
@@ -174,13 +191,13 @@ func TestCreateReservation_SoldOut(t *testing.T) {
 
 func TestCreateReservation_AlreadyPurchased(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
 	// Create and confirm a reservation for this user
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("first reservation: %v", err)
 	}
@@ -189,7 +206,7 @@ func TestCreateReservation_AlreadyPurchased(t *testing.T) {
 	}
 
 	// Second reservation for same user+activity must fail
-	_, err = repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	_, err = repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if !errors.Is(err, appErr.ErrAlreadyPurchased) {
 		t.Errorf("expected ErrAlreadyPurchased, got %v", err)
 	}
@@ -197,19 +214,19 @@ func TestCreateReservation_AlreadyPurchased(t *testing.T) {
 
 func TestCreateReservation_DuplicateActiveReservation(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
 	// First reservation (still active, not confirmed)
-	_, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	_, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("first reservation: %v", err)
 	}
 
 	// Second reservation for same user+activity must fail even without confirming
-	_, err = repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	_, err = repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if !errors.Is(err, appErr.ErrAlreadyPurchased) {
 		t.Errorf("expected ErrAlreadyPurchased for duplicate active reservation, got %v", err)
 	}
@@ -217,7 +234,7 @@ func TestCreateReservation_DuplicateActiveReservation(t *testing.T) {
 
 func TestCreateReservation_BannedUser(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t) // starts active
 	repo := newRepo()
 	ctx := context.Background()
@@ -227,7 +244,7 @@ func TestCreateReservation_BannedUser(t *testing.T) {
 		t.Fatalf("ban user: %v", err)
 	}
 
-	_, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	_, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if !errors.Is(err, appErr.ErrUserBanned) {
 		t.Errorf("expected ErrUserBanned, got %v", err)
 	}
@@ -240,16 +257,82 @@ func TestCreateReservation_BannedUser(t *testing.T) {
 	}
 }
 
-// ── ConfirmReservation ────────────────────────────────────────────────────────
-
-func TestConfirmReservation_Basic(t *testing.T) {
+// TestCreateReservation_QuantityGreaterThanOne verifies a single reservation
+// can atomically claim N>1 tickets in one step, and that N is stored on the
+// reservation row itself.
+func TestCreateReservation_QuantityGreaterThanOne(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	id, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 3)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var active, quantity int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&active)
+	if active != 3 {
+		t.Errorf("expected active_reservations=3, got %d", active)
+	}
+	testDB.QueryRow("SELECT quantity FROM reservations WHERE id = $1", id).Scan(&quantity)
+	if quantity != 3 {
+		t.Errorf("expected reservations.quantity=3, got %d", quantity)
+	}
+}
+
+// TestCreateReservation_QuantityExceedsRemainingStock_CleanSoldOut verifies
+// that requesting more tickets than remain — even though some stock is left
+// — fails cleanly with ErrSoldOut and allocates nothing, rather than
+// partially fulfilling the request.
+func TestCreateReservation_QuantityExceedsRemainingStock_CleanSoldOut(t *testing.T) {
+	truncateAll(t)
+	activityID, activityIDTier := insertActivity(t, 5)
+	existingUser := insertUser(t)
+	newUser := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	if _, err := repo.CreateReservation(ctx, activityID, activityIDTier, existingUser, 30*time.Second, 5); err != nil {
+		t.Fatalf("seed reservation: %v", err)
+	}
+
+	// Cancel isn't involved: 5 total, 5 already active leaves 0 remaining, but
+	// exercise the "some stock left, still not enough" shape explicitly by
+	// releasing 2 back first.
+	if _, err := testDB.Exec("UPDATE ticket_stock SET active_reservations = 2 WHERE activity_id = $1", activityID); err != nil {
+		t.Fatalf("simulate partial availability: %v", err)
+	}
+
+	_, err := repo.CreateReservation(ctx, activityID, activityIDTier, newUser, 30*time.Second, 4)
+	if !errors.Is(err, appErr.ErrSoldOut) {
+		t.Fatalf("expected ErrSoldOut when requesting 4 against 3 remaining, got %v", err)
+	}
+
+	var active int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&active)
+	if active != 2 {
+		t.Errorf("rejected request must not allocate anything: expected active_reservations=2 (untouched), got %d", active)
+	}
+	var newUserReservations int
+	testDB.QueryRow("SELECT COUNT(*) FROM reservations WHERE user_id = $1", newUser).Scan(&newUserReservations)
+	if newUserReservations != 0 {
+		t.Errorf("expected no reservation row created for the rejected request, got %d", newUserReservations)
+	}
+}
+
+// ── ConfirmReservation ────────────────────────────────────────────────────────
+
+func TestConfirmReservation_Basic(t *testing.T) {
+	truncateAll(t)
+	activityID, activityIDTier := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -278,18 +361,18 @@ func TestConfirmReservation_Basic(t *testing.T) {
 
 // TestConfirmReservation_SnapshotsAmountAtConfirmTime verifies the order's
 // amount_cents/currency are captured once at confirm time and never change
-// afterward, even if the activity's price is edited later (R-09).
+// afterward, even if the tier's price is edited later (R-09).
 func TestConfirmReservation_SnapshotsAmountAtConfirmTime(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
-	if _, err := testDB.Exec(`UPDATE activities SET price_cents = 150000, currency = 'TWD' WHERE id = $1`, activityID); err != nil {
+	activityID, activityIDTier := insertActivity(t, 10)
+	if _, err := testDB.Exec(`UPDATE ticket_tiers SET price_cents = 150000, currency = 'TWD' WHERE id = $1`, activityIDTier); err != nil {
 		t.Fatalf("set price: %v", err)
 	}
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -308,8 +391,8 @@ func TestConfirmReservation_SnapshotsAmountAtConfirmTime(t *testing.T) {
 		t.Fatalf("expected snapshotted 150000/TWD, got %d/%q", amountCents, currency)
 	}
 
-	// Change the activity's price AFTER the order exists.
-	if _, err := testDB.Exec(`UPDATE activities SET price_cents = 999999 WHERE id = $1`, activityID); err != nil {
+	// Change the tier's price AFTER the order exists.
+	if _, err := testDB.Exec(`UPDATE ticket_tiers SET price_cents = 999999 WHERE id = $1`, activityIDTier); err != nil {
 		t.Fatalf("change price: %v", err)
 	}
 
@@ -324,12 +407,12 @@ func TestConfirmReservation_SnapshotsAmountAtConfirmTime(t *testing.T) {
 // expired reservation (expires_at = now() - 1 second).
 func TestConfirmReservation_Expired(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, activityID, userID, -1*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, -1*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -343,13 +426,13 @@ func TestConfirmReservation_Expired(t *testing.T) {
 // TestConfirmReservation_WrongUser verifies ownership enforcement.
 func TestConfirmReservation_WrongUser(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	owner := insertUser(t)
 	other := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, owner, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, owner, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -364,12 +447,12 @@ func TestConfirmReservation_WrongUser(t *testing.T) {
 // the reservation status is no longer 'active'.
 func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, _ := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	reservationID, _ := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 
 	if err := repo.ConfirmReservation(ctx, reservationID, userID); err != nil {
 		t.Fatalf("first confirm: %v", err)
@@ -381,12 +464,12 @@ func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
 
 func TestConfirmReservation_BannedUser(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t) // starts active
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -405,12 +488,12 @@ func TestConfirmReservation_BannedUser(t *testing.T) {
 // TestConfirmReservation_OrderIdempotent verifies ON CONFLICT DO NOTHING.
 func TestConfirmReservation_OrderIdempotent(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, _ := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	reservationID, _ := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	repo.ConfirmReservation(ctx, reservationID, userID)
 
 	var amountBefore int64
@@ -418,10 +501,10 @@ func TestConfirmReservation_OrderIdempotent(t *testing.T) {
 
 	// A second INSERT with the same reservation_id must be silently ignored.
 	_, err := testDB.Exec(`
-		INSERT INTO orders (reservation_id, activity_id, user_id, status, amount_cents, currency)
-		VALUES ($1, $2, $3, 'created', 999999, 'USD')
+		INSERT INTO orders (reservation_id, activity_id, tier_id, user_id, status, amount_cents, currency)
+		VALUES ($1, $2, $3, $4, 'created', 999999, 'USD')
 		ON CONFLICT (reservation_id) DO NOTHING
-	`, reservationID, activityID, userID)
+	`, reservationID, activityID, activityIDTier, userID)
 	if err != nil {
 		t.Fatalf("idempotent insert: %v", err)
 	}
@@ -439,17 +522,61 @@ func TestConfirmReservation_OrderIdempotent(t *testing.T) {
 	}
 }
 
+// TestConfirmReservation_QuantityGreaterThanOne_AmountMultiplied verifies
+// that confirming a quantity=N reservation moves exactly N units of stock
+// (not 1) and snapshots the order's amount_cents as unit price * N.
+func TestConfirmReservation_QuantityGreaterThanOne_AmountMultiplied(t *testing.T) {
+	truncateAll(t)
+	activityID, activityIDTier := insertActivity(t, 10)
+	if _, err := testDB.Exec(`UPDATE ticket_tiers SET price_cents = 1000, currency = 'TWD' WHERE id = $1`, activityIDTier); err != nil {
+		t.Fatalf("set price: %v", err)
+	}
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 3)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	if err := repo.ConfirmReservation(ctx, reservationID, userID); err != nil {
+		t.Fatalf("ConfirmReservation: %v", err)
+	}
+
+	var confirmed, active int
+	testDB.QueryRow(
+		"SELECT confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1", activityID,
+	).Scan(&confirmed, &active)
+	if confirmed != 3 {
+		t.Errorf("expected confirmed_quantity=3, got %d", confirmed)
+	}
+	if active != 0 {
+		t.Errorf("expected active_reservations=0, got %d", active)
+	}
+
+	var amountCents, orderQuantity int64
+	testDB.QueryRow(
+		"SELECT amount_cents, quantity FROM orders WHERE reservation_id = $1", reservationID,
+	).Scan(&amountCents, &orderQuantity)
+	if amountCents != 3000 {
+		t.Errorf("expected amount_cents=3000 (1000*3), got %d", amountCents)
+	}
+	if orderQuantity != 3 {
+		t.Errorf("expected orders.quantity=3, got %d", orderQuantity)
+	}
+}
+
 // ── ExpireReservationsBatch ───────────────────────────────────────────────────
 
 func TestExpireReservationsBatch_Basic(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	repo := newRepo()
 	ctx := context.Background()
 
 	for i := 0; i < 3; i++ {
 		u := insertUser(t)
-		if _, err := repo.CreateReservation(ctx, activityID, u, -1*time.Second); err != nil {
+		if _, err := repo.CreateReservation(ctx, activityID, activityIDTier, u, -1*time.Second, 1); err != nil {
 			t.Fatalf("CreateReservation[%d]: %v", i, err)
 		}
 	}
@@ -477,18 +604,18 @@ func TestExpireReservationsBatch_Basic(t *testing.T) {
 
 func TestExpireReservationsBatch_DoesNotTouchConfirmed(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	u1, u2, u3 := insertUser(t), insertUser(t), insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
 	// Confirm 1 ticket (normal TTL).
-	validID, _ := repo.CreateReservation(ctx, activityID, u1, 30*time.Second)
+	validID, _ := repo.CreateReservation(ctx, activityID, activityIDTier, u1, 30*time.Second, 1)
 	repo.ConfirmReservation(ctx, validID, u1)
 
 	// Add 2 expired active reservations.
-	repo.CreateReservation(ctx, activityID, u2, -1*time.Second)
-	repo.CreateReservation(ctx, activityID, u3, -1*time.Second)
+	repo.CreateReservation(ctx, activityID, activityIDTier, u2, -1*time.Second, 1)
+	repo.CreateReservation(ctx, activityID, activityIDTier, u3, -1*time.Second, 1)
 
 	n, err := repo.ExpireReservationsBatch(ctx, 100, nil)
 	if err != nil {
@@ -519,13 +646,13 @@ func TestExpireReservationsBatch_ZeroLimit(t *testing.T) {
 
 func TestExpireReservationsBatch_NothingToExpire(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
 	// Active reservation with a valid TTL – must NOT be expired.
-	repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 
 	n, err := repo.ExpireReservationsBatch(ctx, 100, nil)
 	if err != nil {
@@ -542,12 +669,12 @@ func TestExpireReservationsBatch_NothingToExpire(t *testing.T) {
 // transaction — no new worker, the existing batch cascades to orders too.
 func TestExpireReservationsBatch_AlsoExpiresOrder(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -581,6 +708,39 @@ func TestExpireReservationsBatch_AlsoExpiresOrder(t *testing.T) {
 	}
 }
 
+// TestExpireReservationsBatch_SumsQuantityAcrossMixedReservations verifies
+// the batch expiry aggregation sums ticket quantities (SUM) rather than
+// counting reservation rows (COUNT), when the expiring reservations carry
+// different quantities.
+func TestExpireReservationsBatch_SumsQuantityAcrossMixedReservations(t *testing.T) {
+	truncateAll(t)
+	activityID, activityIDTier := insertActivity(t, 20)
+	repo := newRepo()
+	ctx := context.Background()
+
+	quantities := []int64{2, 3, 5}
+	for _, q := range quantities {
+		u := insertUser(t)
+		if _, err := repo.CreateReservation(ctx, activityID, activityIDTier, u, -1*time.Second, q); err != nil {
+			t.Fatalf("CreateReservation(quantity=%d): %v", q, err)
+		}
+	}
+
+	n, err := repo.ExpireReservationsBatch(ctx, 100, nil)
+	if err != nil {
+		t.Fatalf("ExpireReservationsBatch: %v", err)
+	}
+	if n != 10 {
+		t.Errorf("expected 10 tickets expired (2+3+5), got %d", n)
+	}
+
+	var active int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&active)
+	if active != 0 {
+		t.Errorf("expected active_reservations=0 after expiring all 10 tickets, got %d", active)
+	}
+}
+
 // ── Concurrency / Oversell Protection ────────────────────────────────────────
 
 // TestConcurrentCreateReservation_NoOverselling is the primary correctness test.
@@ -591,7 +751,7 @@ func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
 	const totalTickets = 10
 	const goroutines = 100
 
-	activityID := insertActivity(t, totalTickets)
+	activityID, activityIDTier := insertActivity(t, totalTickets)
 	repo := newRepo()
 	ctx := context.Background()
 
@@ -609,7 +769,7 @@ func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
 		wg.Add(1)
 		go func(uid uuid.UUID) {
 			defer wg.Done()
-			_, err := repo.CreateReservation(ctx, activityID, uid, 30*time.Second)
+			_, err := repo.CreateReservation(ctx, activityID, activityIDTier, uid, 30*time.Second, 1)
 			if err == nil {
 				mu.Lock()
 				successCount++
@@ -634,6 +794,68 @@ func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
 	t.Logf("tickets=%d  succeeded=%d  active=%d  confirmed=%d", total, successCount, active, confirmed)
 }
 
+// TestConcurrentCreateReservation_VaryingQuantities_NoOverselling extends
+// TestConcurrentCreateReservation_NoOverselling to prove the SUM-based
+// oversell guard holds when concurrent callers request *different* quantities
+// (not just uniformly 1 ticket each) — the scenario a naive per-row check
+// could miss.
+func TestConcurrentCreateReservation_VaryingQuantities_NoOverselling(t *testing.T) {
+	truncateAll(t)
+
+	const totalTickets = 20
+	const goroutines = 30
+
+	activityID, activityIDTier := insertActivity(t, totalTickets)
+	repo := newRepo()
+	ctx := context.Background()
+
+	users := make([]uuid.UUID, goroutines)
+	quantities := make([]int64, goroutines)
+	for i := range users {
+		users[i] = insertUser(t)
+		quantities[i] = int64(1 + i%3) // mix of 1, 2, 3 tickets per attempt
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var successCount int
+	var successTickets int64
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(uid uuid.UUID, qty int64) {
+			defer wg.Done()
+			_, err := repo.CreateReservation(ctx, activityID, activityIDTier, uid, 30*time.Second, qty)
+			if err == nil {
+				mu.Lock()
+				successCount++
+				successTickets += qty
+				mu.Unlock()
+			} else if !errors.Is(err, appErr.ErrSoldOut) {
+				t.Errorf("unexpected error for qty=%d: %v", qty, err)
+			}
+		}(users[i], quantities[i])
+	}
+	wg.Wait()
+
+	var active, confirmed, total int
+	testDB.QueryRow(
+		"SELECT total_quantity, confirmed_quantity, active_reservations FROM ticket_stock WHERE activity_id = $1",
+		activityID,
+	).Scan(&total, &confirmed, &active)
+
+	if active+confirmed > total {
+		t.Errorf("OVERSELL: active=%d + confirmed=%d > total=%d", active, confirmed, total)
+	}
+	if int64(active) != successTickets {
+		t.Errorf("active_reservations (%d) must equal the sum of successful requests' quantities (%d)", active, successTickets)
+	}
+	if successTickets > totalTickets {
+		t.Errorf("more tickets granted (%d) than total available (%d)", successTickets, totalTickets)
+	}
+	t.Logf("goroutines=%d tickets=%d succeeded=%d successTickets=%d active=%d", goroutines, total, successCount, successTickets, active)
+}
+
 // TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck is a
 // deterministic (not timing-luck) reproduction of a race the availability
 // check must not have: a transaction blocked on another's row lock must not
@@ -647,16 +869,16 @@ func TestConcurrentCreateReservation_NoOverselling(t *testing.T) {
 func TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck(t *testing.T) {
 	truncateAll(t)
 
-	activityID := insertActivity(t, 2) // total_quantity=2
+	activityID, activityIDTier := insertActivity(t, 2) // total_quantity=2
 	existingUser := insertUser(t)
 	blockerUser := insertUser(t)
 	victimUser := insertUser(t)
 
 	// Pre-existing active reservation leaves exactly 1 slot.
 	if _, err := testDB.Exec(
-		`INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
-		 VALUES ($1, $2, $3, 'active', now() + interval '5 minutes')`,
-		uuid.New(), activityID, existingUser,
+		`INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at)
+		 VALUES ($1, $2, $3, $4, 'active', now() + interval '5 minutes')`,
+		uuid.New(), activityID, activityIDTier, existingUser,
 	); err != nil {
 		t.Fatalf("seed existing reservation: %v", err)
 	}
@@ -680,10 +902,10 @@ func TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck(t *t
 	err = tx.QueryRow(`
 		UPDATE ticket_stock
 		SET active_reservations = active_reservations + 1
-		WHERE activity_id = $1
+		WHERE activity_id = $1 AND tier_id = $2
 		  AND (total_quantity - confirmed_quantity - active_reservations) > 0
 		RETURNING active_reservations
-	`, activityID).Scan(&newActive)
+	`, activityID, activityIDTier).Scan(&newActive)
 	if err != nil {
 		t.Fatalf("blocker update: %v", err)
 	}
@@ -696,9 +918,9 @@ func TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck(t *t
 			return
 		}
 		if _, err := tx.Exec(
-			`INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
-			 VALUES ($1, $2, $3, 'active', now() + interval '5 minutes')`,
-			uuid.New(), activityID, blockerUser,
+			`INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at)
+			 VALUES ($1, $2, $3, $4, 'active', now() + interval '5 minutes')`,
+			uuid.New(), activityID, activityIDTier, blockerUser,
 		); err != nil {
 			t.Errorf("blocker insert: %v", err)
 			return
@@ -715,7 +937,7 @@ func TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck(t *t
 	// Victim: the real CreateReservation call. It must block on the
 	// blocker's row lock and, once unblocked, see a fresh (not stale)
 	// availability check -- the fix under test.
-	_, err = repo.CreateReservation(ctx, activityID, victimUser, 30*time.Second)
+	_, err = repo.CreateReservation(ctx, activityID, activityIDTier, victimUser, 30*time.Second, 1)
 
 	<-blockerDone
 
@@ -747,7 +969,7 @@ func TestCreateReservation_HighConcurrency_SingleActivity_NoOversell(t *testing.
 	const totalTickets = 20
 	const goroutines = 500
 
-	activityID := insertActivity(t, totalTickets)
+	activityID, activityIDTier := insertActivity(t, totalTickets)
 	repo := newRepo()
 	ctx := context.Background()
 
@@ -771,7 +993,7 @@ func TestCreateReservation_HighConcurrency_SingleActivity_NoOversell(t *testing.
 		go func(uid uuid.UUID) {
 			defer wg.Done()
 			<-start
-			_, err := repo.CreateReservation(ctx, activityID, uid, 30*time.Second)
+			_, err := repo.CreateReservation(ctx, activityID, activityIDTier, uid, 30*time.Second, 1)
 			mu.Lock()
 			defer mu.Unlock()
 			if err == nil {
@@ -810,7 +1032,7 @@ func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
 
 	const totalTickets = 5
 
-	activityID := insertActivity(t, totalTickets)
+	activityID, activityIDTier := insertActivity(t, totalTickets)
 	repo := newRepo()
 	ctx := context.Background()
 
@@ -821,7 +1043,7 @@ func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
 	entries := make([]resEntry, totalTickets)
 	for i := 0; i < totalTickets; i++ {
 		uid := insertUser(t)
-		id, err := repo.CreateReservation(ctx, activityID, uid, 30*time.Second)
+		id, err := repo.CreateReservation(ctx, activityID, activityIDTier, uid, 30*time.Second, 1)
 		if err != nil {
 			t.Fatalf("CreateReservation[%d]: %v", i, err)
 		}
@@ -862,12 +1084,12 @@ func TestConcurrentConfirmReservation_NoOverselling(t *testing.T) {
 func TestConcurrentConfirm_SameReservation(t *testing.T) {
 	truncateAll(t)
 
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -909,12 +1131,12 @@ func TestConcurrentConfirm_SameReservation(t *testing.T) {
 func TestConcurrentCancelAndConfirm_SameReservation(t *testing.T) {
 	truncateAll(t)
 
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -988,7 +1210,7 @@ func TestConcurrentCancelAndConfirm_SameReservation(t *testing.T) {
 func TestCreateReservation_DriftedCounterTooHigh_UndersellsNotOversells(t *testing.T) {
 	truncateAll(t)
 
-	activityID := insertActivity(t, 1) // one real ticket
+	activityID, activityIDTier := insertActivity(t, 1) // one real ticket
 	newUser := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
@@ -1001,7 +1223,7 @@ func TestCreateReservation_DriftedCounterTooHigh_UndersellsNotOversells(t *testi
 		t.Fatalf("simulate positive drift: %v", err)
 	}
 
-	_, err := repo.CreateReservation(ctx, activityID, newUser, 30*time.Second)
+	_, err := repo.CreateReservation(ctx, activityID, activityIDTier, newUser, 30*time.Second, 1)
 	if !errors.Is(err, appErr.ErrSoldOut) {
 		t.Errorf("expected ErrSoldOut (undersell, the safe direction) with an over-counted drifted counter, got %v", err)
 	}
@@ -1012,6 +1234,209 @@ func TestCreateReservation_DriftedCounterTooHigh_UndersellsNotOversells(t *testi
 	).Scan(&activeRows)
 	if activeRows != 0 {
 		t.Errorf("expected 0 active reservation rows (rejected), got %d", activeRows)
+	}
+}
+
+// ── Purchase Limit (cross-tier) ───────────────────────────────────────────────
+
+// setMaxTicketsPerUser configures the per-user purchase limit directly via
+// SQL — these tests exercise CreateReservation's enforcement, not the admin
+// update path that normally sets this field.
+func setMaxTicketsPerUser(t *testing.T, activityID int64, max int) {
+	t.Helper()
+	if _, err := testDB.Exec("UPDATE activities SET max_tickets_per_user = $1 WHERE id = $2", max, activityID); err != nil {
+		t.Fatalf("setMaxTicketsPerUser: %v", err)
+	}
+}
+
+func reservedQuantity(t *testing.T, userID uuid.UUID, activityID int64) int64 {
+	t.Helper()
+	var reserved int64
+	err := testDB.QueryRow(
+		"SELECT COALESCE(reserved_quantity, 0) FROM user_activity_ticket_counts WHERE user_id = $1 AND activity_id = $2",
+		userID, activityID,
+	).Scan(&reserved)
+	if err != nil && err != sql.ErrNoRows {
+		t.Fatalf("reservedQuantity: %v", err)
+	}
+	return reserved
+}
+
+// TestCreateReservation_PurchaseLimit_SingleRequestExceedsMax verifies the
+// constant pre-check: a single request whose own quantity already exceeds
+// the limit is rejected immediately, without ever touching ticket_stock or
+// creating a user_activity_ticket_counts row.
+func TestCreateReservation_PurchaseLimit_SingleRequestExceedsMax(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	activityID, tierID := insertActivity(t, 100)
+	setMaxTicketsPerUser(t, activityID, 4)
+	userID := insertUser(t)
+	repo := newRepo()
+
+	_, err := repo.CreateReservation(ctx, activityID, tierID, userID, 30*time.Second, 6)
+	if !errors.Is(err, appErr.ErrPurchaseLimitExceeded) {
+		t.Errorf("expected ErrPurchaseLimitExceeded, got %v", err)
+	}
+
+	var active int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE tier_id = $1", tierID).Scan(&active)
+	if active != 0 {
+		t.Errorf("expected active_reservations untouched at 0, got %d", active)
+	}
+	if reserved := reservedQuantity(t, userID, activityID); reserved != 0 {
+		t.Errorf("expected no user_activity_ticket_counts row for a rejected first request, got reserved_quantity=%d", reserved)
+	}
+}
+
+// TestCreateReservation_PurchaseLimit_ExactBoundarySucceeds is the
+// off-by-one guard: quantity exactly equal to the limit must succeed, not
+// be rejected as if it were "at or above."
+func TestCreateReservation_PurchaseLimit_ExactBoundarySucceeds(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	activityID, tierID := insertActivity(t, 100)
+	setMaxTicketsPerUser(t, activityID, 4)
+	userID := insertUser(t)
+	repo := newRepo()
+
+	if _, err := repo.CreateReservation(ctx, activityID, tierID, userID, 30*time.Second, 4); err != nil {
+		t.Fatalf("CreateReservation at exact limit: %v", err)
+	}
+	if reserved := reservedQuantity(t, userID, activityID); reserved != 4 {
+		t.Errorf("expected reserved_quantity=4, got %d", reserved)
+	}
+}
+
+// TestCreateReservation_PurchaseLimit_CumulativeAcrossTiers_Concurrent is the
+// core regression for the user's cross-tier requirement: the limit must be
+// enforced as a SUM across all of a user's tiers for the activity, not
+// checked independently per tier. Two concurrent requests against two
+// different tiers (2+2=4=limit) must both succeed and converge the shared
+// counter to exactly 4 — not 2 racing reads that each wrongly believe
+// "2+2 <= 4" independently and overshoot. A subsequent request on a third,
+// untouched tier must then be rejected.
+func TestCreateReservation_PurchaseLimit_CumulativeAcrossTiers_Concurrent(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	activityID, tierA := insertActivity(t, 100)
+	tierB := insertTier(t, activityID, 100)
+	tierC := insertTier(t, activityID, 100)
+	setMaxTicketsPerUser(t, activityID, 4)
+	userID := insertUser(t)
+	repo := newRepo()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errs[0] = repo.CreateReservation(ctx, activityID, tierA, userID, 30*time.Second, 2)
+	}()
+	go func() {
+		defer wg.Done()
+		_, errs[1] = repo.CreateReservation(ctx, activityID, tierB, userID, 30*time.Second, 2)
+	}()
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("concurrent request[%d]: expected success (2+2=4=limit), got %v", i, err)
+		}
+	}
+
+	if reserved := reservedQuantity(t, userID, activityID); reserved != 4 {
+		t.Errorf("expected cumulative reserved_quantity to converge to exactly 4, got %d", reserved)
+	}
+
+	// A third, untouched tier: proves the limit is enforced cumulatively
+	// across tiers, not independently per tier (alreadyPurchased would
+	// otherwise confound this check if it reused tierA or tierB).
+	_, err := repo.CreateReservation(ctx, activityID, tierC, userID, 30*time.Second, 1)
+	if !errors.Is(err, appErr.ErrPurchaseLimitExceeded) {
+		t.Errorf("expected ErrPurchaseLimitExceeded for the 5th ticket on a new tier, got %v", err)
+	}
+}
+
+// TestCancelReservation_PurchaseLimit_ReleasesQuota verifies cancelling
+// releases the per-user counter, and the freed quota is immediately usable.
+func TestCancelReservation_PurchaseLimit_ReleasesQuota(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	activityID, tierA := insertActivity(t, 100)
+	tierB := insertTier(t, activityID, 100)
+	setMaxTicketsPerUser(t, activityID, 4)
+	userID := insertUser(t)
+	repo := newRepo()
+
+	resID, err := repo.CreateReservation(ctx, activityID, tierA, userID, 30*time.Second, 4)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	if _, err := repo.CreateReservation(ctx, activityID, tierB, userID, 30*time.Second, 1); !errors.Is(err, appErr.ErrPurchaseLimitExceeded) {
+		t.Fatalf("expected ErrPurchaseLimitExceeded before cancel, got %v", err)
+	}
+
+	if err := repo.CancelReservation(ctx, resID, userID); err != nil {
+		t.Fatalf("CancelReservation: %v", err)
+	}
+	if reserved := reservedQuantity(t, userID, activityID); reserved != 0 {
+		t.Errorf("expected reserved_quantity released to 0 after cancel, got %d", reserved)
+	}
+
+	if _, err := repo.CreateReservation(ctx, activityID, tierB, userID, 30*time.Second, 1); err != nil {
+		t.Errorf("expected CreateReservation to succeed after cancel released quota, got %v", err)
+	}
+}
+
+// TestExpireReservationsBatch_PurchaseLimit_ReleasesQuota verifies the batch
+// expiry path releases the per-user counter too, not just ticket_stock.
+func TestExpireReservationsBatch_PurchaseLimit_ReleasesQuota(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	activityID, tierID := insertActivity(t, 100)
+	setMaxTicketsPerUser(t, activityID, 4)
+	userID := insertUser(t)
+	repo := newRepo()
+
+	if _, err := repo.CreateReservation(ctx, activityID, tierID, userID, -1*time.Second, 4); err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	expired, err := repo.ExpireReservationsBatch(ctx, 100, nil)
+	if err != nil {
+		t.Fatalf("ExpireReservationsBatch: %v", err)
+	}
+	if expired != 4 {
+		t.Fatalf("expected 4 expired (quantity), got %d", expired)
+	}
+	if reserved := reservedQuantity(t, userID, activityID); reserved != 0 {
+		t.Errorf("expected reserved_quantity released to 0 after expiry, got %d", reserved)
+	}
+}
+
+// TestCreateReservation_NoMaxTicketsPerUser_NoCounterRowWritten verifies the
+// design's "only write when a limit is configured" rule: an activity with no
+// max_tickets_per_user must never gain a user_activity_ticket_counts row.
+func TestCreateReservation_NoMaxTicketsPerUser_NoCounterRowWritten(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	activityID, tierID := insertActivity(t, 100)
+	userID := insertUser(t)
+	repo := newRepo()
+
+	if _, err := repo.CreateReservation(ctx, activityID, tierID, userID, 30*time.Second, 5); err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	var rows int
+	testDB.QueryRow(
+		"SELECT COUNT(*) FROM user_activity_ticket_counts WHERE user_id = $1 AND activity_id = $2",
+		userID, activityID,
+	).Scan(&rows)
+	if rows != 0 {
+		t.Errorf("expected no user_activity_ticket_counts row for an activity with no configured limit, got %d", rows)
 	}
 }
 
@@ -1037,7 +1462,7 @@ func TestReconcileCounters_FixesDrift(t *testing.T) {
 	truncateAll(t)
 	ctx := context.Background()
 	// Use 100 tickets so we can set active_reservations = 5 without violating constraints.
-	activityID := insertActivity(t, 100)
+	activityID, _ := insertActivity(t, 100)
 
 	// Artificially set counter to a value > actual active reservations (drift scenario).
 	// Must satisfy: active_reservations + confirmed_quantity <= total_quantity.
@@ -1069,12 +1494,12 @@ func TestReconcileCounters_FixesDrift(t *testing.T) {
 func TestReconcileCounters_InSyncActivitiesNotUpdated(t *testing.T) {
 	truncateAll(t)
 	ctx := context.Background()
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 
 	// Create a real active reservation so counter is correctly 1.
-	if _, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second); err != nil {
+	if _, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1); err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
@@ -1091,6 +1516,80 @@ func TestReconcileCounters_InSyncActivitiesNotUpdated(t *testing.T) {
 	}
 }
 
+// TestReconcileCounters_QuantityGreaterThanOne_FixesDrift verifies the
+// reconcile SQL sums reservation quantities (SUM) rather than counting rows
+// (COUNT) when converging a drifted counter.
+func TestReconcileCounters_QuantityGreaterThanOne_FixesDrift(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	activityID, activityIDTier := insertActivity(t, 100)
+	userID := insertUser(t)
+	repo := newRepo()
+
+	// One real active reservation for 5 tickets.
+	if _, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 5); err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	// Drift the counter away from the true sum.
+	if _, err := testDB.Exec(
+		"UPDATE ticket_stock SET active_reservations = 99 WHERE activity_id = $1", activityID,
+	); err != nil {
+		t.Fatalf("simulate drift: %v", err)
+	}
+
+	n, failed, err := repo.ReconcileCounters(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileCounters: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("expected 1 activity corrected, got %d", n)
+	}
+	if len(failed) != 0 {
+		t.Errorf("expected no failed activities, got %v", failed)
+	}
+
+	var counter int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&counter)
+	if counter != 5 {
+		t.Errorf("expected counter converged to SUM(quantity)=5, got %d (COUNT(*) would have wrongly converged to 1)", counter)
+	}
+}
+
+// TestReconcileCounters_ZeroActiveReservations_COALESCE is the regression
+// test for the SUM(quantity) vs COUNT(*) COALESCE trap: when an activity has
+// zero true active reservations but a stale nonzero counter, SUM over the
+// empty group is SQL NULL (unlike COUNT, which is 0) — without COALESCE the
+// drift would silently never be detected or corrected.
+func TestReconcileCounters_ZeroActiveReservations_COALESCE(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	activityID, _ := insertActivity(t, 10)
+
+	// No reservations at all for this activity, but the counter is stale.
+	if _, err := testDB.Exec(
+		"UPDATE ticket_stock SET active_reservations = 3 WHERE activity_id = $1", activityID,
+	); err != nil {
+		t.Fatalf("simulate drift: %v", err)
+	}
+
+	n, failed, err := newRepo().ReconcileCounters(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileCounters: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 activity corrected (would be 0 without COALESCE), got %d", n)
+	}
+	if len(failed) != 0 {
+		t.Errorf("expected no failed activities, got %v", failed)
+	}
+
+	var counter int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&counter)
+	if counter != 0 {
+		t.Errorf("expected counter corrected to 0, got %d", counter)
+	}
+}
+
 // TestReconcileCounters_PoisonedActivityDoesNotBlockOthers is the permanent
 // regression test for the live incident of 2026-07-11 (docs/runbook.md
 // section 17): an activity whose REAL rows violate the stock invariant
@@ -1103,8 +1602,8 @@ func TestReconcileCounters_PoisonedActivityDoesNotBlockOthers(t *testing.T) {
 	truncateAll(t)
 	ctx := context.Background()
 
-	poisoned := insertActivity(t, 1) // total_quantity = 1
-	healthy := insertActivity(t, 100)
+	poisoned, poisonedTier := insertActivity(t, 1) // total_quantity = 1
+	healthy, _ := insertActivity(t, 100)
 	userID := insertUser(t)
 
 	// Sell out the poisoned activity, then inject a phantom active row
@@ -1116,9 +1615,9 @@ func TestReconcileCounters_PoisonedActivityDoesNotBlockOthers(t *testing.T) {
 		t.Fatalf("sell out poisoned activity: %v", err)
 	}
 	if _, err := testDB.Exec(
-		`INSERT INTO reservations (id, activity_id, status, expires_at, user_id)
-		 VALUES ($1, $2, 'active', now() - interval '1 minute', $3)`,
-		uuid.New(), poisoned, userID,
+		`INSERT INTO reservations (id, activity_id, tier_id, status, expires_at, user_id)
+		 VALUES ($1, $2, $3, 'active', now() - interval '1 minute', $4)`,
+		uuid.New(), poisoned, poisonedTier, userID,
 	); err != nil {
 		t.Fatalf("inject phantom reservation: %v", err)
 	}
@@ -1137,8 +1636,8 @@ func TestReconcileCounters_PoisonedActivityDoesNotBlockOthers(t *testing.T) {
 	if fixed != 1 {
 		t.Errorf("expected 1 activity fixed (the healthy one), got %d", fixed)
 	}
-	if len(failed) != 1 || failed[0] != poisoned {
-		t.Errorf("expected failed=[%d], got %v", poisoned, failed)
+	if len(failed) != 1 || failed[0] != poisonedTier {
+		t.Errorf("expected failed=[%d], got %v", poisonedTier, failed)
 	}
 
 	var healthyCounter, poisonedCounter int
@@ -1159,15 +1658,15 @@ func TestExpireReservationsBatch_ExcludesActivities(t *testing.T) {
 	ctx := context.Background()
 	repo := newRepo()
 
-	actA := insertActivity(t, 10)
-	actB := insertActivity(t, 10)
+	actA, actATier := insertActivity(t, 10)
+	actB, actBTier := insertActivity(t, 10)
 
 	// One pre-expired reservation on each activity (negative TTL idiom).
-	resA, err := repo.CreateReservation(ctx, actA, insertUser(t), -1*time.Second)
+	resA, err := repo.CreateReservation(ctx, actA, actATier, insertUser(t), -1*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation A: %v", err)
 	}
-	resB, err := repo.CreateReservation(ctx, actB, insertUser(t), -1*time.Second)
+	resB, err := repo.CreateReservation(ctx, actB, actBTier, insertUser(t), -1*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation B: %v", err)
 	}
@@ -1211,7 +1710,7 @@ func TestReconcileCounters_ConcurrentWithCreateReservation(t *testing.T) {
 	ctx := context.Background()
 	repo := newRepo()
 
-	activityID := insertActivity(t, 100)
+	activityID, activityIDTier := insertActivity(t, 100)
 	const creators = 20
 
 	// Seed fixable drift so the racing reconcile has real work.
@@ -1243,7 +1742,7 @@ func TestReconcileCounters_ConcurrentWithCreateReservation(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if _, err := repo.CreateReservation(ctx, activityID, userIDs[i], 30*time.Second); err != nil {
+			if _, err := repo.CreateReservation(ctx, activityID, activityIDTier, userIDs[i], 30*time.Second, 1); err != nil {
 				errCh <- fmt.Errorf("concurrent CreateReservation[%d]: %w", i, err)
 			}
 		}(i)
@@ -1276,12 +1775,12 @@ func TestReconcileCounters_ConcurrentWithCreateReservation(t *testing.T) {
 
 func TestCancelReservation_Basic(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1316,13 +1815,13 @@ func TestCancelReservation_NotFound(t *testing.T) {
 
 func TestCancelReservation_WrongUser(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	owner := insertUser(t)
 	other := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, owner, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, owner, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1335,12 +1834,12 @@ func TestCancelReservation_WrongUser(t *testing.T) {
 
 func TestCancelReservation_AlreadyConfirmed(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1356,13 +1855,13 @@ func TestCancelReservation_AlreadyConfirmed(t *testing.T) {
 
 func TestCancelReservation_AlreadyExpired(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
 	// Create with negative TTL so expires_at is in the past.
-	resID, err := repo.CreateReservation(ctx, activityID, userID, -1*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, -1*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1380,12 +1879,12 @@ func TestCancelReservation_AlreadyExpired(t *testing.T) {
 
 func TestCancelReservation_AlreadyCancelled(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1400,19 +1899,51 @@ func TestCancelReservation_AlreadyCancelled(t *testing.T) {
 	}
 }
 
+// TestCancelReservation_QuantityGreaterThanOne_ReleasesExactQuantity verifies
+// that cancelling a quantity=N reservation releases exactly N units back to
+// active_reservations, not 1.
+func TestCancelReservation_QuantityGreaterThanOne_ReleasesExactQuantity(t *testing.T) {
+	truncateAll(t)
+	activityID, activityIDTier := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 4)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	var activeBefore int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&activeBefore)
+	if activeBefore != 4 {
+		t.Fatalf("setup: expected active_reservations=4 before cancel, got %d", activeBefore)
+	}
+
+	if err := repo.CancelReservation(ctx, resID, userID); err != nil {
+		t.Fatalf("CancelReservation: %v", err)
+	}
+
+	var active int
+	testDB.QueryRow("SELECT active_reservations FROM ticket_stock WHERE activity_id = $1", activityID).Scan(&active)
+	if active != 0 {
+		t.Errorf("expected active_reservations=0 after releasing all 4, got %d", active)
+	}
+}
+
 // ── Checkout ──────────────────────────────────────────────────────────────────
 
 func TestCheckout_Basic(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
-	if _, err := testDB.Exec(`UPDATE activities SET price_cents = 150000, currency = 'TWD' WHERE id = $1`, activityID); err != nil {
+	activityID, activityIDTier := insertActivity(t, 10)
+	if _, err := testDB.Exec(`UPDATE ticket_tiers SET price_cents = 150000, currency = 'TWD' WHERE id = $1`, activityIDTier); err != nil {
 		t.Fatalf("set price: %v", err)
 	}
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1439,14 +1970,53 @@ func TestCheckout_Basic(t *testing.T) {
 	}
 }
 
-func TestCheckout_Idempotent_SingleOrder(t *testing.T) {
+// TestCheckout_QuantityGreaterThanOne_AmountMultiplied verifies checkout
+// snapshots amount_cents as unit price * quantity and returns Quantity in
+// the result, and that a repeat (idempotent) call returns the identical
+// snapshot including quantity.
+func TestCheckout_QuantityGreaterThanOne_AmountMultiplied(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
+	if _, err := testDB.Exec(`UPDATE ticket_tiers SET price_cents = 1000, currency = 'TWD' WHERE id = $1`, activityIDTier); err != nil {
+		t.Fatalf("set price: %v", err)
+	}
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 4)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
+	if err != nil {
+		t.Fatalf("Checkout: %v", err)
+	}
+	if result.Quantity != 4 {
+		t.Errorf("expected Quantity=4, got %d", result.Quantity)
+	}
+	if result.AmountCents != 4000 {
+		t.Errorf("expected AmountCents=4000 (1000*4), got %d", result.AmountCents)
+	}
+
+	repeat, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
+	if err != nil {
+		t.Fatalf("repeat Checkout: %v", err)
+	}
+	if repeat.Quantity != 4 || repeat.AmountCents != 4000 {
+		t.Errorf("expected idempotent repeat to return identical snapshot, got Quantity=%d AmountCents=%d", repeat.Quantity, repeat.AmountCents)
+	}
+}
+
+func TestCheckout_Idempotent_SingleOrder(t *testing.T) {
+	truncateAll(t)
+	activityID, activityIDTier := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1476,12 +2046,12 @@ func TestCheckout_Idempotent_SingleOrder(t *testing.T) {
 
 func TestCheckout_ExtendsExpiresAt(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1516,13 +2086,13 @@ func TestCheckout_NotFound(t *testing.T) {
 
 func TestCheckout_WrongUser(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	owner := insertUser(t)
 	other := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, owner, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, owner, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1535,12 +2105,12 @@ func TestCheckout_WrongUser(t *testing.T) {
 
 func TestCheckout_BannedUser(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t) // starts active
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1557,12 +2127,12 @@ func TestCheckout_BannedUser(t *testing.T) {
 
 func TestCheckout_AlreadyConfirmed(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1578,12 +2148,12 @@ func TestCheckout_AlreadyConfirmed(t *testing.T) {
 
 func TestCheckout_Expired(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, userID, -1*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, -1*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1596,12 +2166,12 @@ func TestCheckout_Expired(t *testing.T) {
 
 func TestCheckout_Cancelled(t *testing.T) {
 	truncateAll(t)
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	resID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	resID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1623,12 +2193,12 @@ func TestCheckout_Cancelled(t *testing.T) {
 func TestConcurrentCheckout_SameReservation(t *testing.T) {
 	truncateAll(t)
 
-	activityID := insertActivity(t, 10)
+	activityID, activityIDTier := insertActivity(t, 10)
 	userID := insertUser(t)
 	repo := newRepo()
 	ctx := context.Background()
 
-	reservationID, err := repo.CreateReservation(ctx, activityID, userID, 30*time.Second)
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1685,8 +2255,8 @@ func TestCheckout_IdempotencyKey_Stored(t *testing.T) {
 	ctx := context.Background()
 
 	// nil must not panic and must store SQL NULL.
-	noKeyActivity := insertActivity(t, 10)
-	noKeyRes, err := repo.CreateReservation(ctx, noKeyActivity, userID, 30*time.Second)
+	noKeyActivity, noKeyActivityTier := insertActivity(t, 10)
+	noKeyRes, err := repo.CreateReservation(ctx, noKeyActivity, noKeyActivityTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1702,8 +2272,8 @@ func TestCheckout_IdempotencyKey_Stored(t *testing.T) {
 	// A real key is stored, and a repeat call doesn't overwrite it even if a
 	// different key is (incorrectly) supplied the second time. A separate
 	// activity avoids the one-active-reservation-per-activity guard.
-	keyedActivity := insertActivity(t, 10)
-	keyedRes, err := repo.CreateReservation(ctx, keyedActivity, userID, 30*time.Second)
+	keyedActivity, keyedActivityTier := insertActivity(t, 10)
+	keyedRes, err := repo.CreateReservation(ctx, keyedActivity, keyedActivityTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -1734,13 +2304,13 @@ func TestCheckout_IdempotencyKeyConflict(t *testing.T) {
 	// Separate activities: CreateReservation forbids a second active
 	// reservation for the same user+activity, which would otherwise mask
 	// the idempotency_key conflict this test targets.
-	firstActivity := insertActivity(t, 10)
-	firstRes, err := repo.CreateReservation(ctx, firstActivity, userID, 30*time.Second)
+	firstActivity, firstActivityTier := insertActivity(t, 10)
+	firstRes, err := repo.CreateReservation(ctx, firstActivity, firstActivityTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation 1: %v", err)
 	}
-	secondActivity := insertActivity(t, 10)
-	secondRes, err := repo.CreateReservation(ctx, secondActivity, userID, 30*time.Second)
+	secondActivity, secondActivityTier := insertActivity(t, 10)
+	secondRes, err := repo.CreateReservation(ctx, secondActivity, secondActivityTier, userID, 30*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation 2: %v", err)
 	}

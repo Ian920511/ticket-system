@@ -505,12 +505,12 @@ func TestGetActiveReservations_ReturnsActive(t *testing.T) {
 	ctx := context.Background()
 
 	userID := insertUser(t)
-	activityID := insertActivity(t, 5)
+	activityID, activityIDTier := insertActivity(t, 5)
 	resID := uuid.New()
 	_, err := testDB.Exec(`
-		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
-		VALUES ($1, $2, $3, 'active', now() + interval '1 hour')
-	`, resID, activityID, userID)
+		INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, $4, 'active', now() + interval '1 hour')
+	`, resID, activityID, activityIDTier, userID)
 	if err != nil {
 		t.Fatalf("insert reservation: %v", err)
 	}
@@ -535,22 +535,22 @@ func TestGetActiveReservations_SkipsExpiredAndConfirmed(t *testing.T) {
 	ctx := context.Background()
 
 	userID := insertUser(t)
-	activityID := insertActivity(t, 5)
+	activityID, activityIDTier := insertActivity(t, 5)
 
 	// expired reservation
 	_, err := testDB.Exec(`
-		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
-		VALUES ($1, $2, $3, 'active', now() - interval '1 hour')
-	`, uuid.New(), activityID, userID)
+		INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, $4, 'active', now() - interval '1 hour')
+	`, uuid.New(), activityID, activityIDTier, userID)
 	if err != nil {
 		t.Fatalf("insert expired reservation: %v", err)
 	}
 
 	// confirmed reservation
 	_, err = testDB.Exec(`
-		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
-		VALUES ($1, $2, $3, 'confirmed', now() + interval '1 hour')
-	`, uuid.New(), activityID, userID)
+		INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, $4, 'confirmed', now() + interval '1 hour')
+	`, uuid.New(), activityID, activityIDTier, userID)
 	if err != nil {
 		t.Fatalf("insert confirmed reservation: %v", err)
 	}
@@ -585,22 +585,22 @@ func TestGetUserOrders_ReturnsOrders(t *testing.T) {
 	ctx := context.Background()
 
 	userID := insertUser(t)
-	activityID := insertActivity(t, 5)
+	activityID, activityIDTier := insertActivity(t, 5)
 	resID := uuid.New()
 	_, err := testDB.Exec(`
-		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
-		VALUES ($1, $2, $3, 'confirmed', now() + interval '1 hour')
-	`, resID, activityID, userID)
+		INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, $4, 'confirmed', now() + interval '1 hour')
+	`, resID, activityID, activityIDTier, userID)
 	if err != nil {
 		t.Fatalf("insert reservation: %v", err)
 	}
 
 	var orderID int64
 	err = testDB.QueryRow(`
-		INSERT INTO orders (activity_id, user_id, status, reservation_id)
-		VALUES ($1, $2, 'confirmed', $3)
+		INSERT INTO orders (activity_id, tier_id, user_id, status, reservation_id)
+		VALUES ($1, $2, $3, 'confirmed', $4)
 		RETURNING id
-	`, activityID, userID, resID).Scan(&orderID)
+	`, activityID, activityIDTier, userID, resID).Scan(&orderID)
 	if err != nil {
 		t.Fatalf("insert order: %v", err)
 	}

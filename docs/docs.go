@@ -60,7 +60,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Create a new ticketed activity. Admin only.",
+                "description": "Create a new ticketed activity with its first ticket tier. Admin only.",
                 "consumes": [
                     "application/json"
                 ],
@@ -73,7 +73,7 @@ const docTemplate = `{
                 "summary": "Create activity",
                 "parameters": [
                     {
-                        "description": "Activity details",
+                        "description": "Activity and first tier details",
                         "name": "body",
                         "in": "body",
                         "required": true,
@@ -187,7 +187,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Update an activity's name and total_tickets. Admin only.",
+                "description": "Update an activity's name and per-user purchase limit. Admin only.",
                 "consumes": [
                     "application/json"
                 ],
@@ -244,6 +244,204 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Activity not found",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "Rate limit exceeded",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        },
+                        "headers": {
+                            "Retry-After": {
+                                "type": "string",
+                                "description": "Seconds to wait before retrying"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/activities/{id}/tiers": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Adds one new ticket tier to an existing activity. One tier per call — batch tier creation is not supported.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "activities"
+                ],
+                "summary": "Create tier",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "example": 1,
+                        "description": "Activity ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Tier details",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/http.TierRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/repository.Tier"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden - admin only",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Activity not found",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "Rate limit exceeded",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        },
+                        "headers": {
+                            "Retry-After": {
+                                "type": "string",
+                                "description": "Seconds to wait before retrying"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/activities/{id}/tiers/{tierId}": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Updates one ticket tier. total_tickets cannot be reduced below what's already confirmed+active for that tier.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "activities"
+                ],
+                "summary": "Update tier",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "example": 1,
+                        "description": "Activity ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "example": 1,
+                        "description": "Tier ID",
+                        "name": "tierId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Updated tier details",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/http.UpdateTierRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/repository.Tier"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden - admin only",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Tier not found for this activity",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -817,7 +1015,7 @@ const docTemplate = `{
                 "summary": "Create reservation",
                 "parameters": [
                     {
-                        "description": "Activity to reserve",
+                        "description": "Activity, tier, and quantity to reserve",
                         "name": "body",
                         "in": "body",
                         "required": true,
@@ -858,7 +1056,7 @@ const docTemplate = `{
                         }
                     },
                     "409": {
-                        "description": "Sold out / already purchased / already in queue",
+                        "description": "Sold out / already purchased / already in queue / purchase limit exceeded",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -1576,6 +1774,10 @@ const docTemplate = `{
                     "type": "string",
                     "example": "pending"
                 },
+                "quantity": {
+                    "type": "integer",
+                    "example": 2
+                },
                 "reservation_id": {
                     "type": "string",
                     "example": "550e8400-e29b-41d4-a716-446655440000"
@@ -1583,28 +1785,27 @@ const docTemplate = `{
                 "status": {
                     "type": "string",
                     "example": "pending_payment"
+                },
+                "tier_id": {
+                    "type": "integer",
+                    "example": 1
                 }
             }
         },
         "http.CreateActivityRequest": {
             "type": "object",
             "properties": {
-                "currency": {
-                    "type": "string",
-                    "example": "TWD"
+                "max_tickets_per_user": {
+                    "type": "integer",
+                    "example": 4
                 },
                 "name": {
                     "type": "string",
                     "maxLength": 255,
                     "example": "Concert Night"
                 },
-                "price_cents": {
-                    "type": "integer",
-                    "example": 150000
-                },
-                "total_tickets": {
-                    "type": "integer",
-                    "example": 100
+                "tier": {
+                    "$ref": "#/definitions/http.TierRequest"
                 }
             }
         },
@@ -1612,6 +1813,14 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "activity_id": {
+                    "type": "integer",
+                    "example": 1
+                },
+                "quantity": {
+                    "type": "integer",
+                    "example": 2
+                },
+                "tier_id": {
                     "type": "integer",
                     "example": 1
                 }
@@ -1651,8 +1860,14 @@ const docTemplate = `{
                 "id": {
                     "type": "string"
                 },
+                "quantity": {
+                    "type": "integer"
+                },
                 "status": {
                     "type": "string"
+                },
+                "tier_id": {
+                    "type": "integer"
                 }
             }
         },
@@ -1854,7 +2069,7 @@ const docTemplate = `{
                 }
             }
         },
-        "http.UpdateActivityRequest": {
+        "http.TierRequest": {
             "type": "object",
             "properties": {
                 "currency": {
@@ -1863,8 +2078,42 @@ const docTemplate = `{
                 },
                 "name": {
                     "type": "string",
+                    "example": "VIP"
+                },
+                "price_cents": {
+                    "type": "integer",
+                    "example": 150000
+                },
+                "total_tickets": {
+                    "type": "integer",
+                    "example": 100
+                }
+            }
+        },
+        "http.UpdateActivityRequest": {
+            "type": "object",
+            "properties": {
+                "max_tickets_per_user": {
+                    "type": "integer",
+                    "example": 4
+                },
+                "name": {
+                    "type": "string",
                     "maxLength": 255,
                     "example": "Concert Night"
+                }
+            }
+        },
+        "http.UpdateTierRequest": {
+            "type": "object",
+            "properties": {
+                "currency": {
+                    "type": "string",
+                    "example": "TWD"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "VIP"
                 },
                 "price_cents": {
                     "type": "integer",
@@ -1904,17 +2153,20 @@ const docTemplate = `{
                 "confirmed_tickets": {
                     "type": "integer"
                 },
-                "currency": {
-                    "type": "string"
-                },
                 "id": {
+                    "type": "integer"
+                },
+                "max_tickets_per_user": {
                     "type": "integer"
                 },
                 "name": {
                     "type": "string"
                 },
-                "price_cents": {
-                    "type": "integer"
+                "tiers": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/repository.Tier"
+                    }
                 },
                 "total_tickets": {
                     "type": "integer"
@@ -1939,11 +2191,49 @@ const docTemplate = `{
                 "id": {
                     "type": "integer"
                 },
+                "quantity": {
+                    "type": "integer"
+                },
                 "reservation_id": {
                     "type": "string"
                 },
                 "status": {
                     "type": "string"
+                },
+                "tier_id": {
+                    "type": "integer"
+                }
+            }
+        },
+        "repository.Tier": {
+            "type": "object",
+            "properties": {
+                "active_reservations": {
+                    "type": "integer"
+                },
+                "activity_id": {
+                    "type": "integer"
+                },
+                "available_tickets": {
+                    "type": "integer"
+                },
+                "confirmed_tickets": {
+                    "type": "integer"
+                },
+                "currency": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "price_cents": {
+                    "type": "integer"
+                },
+                "total_tickets": {
+                    "type": "integer"
                 }
             }
         }

@@ -31,9 +31,13 @@ type mockActivityRepository struct {
 	listCapturedAfID *int64
 	updateErr        error
 	updateActivity   *repository.Activity
+	createTierErr    error
+	createTier       *repository.Tier
+	updateTierErr    error
+	updateTier       *repository.Tier
 }
 
-func (m *mockActivityRepository) CreateActivity(_ context.Context, _ string, _ int, _ int64, _ string) (*repository.Activity, error) {
+func (m *mockActivityRepository) CreateActivity(_ context.Context, _ string, _ *int, _ repository.TierInput) (*repository.Activity, error) {
 	return m.createActivity, m.createErr
 }
 
@@ -50,8 +54,16 @@ func (m *mockActivityRepository) ListActivities(_ context.Context, limit int, af
 	return m.listActivities, m.listHasMore, nil
 }
 
-func (m *mockActivityRepository) UpdateActivity(_ context.Context, _ int64, _ string, _ int, _ int64, _ string) (*repository.Activity, error) {
+func (m *mockActivityRepository) UpdateActivity(_ context.Context, _ int64, _ string, _ *int) (*repository.Activity, error) {
 	return m.updateActivity, m.updateErr
+}
+
+func (m *mockActivityRepository) CreateTier(_ context.Context, _ int64, _ repository.TierInput) (*repository.Tier, error) {
+	return m.createTier, m.createTierErr
+}
+
+func (m *mockActivityRepository) UpdateTier(_ context.Context, _ int64, _ int64, _ repository.TierInput) (*repository.Tier, error) {
+	return m.updateTier, m.updateTierErr
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -77,6 +89,30 @@ func getActivityByID(t *testing.T, id string, repo *mockActivityRepository) *htt
 	return rr
 }
 
+func postCreateTier(t *testing.T, activityID string, body string, repo *mockActivityRepository) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewActivityHandler(repo, noopLogger())
+	r := chi.NewRouter()
+	r.Post("/activities/{id}/tiers", handler.CreateTier)
+	req := httptest.NewRequest(http.MethodPost, "/activities/"+activityID+"/tiers", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
+}
+
+func putUpdateTier(t *testing.T, activityID, tierID string, body string, repo *mockActivityRepository) *httptest.ResponseRecorder {
+	t.Helper()
+	handler := apphttp.NewActivityHandler(repo, noopLogger())
+	r := chi.NewRouter()
+	r.Put("/activities/{id}/tiers/{tierId}", handler.UpdateTier)
+	req := httptest.NewRequest(http.MethodPut, "/activities/"+activityID+"/tiers/"+tierID, bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	return rr
+}
+
 // ── CreateActivity ────────────────────────────────────────────────────────────
 
 func TestCreateActivity_Success(t *testing.T) {
@@ -88,7 +124,7 @@ func TestCreateActivity_Success(t *testing.T) {
 	}
 	repo := &mockActivityRepository{createActivity: activity}
 
-	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":100}`, repo)
+	rr := postCreateActivity(t, `{"name":"Concert","tier":{"name":"General","total_tickets":100}}`, repo)
 
 	if rr.Code != http.StatusCreated {
 		t.Errorf("expected 201, got %d", rr.Code)
@@ -117,21 +153,38 @@ func TestCreateActivity_InvalidJSON(t *testing.T) {
 }
 
 func TestCreateActivity_EmptyName(t *testing.T) {
-	rr := postCreateActivity(t, `{"name":"","total_tickets":10}`, &mockActivityRepository{})
+	rr := postCreateActivity(t, `{"name":"","tier":{"name":"General","total_tickets":10}}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
 }
 
-func TestCreateActivity_ZeroTotalTickets(t *testing.T) {
-	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":0}`, &mockActivityRepository{})
+// TestCreateActivity_MissingTier proves the tier object is mandatory —
+// omitting it entirely leaves total_tickets at its zero value, which the
+// shared tier validation rejects just like an explicit total_tickets:0 would.
+func TestCreateActivity_MissingTier(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"Concert"}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
 }
 
-func TestCreateActivity_NegativeTotalTickets(t *testing.T) {
-	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":-1}`, &mockActivityRepository{})
+func TestCreateActivity_TierNameEmpty(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"Concert","tier":{"name":"","total_tickets":10}}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateActivity_ZeroTierTotalTickets(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"Concert","tier":{"name":"General","total_tickets":0}}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateActivity_NegativeTierTotalTickets(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"Concert","tier":{"name":"General","total_tickets":-1}}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
@@ -139,16 +192,17 @@ func TestCreateActivity_NegativeTotalTickets(t *testing.T) {
 
 func TestCreateActivity_WithPrice(t *testing.T) {
 	activity := &repository.Activity{
-		ID:               1,
-		Name:             "Concert",
-		PriceCents:       150000,
-		Currency:         "TWD",
+		ID:   1,
+		Name: "Concert",
+		Tiers: []*repository.Tier{
+			{ID: 1, ActivityID: 1, Name: "General", PriceCents: 150000, Currency: "TWD", TotalTickets: 100, AvailableTickets: 100},
+		},
 		TotalTickets:     100,
 		AvailableTickets: 100,
 	}
 	repo := &mockActivityRepository{createActivity: activity}
 
-	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":100,"price_cents":150000,"currency":"TWD"}`, repo)
+	rr := postCreateActivity(t, `{"name":"Concert","tier":{"name":"General","total_tickets":100,"price_cents":150000,"currency":"TWD"}}`, repo)
 
 	if rr.Code != http.StatusCreated {
 		t.Errorf("expected 201, got %d", rr.Code)
@@ -158,23 +212,59 @@ func TestCreateActivity_WithPrice(t *testing.T) {
 	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp.PriceCents != 150000 {
-		t.Errorf("expected price_cents 150000, got %d", resp.PriceCents)
+	if len(resp.Tiers) != 1 {
+		t.Fatalf("expected 1 tier, got %d", len(resp.Tiers))
 	}
-	if resp.Currency != "TWD" {
-		t.Errorf("expected currency TWD, got %q", resp.Currency)
+	if resp.Tiers[0].PriceCents != 150000 {
+		t.Errorf("expected price_cents 150000, got %d", resp.Tiers[0].PriceCents)
+	}
+	if resp.Tiers[0].Currency != "TWD" {
+		t.Errorf("expected currency TWD, got %q", resp.Tiers[0].Currency)
 	}
 }
 
-func TestCreateActivity_NegativePriceCents(t *testing.T) {
-	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":10,"price_cents":-1}`, &mockActivityRepository{})
+func TestCreateActivity_NegativeTierPriceCents(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"Concert","tier":{"name":"General","total_tickets":10,"price_cents":-1}}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
 }
 
-func TestCreateActivity_InvalidCurrency(t *testing.T) {
-	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":10,"currency":"us"}`, &mockActivityRepository{})
+func TestCreateActivity_InvalidTierCurrency(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"Concert","tier":{"name":"General","total_tickets":10,"currency":"us"}}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateActivity_MaxTicketsPerUser(t *testing.T) {
+	max := 4
+	activity := &repository.Activity{
+		ID:                1,
+		Name:              "Concert",
+		MaxTicketsPerUser: &max,
+		TotalTickets:      100,
+		AvailableTickets:  100,
+	}
+	repo := &mockActivityRepository{createActivity: activity}
+
+	rr := postCreateActivity(t, `{"name":"Concert","max_tickets_per_user":4,"tier":{"name":"General","total_tickets":100}}`, repo)
+
+	if rr.Code != http.StatusCreated {
+		t.Errorf("expected 201, got %d", rr.Code)
+	}
+
+	var resp repository.Activity
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.MaxTicketsPerUser == nil || *resp.MaxTicketsPerUser != 4 {
+		t.Errorf("expected max_tickets_per_user 4, got %v", resp.MaxTicketsPerUser)
+	}
+}
+
+func TestCreateActivity_NegativeMaxTicketsPerUser(t *testing.T) {
+	rr := postCreateActivity(t, `{"name":"Concert","max_tickets_per_user":0,"tier":{"name":"General","total_tickets":10}}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
@@ -182,7 +272,7 @@ func TestCreateActivity_InvalidCurrency(t *testing.T) {
 
 func TestCreateActivity_InternalError(t *testing.T) {
 	repo := &mockActivityRepository{createErr: errors.New("db error")}
-	rr := postCreateActivity(t, `{"name":"Concert","total_tickets":10}`, repo)
+	rr := postCreateActivity(t, `{"name":"Concert","tier":{"name":"General","total_tickets":10}}`, repo)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
 	}
@@ -190,7 +280,7 @@ func TestCreateActivity_InternalError(t *testing.T) {
 
 func TestCreateActivity_NameTooLong(t *testing.T) {
 	longName := strings.Repeat("a", 256)
-	rr := postCreateActivity(t, `{"name":"`+longName+`","total_tickets":10}`, &mockActivityRepository{})
+	rr := postCreateActivity(t, `{"name":"`+longName+`","tier":{"name":"General","total_tickets":10}}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
@@ -198,7 +288,7 @@ func TestCreateActivity_NameTooLong(t *testing.T) {
 
 func TestCreateActivity_RequestBodyTooLarge(t *testing.T) {
 	handler := apphttp.NewActivityHandler(&mockActivityRepository{}, noopLogger())
-	req := httptest.NewRequest(http.MethodPost, "/activities", strings.NewReader(`{"name":"Concert","total_tickets":100}`))
+	req := httptest.NewRequest(http.MethodPost, "/activities", strings.NewReader(`{"name":"Concert","tier":{"name":"General","total_tickets":100}}`))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	req.Body = http.MaxBytesReader(rr, req.Body, 1)
@@ -409,13 +499,13 @@ func putUpdateActivity(t *testing.T, id string, body string, repo *mockActivityR
 func TestUpdateActivity_Success(t *testing.T) {
 	activity := &repository.Activity{
 		ID:               1,
-		Name:             "Updated Concert",
+		Name:             "Renamed Concert",
 		TotalTickets:     200,
 		AvailableTickets: 200,
 	}
 	repo := &mockActivityRepository{updateActivity: activity}
 
-	rr := putUpdateActivity(t, "1", `{"name":"Updated Concert","total_tickets":200}`, repo)
+	rr := putUpdateActivity(t, "1", `{"name":"Renamed Concert"}`, repo)
 
 	if rr.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rr.Code)
@@ -428,77 +518,50 @@ func TestUpdateActivity_Success(t *testing.T) {
 	if resp.Name != activity.Name {
 		t.Errorf("expected name %q, got %q", activity.Name, resp.Name)
 	}
-	if resp.TotalTickets != activity.TotalTickets {
-		t.Errorf("expected total_tickets %d, got %d", activity.TotalTickets, resp.TotalTickets)
-	}
 }
 
 func TestUpdateActivity_InvalidID(t *testing.T) {
-	rr := putUpdateActivity(t, "abc", `{"name":"Concert","total_tickets":100}`, &mockActivityRepository{})
+	rr := putUpdateActivity(t, "abc", `{"name":"Concert"}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
 }
 
 func TestUpdateActivity_ZeroID(t *testing.T) {
-	rr := putUpdateActivity(t, "0", `{"name":"Concert","total_tickets":100}`, &mockActivityRepository{})
+	rr := putUpdateActivity(t, "0", `{"name":"Concert"}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
 }
 
 func TestUpdateActivity_EmptyName(t *testing.T) {
-	rr := putUpdateActivity(t, "1", `{"name":"","total_tickets":100}`, &mockActivityRepository{})
+	rr := putUpdateActivity(t, "1", `{"name":""}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
 }
 
-func TestUpdateActivity_ZeroTotalTickets(t *testing.T) {
-	rr := putUpdateActivity(t, "1", `{"name":"Concert","total_tickets":0}`, &mockActivityRepository{})
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("expected 400, got %d", rr.Code)
-	}
-}
-
-func TestUpdateActivity_WithPrice(t *testing.T) {
-	activity := &repository.Activity{
-		ID:               1,
-		Name:             "Updated Concert",
-		PriceCents:       999999,
-		Currency:         "USD",
-		TotalTickets:     200,
-		AvailableTickets: 200,
-	}
+func TestUpdateActivity_MaxTicketsPerUser(t *testing.T) {
+	max := 6
+	activity := &repository.Activity{ID: 1, Name: "Concert", MaxTicketsPerUser: &max}
 	repo := &mockActivityRepository{updateActivity: activity}
 
-	rr := putUpdateActivity(t, "1", `{"name":"Updated Concert","total_tickets":200,"price_cents":999999,"currency":"USD"}`, repo)
+	rr := putUpdateActivity(t, "1", `{"name":"Concert","max_tickets_per_user":6}`, repo)
 
 	if rr.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rr.Code)
 	}
-
 	var resp repository.Activity
 	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp.PriceCents != 999999 {
-		t.Errorf("expected price_cents 999999, got %d", resp.PriceCents)
-	}
-	if resp.Currency != "USD" {
-		t.Errorf("expected currency USD, got %q", resp.Currency)
+	if resp.MaxTicketsPerUser == nil || *resp.MaxTicketsPerUser != 6 {
+		t.Errorf("expected max_tickets_per_user 6, got %v", resp.MaxTicketsPerUser)
 	}
 }
 
-func TestUpdateActivity_NegativePriceCents(t *testing.T) {
-	rr := putUpdateActivity(t, "1", `{"name":"Concert","total_tickets":100,"price_cents":-1}`, &mockActivityRepository{})
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("expected 400, got %d", rr.Code)
-	}
-}
-
-func TestUpdateActivity_InvalidCurrency(t *testing.T) {
-	rr := putUpdateActivity(t, "1", `{"name":"Concert","total_tickets":100,"currency":"toolong"}`, &mockActivityRepository{})
+func TestUpdateActivity_NegativeMaxTicketsPerUser(t *testing.T) {
+	rr := putUpdateActivity(t, "1", `{"name":"Concert","max_tickets_per_user":0}`, &mockActivityRepository{})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
 	}
@@ -506,23 +569,176 @@ func TestUpdateActivity_InvalidCurrency(t *testing.T) {
 
 func TestUpdateActivity_NotFound(t *testing.T) {
 	repo := &mockActivityRepository{updateErr: appErr.ErrActivityNotFound}
-	rr := putUpdateActivity(t, "99", `{"name":"Concert","total_tickets":100}`, repo)
+	rr := putUpdateActivity(t, "99", `{"name":"Concert"}`, repo)
 	if rr.Code != http.StatusNotFound {
 		t.Errorf("expected 404, got %d", rr.Code)
 	}
 }
 
-func TestUpdateActivity_CapacityViolation(t *testing.T) {
-	repo := &mockActivityRepository{updateErr: appErr.ErrActivityCapacityViolation}
-	rr := putUpdateActivity(t, "1", `{"name":"Concert","total_tickets":1}`, repo)
+func TestUpdateActivity_InternalError(t *testing.T) {
+	repo := &mockActivityRepository{updateErr: errors.New("db error")}
+	rr := putUpdateActivity(t, "1", `{"name":"Concert"}`, repo)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// ── CreateTier ────────────────────────────────────────────────────────────────
+
+func TestCreateTier_Success(t *testing.T) {
+	tier := &repository.Tier{ID: 2, ActivityID: 1, Name: "VIP", TotalTickets: 20, AvailableTickets: 20}
+	repo := &mockActivityRepository{createTier: tier}
+
+	rr := postCreateTier(t, "1", `{"name":"VIP","total_tickets":20}`, repo)
+
+	if rr.Code != http.StatusCreated {
+		t.Errorf("expected 201, got %d", rr.Code)
+	}
+	var resp repository.Tier
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Name != "VIP" {
+		t.Errorf("expected name VIP, got %q", resp.Name)
+	}
+	if resp.TotalTickets != 20 {
+		t.Errorf("expected total_tickets 20, got %d", resp.TotalTickets)
+	}
+}
+
+func TestCreateTier_InvalidActivityID(t *testing.T) {
+	rr := postCreateTier(t, "abc", `{"name":"VIP","total_tickets":20}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateTier_EmptyName(t *testing.T) {
+	rr := postCreateTier(t, "1", `{"name":"","total_tickets":20}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateTier_ZeroTotalTickets(t *testing.T) {
+	rr := postCreateTier(t, "1", `{"name":"VIP","total_tickets":0}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateTier_NegativePriceCents(t *testing.T) {
+	rr := postCreateTier(t, "1", `{"name":"VIP","total_tickets":20,"price_cents":-1}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateTier_InvalidCurrency(t *testing.T) {
+	rr := postCreateTier(t, "1", `{"name":"VIP","total_tickets":20,"currency":"us"}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateTier_InvalidJSON(t *testing.T) {
+	rr := postCreateTier(t, "1", `not-json`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+// TestCreateTier_ActivityNotFound proves a tier posted against a
+// non-existent activity is rejected, not silently created orphaned.
+func TestCreateTier_ActivityNotFound(t *testing.T) {
+	repo := &mockActivityRepository{createTierErr: appErr.ErrActivityNotFound}
+	rr := postCreateTier(t, "99", `{"name":"VIP","total_tickets":20}`, repo)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rr.Code)
+	}
+}
+
+func TestCreateTier_InternalError(t *testing.T) {
+	repo := &mockActivityRepository{createTierErr: errors.New("db error")}
+	rr := postCreateTier(t, "1", `{"name":"VIP","total_tickets":20}`, repo)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// ── UpdateTier ────────────────────────────────────────────────────────────────
+
+func TestUpdateTier_Success(t *testing.T) {
+	tier := &repository.Tier{ID: 2, ActivityID: 1, Name: "VIP Gold", PriceCents: 999999, Currency: "USD", TotalTickets: 30}
+	repo := &mockActivityRepository{updateTier: tier}
+
+	rr := putUpdateTier(t, "1", "2", `{"name":"VIP Gold","total_tickets":30,"price_cents":999999,"currency":"USD"}`, repo)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rr.Code)
+	}
+	var resp repository.Tier
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Name != "VIP Gold" {
+		t.Errorf("expected name %q, got %q", "VIP Gold", resp.Name)
+	}
+	if resp.PriceCents != 999999 {
+		t.Errorf("expected price_cents 999999, got %d", resp.PriceCents)
+	}
+}
+
+func TestUpdateTier_InvalidActivityID(t *testing.T) {
+	rr := putUpdateTier(t, "abc", "2", `{"name":"VIP","total_tickets":20}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUpdateTier_InvalidTierID(t *testing.T) {
+	rr := putUpdateTier(t, "1", "abc", `{"name":"VIP","total_tickets":20}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUpdateTier_EmptyName(t *testing.T) {
+	rr := putUpdateTier(t, "1", "2", `{"name":"","total_tickets":20}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUpdateTier_ZeroTotalTickets(t *testing.T) {
+	rr := putUpdateTier(t, "1", "2", `{"name":"VIP","total_tickets":0}`, &mockActivityRepository{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+// TestUpdateTier_NotFound covers both "no such tier" and "tier belongs to a
+// different activity" — the repository maps both to the same sentinel since
+// the caller-visible behavior (and correct HTTP status) is identical.
+func TestUpdateTier_NotFound(t *testing.T) {
+	repo := &mockActivityRepository{updateTierErr: appErr.ErrTierNotFound}
+	rr := putUpdateTier(t, "1", "99", `{"name":"VIP","total_tickets":20}`, repo)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rr.Code)
+	}
+}
+
+func TestUpdateTier_CapacityViolation(t *testing.T) {
+	repo := &mockActivityRepository{updateTierErr: appErr.ErrTierCapacityViolation}
+	rr := putUpdateTier(t, "1", "2", `{"name":"VIP","total_tickets":1}`, repo)
 	if rr.Code != http.StatusConflict {
 		t.Errorf("expected 409, got %d", rr.Code)
 	}
 }
 
-func TestUpdateActivity_InternalError(t *testing.T) {
-	repo := &mockActivityRepository{updateErr: errors.New("db error")}
-	rr := putUpdateActivity(t, "1", `{"name":"Concert","total_tickets":100}`, repo)
+func TestUpdateTier_InternalError(t *testing.T) {
+	repo := &mockActivityRepository{updateTierErr: errors.New("db error")}
+	rr := putUpdateTier(t, "1", "2", `{"name":"VIP","total_tickets":20}`, repo)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
 	}

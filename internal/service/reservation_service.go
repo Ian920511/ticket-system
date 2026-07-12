@@ -24,7 +24,7 @@ var serviceTracer = tracing.Tracer("ticket-system/service")
 
 // reservationRepository is the subset of repository.ReservationRepo used by ReservationService.
 type reservationRepository interface {
-	CreateReservation(ctx context.Context, activityID int64, userID uuid.UUID, ttl time.Duration) (uuid.UUID, error)
+	CreateReservation(ctx context.Context, activityID int64, tierID int64, userID uuid.UUID, ttl time.Duration, quantity int64) (uuid.UUID, error)
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 	GetReservationByID(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
 	CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
@@ -66,13 +66,17 @@ func NewReservationService(
 func (s *ReservationService) CreateReservation(
 	ctx context.Context,
 	activityID int64,
+	tierID int64,
 	userID uuid.UUID,
+	quantity int64,
 ) (uuid.UUID, error) {
 	ctx, span := serviceTracer.Start(ctx, "ReservationService.CreateReservation",
 		trace.WithSpanKind(trace.SpanKindInternal),
 		trace.WithAttributes(
 			attribute.Int64("activity.id", activityID),
+			attribute.Int64("tier.id", tierID),
 			attribute.String("user.id", userID.String()),
+			attribute.Int64("reservation.quantity", quantity),
 		),
 	)
 	defer span.End()
@@ -84,7 +88,7 @@ func (s *ReservationService) CreateReservation(
 	var id uuid.UUID
 	err := retry.Do(ctx, s.retryPolicy, isRetryable, func() error {
 		var e error
-		id, e = s.attemptCreateReservation(ctx, activityID, userID)
+		id, e = s.attemptCreateReservation(ctx, activityID, tierID, userID, quantity)
 		return e
 	})
 	if err != nil {
@@ -99,7 +103,9 @@ func (s *ReservationService) CreateReservation(
 func (s *ReservationService) attemptCreateReservation(
 	ctx context.Context,
 	activityID int64,
+	tierID int64,
 	userID uuid.UUID,
+	quantity int64,
 ) (uuid.UUID, error) {
 	token, err := s.queue.Enqueue(ctx, userID.String())
 	if err != nil {
@@ -133,13 +139,15 @@ func (s *ReservationService) attemptCreateReservation(
 	// Mark the boundary between queue wait and DB work in the parent span.
 	trace.SpanFromContext(ctx).AddEvent("queue.wait.done")
 
-	id, err := s.reservationRepo.CreateReservation(ctx, activityID, userID, s.reservationTTL)
+	id, err := s.reservationRepo.CreateReservation(ctx, activityID, tierID, userID, s.reservationTTL, quantity)
 	if err != nil {
 		switch {
 		case errors.Is(err, appErr.ErrSoldOut):
 			metrics.ReservationCreateTotal.WithLabelValues("sold_out").Inc()
 		case errors.Is(err, appErr.ErrAlreadyPurchased):
 			metrics.ReservationCreateTotal.WithLabelValues("already_purchased").Inc()
+		case errors.Is(err, appErr.ErrPurchaseLimitExceeded):
+			metrics.ReservationCreateTotal.WithLabelValues("purchase_limit_exceeded").Inc()
 		default:
 			metrics.ReservationCreateTotal.WithLabelValues("error").Inc()
 		}

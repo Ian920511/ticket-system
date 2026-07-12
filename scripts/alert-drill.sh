@@ -16,12 +16,13 @@
 #
 # HOW THE DRIFT IS INJECTED: internal/repository/reservation_repo.go's
 # ExpireReservationsBatch only returns ErrActiveReservationsDrift when it
-# tries to decrement ticket_stock.active_reservations for an activity below
-# what the counter can cover (`WHERE active_reservations >= $2` matches 0
-# rows). So this script inserts one already-expired 'active' reservation
-# row (bypassing the app, same technique internal/repository's own
-# integration tests use for pre-expired fixtures) and zeroes that
-# activity's active_reservations counter, guaranteeing the very next
+# tries to decrement ticket_stock.active_reservations for a (activity, tier)
+# row below what the counter can cover (`WHERE active_reservations >= $2`
+# matches 0 rows) — ticket_stock is keyed by tier since R-31 (ticket tiers),
+# not by activity alone. So this script inserts one already-expired 'active'
+# reservation row (bypassing the app, same technique internal/repository's
+# own integration tests use for pre-expired fixtures) and zeroes that
+# tier's active_reservations counter, guaranteeing the very next
 # CleanupService tick's decrement attempt fails that guard.
 #
 # SELF-HEALING: internal/service/cleanup_service.go's runOnce() calls
@@ -63,26 +64,27 @@ current_drift_total() {
 
 t0=$(date +%s)
 
-# --- 1. Pick a target activity + user, capture baselines -------------------
+# --- 1. Pick a target activity/tier + user, capture baselines --------------
 # MUST have real headroom (total - confirmed - active > 0), not just "any
-# activity": ReconcileCounters recomputes active_reservations for every
-# activity in ticket_stock in a single UPDATE, and that UPDATE is all-or-
-# nothing — one activity whose recomputed count would violate
-# chk_ts_active_plus_confirmed_le_total (e.g. a sold-out activity, where
+# tier": ReconcileCounters recomputes active_reservations for every
+# (activity, tier) row in ticket_stock in a single UPDATE, and that UPDATE
+# is all-or-nothing — one tier whose recomputed count would violate
+# chk_ts_active_plus_confirmed_le_total (e.g. a sold-out tier, where
 # total_quantity == confirmed_quantity) makes the ENTIRE statement fail,
-# permanently blocking drift reconciliation for every OTHER activity too,
+# permanently blocking drift reconciliation for every OTHER tier too,
 # every tick, until that one row is fixed. Confirmed the hard way: an
 # earlier version of this script picked activity_id via plain
 # `ORDER BY activity_id LIMIT 1` with no headroom check, happened to land
 # on a sold-out activity, and silently wedged this exact mechanism system-
 # wide for several minutes. Ordering by headroom DESC also picks the
 # safest possible target, not just an adequate one.
-log "Picking a target activity/user and capturing baselines..."
-activity_id="$(run_psql "SELECT activity_id FROM ticket_stock WHERE total_quantity - confirmed_quantity - active_reservations > 0 ORDER BY (total_quantity - confirmed_quantity - active_reservations) DESC LIMIT 1;" | tr -d '[:space:]')"
+log "Picking a target activity/tier/user and capturing baselines..."
+read -r activity_id tier_id <<< "$(run_psql "SELECT activity_id, tier_id FROM ticket_stock WHERE total_quantity - confirmed_quantity - active_reservations > 0 ORDER BY (total_quantity - confirmed_quantity - active_reservations) DESC LIMIT 1;" | tr -d '[:space:]' | tr '|' ' ')"
 user_id="$(run_psql "SELECT id FROM users LIMIT 1;" | tr -d '[:space:]')"
 [ -n "$activity_id" ] || fail "no ticket_stock row with available headroom found in the dev DB — seed it first (go run ./cmd/seed)"
+[ -n "$tier_id" ] || fail "no tier_id resolved for the picked ticket_stock row"
 [ -n "$user_id" ] || fail "no users found in the dev DB — seed it first (go run ./cmd/seed)"
-log "Using activity_id=$activity_id user_id=$user_id"
+log "Using activity_id=$activity_id tier_id=$tier_id user_id=$user_id"
 
 baseline_drift="$(current_drift_total)"
 baseline_drift="${baseline_drift:-0}"
@@ -98,7 +100,7 @@ t1=$(date +%s)
 # reservation against the still-correct counter *before* the second call
 # zeroed it — net effect: no drift, a false negative on this whole drill.
 log "Injecting drift (phantom expired reservation + zeroed active_reservations counter, atomically)..."
-run_psql "BEGIN; INSERT INTO reservations (id, activity_id, status, expires_at, user_id) VALUES (gen_random_uuid(), $activity_id, 'active', now() - interval '1 minute', '$user_id'); UPDATE ticket_stock SET active_reservations = 0 WHERE activity_id = $activity_id; COMMIT;" >/dev/null
+run_psql "BEGIN; INSERT INTO reservations (id, activity_id, tier_id, status, expires_at, user_id) VALUES (gen_random_uuid(), $activity_id, $tier_id, 'active', now() - interval '1 minute', '$user_id'); UPDATE ticket_stock SET active_reservations = 0 WHERE activity_id = $activity_id AND tier_id = $tier_id; COMMIT;" >/dev/null
 log "Drift injected."
 t2=$(date +%s)
 

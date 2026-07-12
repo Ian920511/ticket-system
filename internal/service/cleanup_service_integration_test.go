@@ -76,7 +76,7 @@ func truncateAllSvc(t *testing.T) {
 	}
 }
 
-func insertActivitySvc(t *testing.T, totalTickets int) int64 {
+func insertActivitySvc(t *testing.T, totalTickets int) (int64, int64) {
 	t.Helper()
 	var id int64
 	err := testDB.QueryRow(
@@ -86,13 +86,21 @@ func insertActivitySvc(t *testing.T, totalTickets int) int64 {
 	if err != nil {
 		t.Fatalf("insertActivity: %v", err)
 	}
+	var tierID int64
+	err = testDB.QueryRow(
+		`INSERT INTO ticket_tiers (activity_id, name, price_cents, currency) VALUES ($1, 'General', 0, 'TWD') RETURNING id`,
+		id,
+	).Scan(&tierID)
+	if err != nil {
+		t.Fatalf("insertActivity ticket_tiers: %v", err)
+	}
 	if _, err := testDB.Exec(
-		`INSERT INTO ticket_stock (activity_id, total_quantity) VALUES ($1, $2)`,
-		id, totalTickets,
+		`INSERT INTO ticket_stock (activity_id, tier_id, total_quantity) VALUES ($1, $2, $3)`,
+		id, tierID, totalTickets,
 	); err != nil {
 		t.Fatalf("insertActivity ticket_stock: %v", err)
 	}
-	return id
+	return id, tierID
 }
 
 func insertUserSvc(t *testing.T) uuid.UUID {
@@ -144,9 +152,9 @@ func TestCleanupServiceRealDB_NothingToExpire(t *testing.T) {
 	repo := repository.NewReservationRepo(testDB)
 	svc := newCleanupSvcDB(repo, 10)
 
-	actID := insertActivitySvc(t, 5)
+	actID, actIDTier := insertActivitySvc(t, 5)
 	userID := insertUserSvc(t)
-	resID, err := repo.CreateReservation(ctx, actID, userID, 24*time.Hour)
+	resID, err := repo.CreateReservation(ctx, actID, actIDTier, userID, 24*time.Hour, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
@@ -171,12 +179,12 @@ func TestCleanupServiceRealDB_ExpiresActiveReservations(t *testing.T) {
 	repo := repository.NewReservationRepo(testDB)
 	svc := newCleanupSvcDB(repo, 10)
 
-	actID := insertActivitySvc(t, 5)
+	actID, actIDTier := insertActivitySvc(t, 5)
 
 	// 3 reservations that are already expired (negative TTL).
 	var expiredIDs [3]uuid.UUID
 	for i := range expiredIDs {
-		id, err := repo.CreateReservation(ctx, actID, insertUserSvc(t), -1*time.Second)
+		id, err := repo.CreateReservation(ctx, actID, actIDTier, insertUserSvc(t), -1*time.Second, 1)
 		if err != nil {
 			t.Fatalf("CreateReservation expired[%d]: %v", i, err)
 		}
@@ -184,7 +192,7 @@ func TestCleanupServiceRealDB_ExpiresActiveReservations(t *testing.T) {
 	}
 
 	// 1 non-expired reservation that must survive the cleanup.
-	activeID, err := repo.CreateReservation(ctx, actID, insertUserSvc(t), 24*time.Hour)
+	activeID, err := repo.CreateReservation(ctx, actID, actIDTier, insertUserSvc(t), 24*time.Hour, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation active: %v", err)
 	}
@@ -213,20 +221,20 @@ func TestCleanupServiceRealDB_SkipsConfirmedReservations(t *testing.T) {
 	repo := repository.NewReservationRepo(testDB)
 	svc := newCleanupSvcDB(repo, 10)
 
-	actID := insertActivitySvc(t, 5)
+	actID, actIDTier := insertActivitySvc(t, 5)
 
 	// Insert a confirmed reservation directly via SQL (bypasses business logic).
 	confirmedID := uuid.New()
 	_, err := testDB.Exec(`
-		INSERT INTO reservations (id, activity_id, user_id, status, expires_at)
-		VALUES ($1, $2, $3, 'confirmed', now() - interval '1 hour')
-	`, confirmedID, actID, insertUserSvc(t))
+		INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at)
+		VALUES ($1, $2, $3, $4, 'confirmed', now() - interval '1 hour')
+	`, confirmedID, actID, actIDTier, insertUserSvc(t))
 	if err != nil {
 		t.Fatalf("insert confirmed reservation: %v", err)
 	}
 
 	// 1 expired active reservation — this one should be cleaned up.
-	expiredID, err := repo.CreateReservation(ctx, actID, insertUserSvc(t), -1*time.Second)
+	expiredID, err := repo.CreateReservation(ctx, actID, actIDTier, insertUserSvc(t), -1*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation expired: %v", err)
 	}
@@ -250,19 +258,19 @@ func TestCleanupServiceRealDB_MultipleActivities(t *testing.T) {
 	repo := repository.NewReservationRepo(testDB)
 	svc := newCleanupSvcDB(repo, 10)
 
-	act1 := insertActivitySvc(t, 3)
-	act2 := insertActivitySvc(t, 3)
+	act1, act1Tier := insertActivitySvc(t, 3)
+	act2, act2Tier := insertActivitySvc(t, 3)
 
 	var act1IDs [2]uuid.UUID
 	for i := range act1IDs {
-		id, err := repo.CreateReservation(ctx, act1, insertUserSvc(t), -1*time.Second)
+		id, err := repo.CreateReservation(ctx, act1, act1Tier, insertUserSvc(t), -1*time.Second, 1)
 		if err != nil {
 			t.Fatalf("CreateReservation act1[%d]: %v", i, err)
 		}
 		act1IDs[i] = id
 	}
 
-	act2ID, err := repo.CreateReservation(ctx, act2, insertUserSvc(t), -1*time.Second)
+	act2ID, err := repo.CreateReservation(ctx, act2, act2Tier, insertUserSvc(t), -1*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation act2: %v", err)
 	}
@@ -295,12 +303,12 @@ func TestCleanupServiceRealDB_DriftReconcile(t *testing.T) {
 	repo := repository.NewReservationRepo(testDB)
 	svc := newCleanupSvcDB(repo, 10)
 
-	actID := insertActivitySvc(t, 5)
+	actID, actIDTier := insertActivitySvc(t, 5)
 
 	// Create 2 expired reservations → active_reservations = 2.
 	var resIDs [2]uuid.UUID
 	for i := range resIDs {
-		id, err := repo.CreateReservation(ctx, actID, insertUserSvc(t), -1*time.Second)
+		id, err := repo.CreateReservation(ctx, actID, actIDTier, insertUserSvc(t), -1*time.Second, 1)
 		if err != nil {
 			t.Fatalf("CreateReservation[%d]: %v", i, err)
 		}
@@ -350,7 +358,7 @@ func TestCleanupServiceRealDB_PoisonedActivityQuarantined(t *testing.T) {
 	// 1 active + 1 confirmed > 1 total: the counter (0) can never be
 	// reconciled to actual (1) under the CHECK constraint, and the expire
 	// decrement's guard (active_reservations >= 1) can never pass.
-	poisoned := insertActivitySvc(t, 1)
+	poisoned, poisonedTier := insertActivitySvc(t, 1)
 	if _, err := testDB.Exec(
 		`UPDATE ticket_stock SET confirmed_quantity = 1 WHERE activity_id = $1`, poisoned,
 	); err != nil {
@@ -358,16 +366,16 @@ func TestCleanupServiceRealDB_PoisonedActivityQuarantined(t *testing.T) {
 	}
 	phantom := uuid.New()
 	if _, err := testDB.Exec(
-		`INSERT INTO reservations (id, activity_id, status, expires_at, user_id)
-		 VALUES ($1, $2, 'active', now() - interval '1 minute', $3)`,
-		phantom, poisoned, insertUserSvc(t),
+		`INSERT INTO reservations (id, activity_id, tier_id, status, expires_at, user_id)
+		 VALUES ($1, $2, $3, 'active', now() - interval '1 minute', $4)`,
+		phantom, poisoned, poisonedTier, insertUserSvc(t),
 	); err != nil {
 		t.Fatalf("inject phantom reservation: %v", err)
 	}
 
 	// Healthy activity with a genuinely expired reservation.
-	healthy := insertActivitySvc(t, 5)
-	healthyRes, err := repo.CreateReservation(ctx, healthy, insertUserSvc(t), -1*time.Second)
+	healthy, healthyTier := insertActivitySvc(t, 5)
+	healthyRes, err := repo.CreateReservation(ctx, healthy, healthyTier, insertUserSvc(t), -1*time.Second, 1)
 	if err != nil {
 		t.Fatalf("CreateReservation healthy: %v", err)
 	}

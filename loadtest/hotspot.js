@@ -29,6 +29,8 @@
  *   ACTIVITY_ID     use this existing activity instead of creating one —
  *                   for runs that pre-populate rows against the activity
  *                   before measuring (e.g. R-16's 15k-active-row regime)
+ *   TIER_ID         tier to reserve against when ACTIVITY_ID is set
+ *                   (required together with ACTIVITY_ID; ignored otherwise)
  *
  * Run examples:
  *   k6 run loadtest/hotspot.js
@@ -99,11 +101,17 @@ export function setup() {
   }
 
   let activityId = Number(__ENV.ACTIVITY_ID) || 0;
+  let tierId = Number(__ENV.TIER_ID) || 0;
   if (!activityId) {
-    activityId = createActivity(`Hotspot ${MODE} ${Date.now()}`, TOTAL_TICKETS, adminToken);
-    if (!activityId) {
+    const activity = createActivity(`Hotspot ${MODE} ${Date.now()}`, TOTAL_TICKETS, adminToken);
+    if (!activity) {
       throw new Error('Failed to create hotspot activity in setup()');
     }
+    activityId = activity.id;
+    tierId = activity.tierId;
+  }
+  if (!tierId) {
+    throw new Error('TIER_ID is required when ACTIVITY_ID is set');
   }
 
   const stamp = Date.now();
@@ -122,7 +130,7 @@ export function setup() {
     tokens.push(token);
   }
 
-  return { activityId, tokens };
+  return { activityId, tierId, tokens };
 }
 
 // ── churn: reserve→cancel loop, stock never exhausted ────────────────────────
@@ -130,7 +138,7 @@ export function setup() {
 export function churn(data) {
   const token = data.tokens[(__VU - 1) % data.tokens.length];
 
-  const resId = createReservation(data.activityId, token);
+  const resId = createReservation(data.activityId, data.tierId, token);
   if (!resId) {
     // Lost-cancel orphan (this user already holds an active reservation) —
     // wait out a slice of RESERVATION_TTL instead of hammering 409s.
@@ -147,16 +155,16 @@ export function sellout(data) {
   // each pooled user exactly one attempt regardless of which VU runs it.
   const token = data.tokens[exec.scenario.iterationInTest % data.tokens.length];
 
-  const res = createReservationRaw(data.activityId, token);
+  const res = createReservationRaw(data.activityId, data.tierId, token);
   reserveOutcome.add(1, { status: String(res.status) });
 }
 
 // The util helper collapses non-201 to null; the sellout acceptance needs the
 // raw status to bucket outcomes, so it posts directly.
-function createReservationRaw(activityId, token) {
+function createReservationRaw(activityId, tierId, token) {
   return http.post(
     `${baseURL()}/v1/reservations`,
-    JSON.stringify({ activity_id: activityId }),
+    JSON.stringify({ activity_id: activityId, tier_id: tierId, quantity: 1 }),
     {
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       tags: { name: 'create_reservation' },

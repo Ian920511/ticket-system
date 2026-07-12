@@ -50,7 +50,7 @@ type mockReservationService struct {
 	checkoutFn     func(ctx context.Context) (repository.CheckoutResult, payment.PaymentIntent, error) // optional ctx-aware override
 }
 
-func (m *mockReservationService) CreateReservation(ctx context.Context, _ int64, _ uuid.UUID) (uuid.UUID, error) {
+func (m *mockReservationService) CreateReservation(ctx context.Context, _ int64, _ int64, _ uuid.UUID, _ int64) (uuid.UUID, error) {
 	if m.createFn != nil {
 		return m.createFn(ctx)
 	}
@@ -147,7 +147,7 @@ func TestCreateReservation_Success(t *testing.T) {
 	reservationID := uuid.New()
 	svc := &mockReservationService{createID: reservationID}
 
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 
 	if rr.Code != http.StatusCreated {
 		t.Errorf("expected 201, got %d", rr.Code)
@@ -181,9 +181,47 @@ func TestCreateReservation_NegativeActivityID(t *testing.T) {
 	}
 }
 
+func TestCreateReservation_ZeroTierID(t *testing.T) {
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 0, "quantity": 1}`, &mockReservationService{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateReservation_NegativeTierID(t *testing.T) {
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": -1, "quantity": 1}`, &mockReservationService{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+// TestCreateReservation_MissingTierID proves tier_id is mandatory, not an
+// optional field that defaults to "any tier" — omitting it entirely must be
+// rejected the same as an explicit tier_id:0.
+func TestCreateReservation_MissingTierID(t *testing.T) {
+	rr := postCreateReservation(t, `{"activity_id": 1, "quantity": 1}`, &mockReservationService{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateReservation_ZeroQuantity(t *testing.T) {
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 0}`, &mockReservationService{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateReservation_NegativeQuantity(t *testing.T) {
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": -1}`, &mockReservationService{})
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
 func TestCreateReservation_RetryExceed(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrRetryExceed}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusTooManyRequests {
 		t.Errorf("expected 429, got %d", rr.Code)
 	}
@@ -194,7 +232,7 @@ func TestCreateReservation_RetryExceed(t *testing.T) {
 
 func TestCreateReservation_QueueFull(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrQueueFull}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusTooManyRequests {
 		t.Errorf("expected 429, got %d", rr.Code)
 	}
@@ -205,7 +243,7 @@ func TestCreateReservation_QueueFull(t *testing.T) {
 
 func TestCreateReservation_QueueTimeout(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrQueueTimeout}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusRequestTimeout {
 		t.Errorf("expected 408, got %d", rr.Code)
 	}
@@ -213,7 +251,7 @@ func TestCreateReservation_QueueTimeout(t *testing.T) {
 
 func TestCreateReservation_SoldOut(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrSoldOut}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusConflict {
 		t.Errorf("expected 409, got %d", rr.Code)
 	}
@@ -221,7 +259,18 @@ func TestCreateReservation_SoldOut(t *testing.T) {
 
 func TestCreateReservation_AlreadyPurchased(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrAlreadyPurchased}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("expected 409, got %d", rr.Code)
+	}
+}
+
+// TestCreateReservation_PurchaseLimitExceeded verifies the per-user
+// cross-tier ticket limit maps to 409, same as sold-out/already-purchased —
+// all three are "you cannot complete this purchase" outcomes, not server errors.
+func TestCreateReservation_PurchaseLimitExceeded(t *testing.T) {
+	svc := &mockReservationService{createErr: appErr.ErrPurchaseLimitExceeded}
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusConflict {
 		t.Errorf("expected 409, got %d", rr.Code)
 	}
@@ -229,7 +278,7 @@ func TestCreateReservation_AlreadyPurchased(t *testing.T) {
 
 func TestCreateReservation_AlreadyInQueue(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrAlreadyInQueue}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusConflict {
 		t.Errorf("expected 409, got %d", rr.Code)
 	}
@@ -237,7 +286,7 @@ func TestCreateReservation_AlreadyInQueue(t *testing.T) {
 
 func TestCreateReservation_InternalError(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrActiveReservationsDrift}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
 	}
@@ -245,7 +294,7 @@ func TestCreateReservation_InternalError(t *testing.T) {
 
 func TestCreateReservation_UserBanned(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrUserBanned}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusForbidden {
 		t.Errorf("expected 403, got %d", rr.Code)
 	}
@@ -257,7 +306,7 @@ func TestCreateReservation_UserBanned(t *testing.T) {
 // to 403, not fall through to a default 500.
 func TestCreateReservation_Forbidden(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrForbidden}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusForbidden {
 		t.Errorf("expected 403, got %d", rr.Code)
 	}
@@ -265,7 +314,7 @@ func TestCreateReservation_Forbidden(t *testing.T) {
 
 func TestCreateReservation_QueueClosed(t *testing.T) {
 	svc := &mockReservationService{createErr: appErr.ErrQueueClosed}
-	rr := postCreateReservation(t, `{"activity_id": 1}`, svc)
+	rr := postCreateReservation(t, `{"activity_id": 1, "tier_id": 1, "quantity": 1}`, svc)
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Errorf("expected 503, got %d", rr.Code)
 	}
@@ -281,7 +330,7 @@ func TestCreateReservation_RequestTimeout(t *testing.T) {
 	}}
 	handler := apphttp.NewReservationHandler(svc, 30*time.Millisecond, noopLogger())
 
-	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(`{"activity_id": 1}`))
+	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(`{"activity_id": 1, "tier_id": 1, "quantity": 1}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = withAuthUser(req)
 	rr := httptest.NewRecorder()
@@ -310,7 +359,7 @@ func TestCreateReservation_RequestTimeout_TxAlreadyDone(t *testing.T) {
 	}}
 	handler := apphttp.NewReservationHandler(svc, 30*time.Millisecond, noopLogger())
 
-	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(`{"activity_id": 1}`))
+	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(`{"activity_id": 1, "tier_id": 1, "quantity": 1}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = withAuthUser(req)
 	rr := httptest.NewRecorder()
@@ -333,7 +382,7 @@ func TestCreateReservation_RequestTimeout_DriverTxCancelled(t *testing.T) {
 	}}
 	handler := apphttp.NewReservationHandler(svc, 30*time.Millisecond, noopLogger())
 
-	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(`{"activity_id": 1}`))
+	req := httptest.NewRequest(http.MethodPost, "/reservations", bytes.NewBufferString(`{"activity_id": 1, "tier_id": 1, "quantity": 1}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = withAuthUser(req)
 	rr := httptest.NewRecorder()
@@ -382,7 +431,7 @@ func TestConfirmReservation_RequestTimeout_DriverShapedError(t *testing.T) {
 
 func TestCreateReservation_RequestBodyTooLarge(t *testing.T) {
 	handler := apphttp.NewReservationHandler(&mockReservationService{}, testRequestTimeout, noopLogger())
-	req := httptest.NewRequest(http.MethodPost, "/reservations", strings.NewReader(`{"activity_id":1}`))
+	req := httptest.NewRequest(http.MethodPost, "/reservations", strings.NewReader(`{"activity_id":1,"tier_id":1,"quantity":1}`))
 	req.Header.Set("Content-Type", "application/json")
 	req = withAuthUser(req)
 	rr := httptest.NewRecorder()
@@ -469,6 +518,7 @@ func TestGetReservation_Success(t *testing.T) {
 	res := &repository.Reservation{
 		ID:         resID,
 		ActivityID: 1,
+		TierID:     2,
 		UserID:     uuid.New(),
 		Status:     "active",
 		ExpiresAt:  time.Now().Add(5 * time.Minute),
@@ -486,6 +536,9 @@ func TestGetReservation_Success(t *testing.T) {
 	}
 	if resp["status"] != "active" {
 		t.Errorf("unexpected status: %v", resp["status"])
+	}
+	if resp["tier_id"] != float64(2) {
+		t.Errorf("unexpected tier_id: %v", resp["tier_id"])
 	}
 }
 

@@ -83,14 +83,14 @@ export function setup() {
   }
 
   // Default 17,000 tickets: enough that the load test won't exhaust them.
-  const id = createActivity('Load Test Event', TOTAL_TICKETS, token);
-  if (!id) {
+  const activity = createActivity('Load Test Event', TOTAL_TICKETS, token);
+  if (!activity) {
     throw new Error('Failed to create activity in setup()');
   }
 
   // Fetch the first page to grab an id for detail requests.
   const res = http.get(`${BASE_URL}/v1/activities`);
-  let browsId = id;
+  let browsId = activity.id;
   if (res.status === 200) {
     const body = res.json();
     if (body && body.activities && body.activities.length > 0) {
@@ -98,7 +98,7 @@ export function setup() {
     }
   }
 
-  return { activityId: id, firstActivityId: browsId };
+  return { activityId: activity.id, tierId: activity.tierId, firstActivityId: browsId };
 }
 
 // ── browse scenario ──────────────────────────────────────────────────────────
@@ -131,7 +131,7 @@ export function reservationFlow(data) {
     return;
   }
 
-  const resId = createReservation(data.activityId, token);
+  const resId = createReservation(data.activityId, data.tierId, token);
   if (!resId) {
     // 409 Conflict (sold out or duplicate) is expected under load — not an error.
     sleep(1);

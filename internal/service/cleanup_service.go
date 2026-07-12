@@ -16,7 +16,7 @@ import (
 
 // cleanupRepository is the subset of repository.ReservationRepo used by CleanupService.
 type cleanupRepository interface {
-	ExpireReservationsBatch(ctx context.Context, limit int, excludeActivityIDs []int64) (int64, error)
+	ExpireReservationsBatch(ctx context.Context, limit int, excludeTierIDs []int64) (int64, error)
 	ReconcileCounters(ctx context.Context) (fixed int64, failed []int64, err error)
 }
 
@@ -82,9 +82,9 @@ func (s *CleanupService) runOnce(ctx context.Context) {
 	var totalExpired int64
 	batchCount := 0
 	driftReconciled := false // reconcile at most once per tick
-	// Tick-local: activities whose counters ReconcileCounters could not
+	// Tick-local: ticket tiers whose counters ReconcileCounters could not
 	// repair (CHECK-violating reality). Excluded from expire batches for the
-	// rest of this tick so one corrupt activity can't wedge everyone else's
+	// rest of this tick so one corrupt tier can't wedge everyone else's
 	// expiry; next tick retries from scratch.
 	var quarantine []int64
 
@@ -99,12 +99,12 @@ func (s *CleanupService) runOnce(ctx context.Context) {
 					break
 				}
 				metrics.CounterDriftReconcileTotal.Add(float64(fixed))
-				s.logger.WarnContext(ctx, "counter drift reconciled", "activities_fixed", fixed)
+				s.logger.WarnContext(ctx, "counter drift reconciled", "tiers_fixed", fixed)
 				if len(failed) > 0 {
 					metrics.CounterReconcileFailedTotal.Add(float64(len(failed)))
 					quarantine = failed
 					s.logger.ErrorContext(ctx, "counter reconciliation rejected by CHECK constraint — data corruption suspected, manual intervention required",
-						"activity_ids", failed)
+						"tier_ids", failed)
 				}
 				driftReconciled = true
 				continue
