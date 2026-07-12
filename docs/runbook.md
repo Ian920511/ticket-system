@@ -713,11 +713,15 @@ docker compose --profile loadtest run --rm k6 run /scripts/load.js
 ### CI Pipeline
 
 GitHub Actions runs on every push/PR:
-1. `lint` — golangci-lint + govulncheck
+1. `lint` — golangci-lint + govulncheck + gitleaks secret scan (full git history, R-30)
 2. `test-unit` — no external deps, coverage ≥60%
 3. `test-integration` — postgres + redis services, coverage ≥55%
 4. `test-e2e` — full flow, coverage ≥25%
-5. `build` — build image (loaded locally, not pushed) → SBOM → Trivy scan → push to ghcr.io only if the scan passes (on push to main; CRITICAL/HIGH fixable CVEs block the push, not just the job)
+5. `build` — build image (loaded locally, not pushed) → SBOM → Trivy scan → push to ghcr.io only if the scan passes (on push to main; CRITICAL/HIGH fixable CVEs block the push, not just the job) → cosign keyless-signs the pushed image by digest, then `cosign verify` immediately proves the signature (R-30; both steps push-gated the same as SBOM/Trivy/Push)
+
+Two standalone workflows also run outside `ci.yml` (R-30):
+6. `codeql.yml` — CodeQL static analysis for Go; push/PR to `main` plus a weekly schedule
+7. `dependency-review.yml` — blocks PRs introducing a new Go dependency with a known CRITICAL/HIGH vulnerability; `pull_request`-only (this action only compares base-ref vs head-ref, it has no meaningful behavior on `push`)
 
 ---
 

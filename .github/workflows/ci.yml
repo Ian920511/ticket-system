@@ -17,6 +17,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          # gitleaks below scans full git history (`gitleaks git`), not just
+          # the checked-out commit. Default checkout is a shallow fetch-depth
+          # 1 clone, which would silently degrade the scan to "only look at
+          # HEAD" — fetch-depth: 0 pulls full history.
+          fetch-depth: 0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
@@ -28,6 +34,19 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.5.0
           govulncheck ./...
+      - name: Scan for secrets with gitleaks (R-30)
+        run: |
+          # No `go install` path (gitleaks is a standalone CLI, not a Go
+          # library) — download the pinned release binary directly, matching
+          # the promtool fallback pattern below, plus a sha256 checksum
+          # verification promtool doesn't bother with (this one's a security
+          # tool, worth the extra line). `gitleaks git` walks full commit
+          # history so a secret added then later deleted in a follow-up
+          # commit still gets caught.
+          curl -sL -o /tmp/gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks git . --redact --no-banner -v
       - name: Validate Prometheus/Alertmanager configs (R-24)
         run: |
           # promtool has no working `go install` path: prometheus/prometheus's
@@ -159,6 +178,7 @@ jobs:
       contents: read
       packages: write
       security-events: write
+      id-token: write # R-30: required for cosign keyless/OIDC signing
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -211,6 +231,7 @@ jobs:
       # above, so this is a cache hit (tag-and-push), not a rebuild.
       - name: Push image
         if: github.event_name == 'push'
+        id: push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
@@ -218,3 +239,29 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+      - name: Install cosign
+        if: github.event_name == 'push'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          # cosign-installer v4.1.2's own default (cosign-release: v3.0.6) is
+          # not the actual latest cosign — pin the CLI version explicitly
+          # rather than inheriting whatever the installer Action defaults to,
+          # matching the "pin everything to a real, checked version" R-08
+          # convention.
+          cosign-release: 'v3.1.1'
+      - name: Sign image (keyless/OIDC)
+        if: github.event_name == 'push'
+        run: |
+          # Sign by digest, not by tag — `cosign sign --help` itself warns
+          # this prevents race conditions or malicious tampering. One digest
+          # signature covers both tags produced by the Push step above
+          # (`latest` and the short-sha tag both resolve to the same
+          # manifest digest).
+          cosign sign --yes "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}"
+      - name: Verify image signature
+        if: github.event_name == 'push'
+        run: |
+          cosign verify \
+            --certificate-identity-regexp "^https://github\.com/${{ github.repository }}/\.github/workflows/ci\.yml@refs/heads/main$" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}"
