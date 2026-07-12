@@ -78,7 +78,7 @@ func TestMain(m *testing.M) {
 }
 
 // truncateAll removes all rows between test cases.
-func truncateAll(t *testing.T) {
+func truncateAll(t testing.TB) {
 	t.Helper()
 	if _, err := testDB.Exec("TRUNCATE payments, orders, reservations, ticket_stock, activities, refresh_tokens, users RESTART IDENTITY CASCADE"); err != nil {
 		t.Fatalf("truncateAll: %v", err)
@@ -86,7 +86,7 @@ func truncateAll(t *testing.T) {
 }
 
 // insertActivity inserts a test activity and returns its ID.
-func insertActivity(t *testing.T, totalTickets int) int64 {
+func insertActivity(t testing.TB, totalTickets int) int64 {
 	t.Helper()
 	var id int64
 	err := testDB.QueryRow(
@@ -106,7 +106,7 @@ func insertActivity(t *testing.T, totalTickets int) int64 {
 }
 
 // insertUser creates a test user and returns its UUID.
-func insertUser(t *testing.T) uuid.UUID {
+func insertUser(t testing.TB) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
 	_, err := testDB.Exec(

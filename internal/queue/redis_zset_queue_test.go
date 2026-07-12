@@ -17,7 +17,7 @@ import (
 
 // newTestZSetQueue creates a RedisZSetQueue backed by an in-process miniredis
 // server. The caller must call cleanup() when done.
-func newTestZSetQueue(t *testing.T, maxSize, admissionWindow int, waitLeaseTTL, processingSlotTTL time.Duration) (Queue, func()) {
+func newTestZSetQueue(t testing.TB, maxSize, admissionWindow int, waitLeaseTTL, processingSlotTTL time.Duration) (Queue, func()) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
