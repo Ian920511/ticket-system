@@ -4,15 +4,38 @@ linters:
   enable:
     - errcheck      # unchecked errors
     - govet         # suspicious constructs
-    - staticcheck   # advanced static analysis
-    - gosimple      # simplification opportunities
+    - staticcheck   # advanced static analysis (in v2, this absorbs gosimple's simplification checks too)
     - unused        # unused code
     - gosec         # security issues
-    - gofmt         # formatting check
     - misspell      # common spelling mistakes
     - bodyclose     # HTTP response body close check
+  settings:
+    gosec:
+      excludes:
+        - G404  # math/rand is acceptable for non-crypto use
+  # v1 applied a set of default exclude patterns for common false positives
+  # unless explicitly disabled; these presets are v2's equivalent, generated
+  # by `golangci-lint migrate` -- dropping this block silently changes
+  # behavior (issue count roughly doubled in testing without it), it is not
+  # a no-op omission.
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
 
-linters-settings:
-  gosec:
-    excludes:
-      - G404  # math/rand is acceptable for non-crypto use
+formatters:
+  enable:
+    - gofmt         # formatting check
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
