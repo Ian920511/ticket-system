@@ -293,6 +293,103 @@ func TestQueueProcessingSlotTTLZero(t *testing.T) {
 	assertExitCode(t, err, 1)
 }
 
+func TestJWTExpiryDefault(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+
+	cfg := config.Load()
+	if cfg.JWTExpiry != 15*time.Minute {
+		t.Errorf("expected JWTExpiry=15m, got %v", cfg.JWTExpiry)
+	}
+}
+
+func TestRefreshTokenDefaults(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+
+	cfg := config.Load()
+	if cfg.RefreshTokenTTL != 720*time.Hour {
+		t.Errorf("expected RefreshTokenTTL=720h, got %v", cfg.RefreshTokenTTL)
+	}
+	if cfg.RefreshTokenCleanupInterval != time.Hour {
+		t.Errorf("expected RefreshTokenCleanupInterval=1h, got %v", cfg.RefreshTokenCleanupInterval)
+	}
+	if cfg.RefreshTokenRetention != 720*time.Hour {
+		t.Errorf("expected RefreshTokenRetention=720h, got %v", cfg.RefreshTokenRetention)
+	}
+}
+
+func TestRefreshTokenOverrides(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+	t.Setenv("REDIS_URL", "localhost:6379")
+	t.Setenv("JWT_SECRET", validSecret)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+	t.Setenv("REFRESH_TOKEN_TTL", "48h")
+	t.Setenv("REFRESH_TOKEN_CLEANUP_INTERVAL", "10m")
+	t.Setenv("REFRESH_TOKEN_RETENTION", "72h")
+
+	cfg := config.Load()
+	if cfg.RefreshTokenTTL != 48*time.Hour {
+		t.Errorf("expected RefreshTokenTTL=48h, got %v", cfg.RefreshTokenTTL)
+	}
+	if cfg.RefreshTokenCleanupInterval != 10*time.Minute {
+		t.Errorf("expected RefreshTokenCleanupInterval=10m, got %v", cfg.RefreshTokenCleanupInterval)
+	}
+	if cfg.RefreshTokenRetention != 72*time.Hour {
+		t.Errorf("expected RefreshTokenRetention=72h, got %v", cfg.RefreshTokenRetention)
+	}
+}
+
+// The three refresh-token parameters below are validated unconditionally,
+// same rationale as the queue parameters above: a zero TTL/interval is
+// always a boot-blocking misconfiguration.
+
+func TestRefreshTokenTTLZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("REFRESH_TOKEN_TTL", "0s")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
+func TestRefreshTokenCleanupIntervalZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("REFRESH_TOKEN_CLEANUP_INTERVAL", "0s")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
+func TestRefreshTokenRetentionZero(t *testing.T) {
+	if os.Getenv("_TEST_SUBPROCESS") == t.Name() {
+		os.Setenv("DATABASE_URL", "postgres://x:x@localhost/x")
+		os.Setenv("REDIS_URL", "localhost:6379")
+		os.Setenv("JWT_SECRET", validSecret)
+		os.Setenv("PAYMENT_WEBHOOK_SECRET", validWebhookSecret)
+		os.Setenv("REFRESH_TOKEN_RETENTION", "0s")
+		config.Load()
+		return
+	}
+	err := subprocessEnv(t, t.Name(), map[string]string{"_TEST_SUBPROCESS": t.Name()})
+	assertExitCode(t, err, 1)
+}
+
 func assertExitCode(t *testing.T, err error, want int) {
 	t.Helper()
 	if err == nil {

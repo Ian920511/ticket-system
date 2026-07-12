@@ -80,7 +80,7 @@ func TestMain(m *testing.M) {
 // truncateAll removes all rows between test cases.
 func truncateAll(t *testing.T) {
 	t.Helper()
-	if _, err := testDB.Exec("TRUNCATE payments, orders, reservations, ticket_stock, activities, users RESTART IDENTITY CASCADE"); err != nil {
+	if _, err := testDB.Exec("TRUNCATE payments, orders, reservations, ticket_stock, activities, refresh_tokens, users RESTART IDENTITY CASCADE"); err != nil {
 		t.Fatalf("truncateAll: %v", err)
 	}
 }

@@ -171,6 +171,7 @@ func main() {
 	userRepo := repository.NewUserRepo(db)
 	orderRepo := repository.NewOrderRepo(db)
 	paymentRepo := repository.NewPaymentRepo(db)
+	refreshTokenRepo := repository.NewRefreshTokenRepo(db)
 
 	// --- Redis client ---
 	rdb := newRedisClient(cfg)
@@ -214,11 +215,20 @@ func main() {
 	// --- DB stats collector (polls db.Stats() every 15s) ---
 	go runWithRecover(ctx, logger, "db_stats_collector", metrics.NewDBStatsCollector(db, 15*time.Second).Run)
 
+	// --- Refresh token cleanup (purges rows past their retention window) ---
+	refreshTokenCleanup := service.NewRefreshTokenCleanup(
+		refreshTokenRepo,
+		cfg.RefreshTokenCleanupInterval,
+		cfg.RefreshTokenRetention,
+		logger,
+	)
+	go runWithRecover(ctx, logger, "refresh_token_cleanup", refreshTokenCleanup.Run)
+
 	// --- HTTP Handlers ---
 	reservationHandler := httpHandler.NewReservationHandler(reservationService, cfg.RequestTimeout, logger)
 	activityHandler := httpHandler.NewActivityHandler(activityRepo, logger)
 	healthHandler := httpHandler.NewHealthHandler(db, &redisPingAdapter{rdb})
-	authHandler := httpHandler.NewAuthHandler(userRepo, cfg.JWTSecret, cfg.JWTExpiry, logger)
+	authHandler := httpHandler.NewAuthHandler(userRepo, refreshTokenRepo, cfg.JWTSecret, cfg.JWTExpiry, cfg.RefreshTokenTTL, logger)
 	userHandler := httpHandler.NewUserHandler(userRepo, logger)
 	orderHandler := httpHandler.NewOrderHandler(orderRepo, orderService, cfg.RequestTimeout, logger)
 	paymentHandler := httpHandler.NewPaymentHandler(paymentProvider, paymentRepo, "mock", logger)
@@ -236,9 +246,9 @@ func main() {
 		rateLimiter.StartCleanup(ctx, 5*time.Minute)
 	}
 
-	// --- Auth status cache (RequireActive) ---
-	statusCache := appmiddleware.NewUserStatusCache(userRepo, cfg.AuthStatusCacheTTL)
-	statusCache.StartCleanup(ctx, 5*time.Minute)
+	// --- Auth state cache (RequireActive + RequireAdmin share one cache) ---
+	authStateCache := appmiddleware.NewAuthStateCache(userRepo, cfg.AuthStatusCacheTTL)
+	authStateCache.StartCleanup(ctx, 5*time.Minute)
 
 	// --- Router ---
 	r := chi.NewRouter()
@@ -274,10 +284,16 @@ func main() {
 		if rlMiddleware != nil {
 			r.With(rlMiddleware).Post("/register", authHandler.Register)
 			r.With(rlMiddleware).Post("/login", authHandler.Login)
+			r.With(rlMiddleware).Post("/refresh", authHandler.Refresh)
 		} else {
 			r.Post("/register", authHandler.Register)
 			r.Post("/login", authHandler.Login)
+			r.Post("/refresh", authHandler.Refresh)
 		}
+		// Logout needs no rate limit of its own: it only ever revokes the
+		// single token presented, the same "no amplification" shape as the
+		// authenticated write routes below.
+		r.Post("/logout", authHandler.Logout)
 		r.Get("/activities", activityHandler.ListActivities)
 		r.Get("/activities/{id}", activityHandler.GetActivity)
 		// Webhooks come from the payment provider's servers, not a logged-in
@@ -287,7 +303,7 @@ func main() {
 		// Authenticated routes (active users only)
 		r.Group(func(r chi.Router) {
 			r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
-			r.Use(appmiddleware.RequireActive(statusCache))
+			r.Use(appmiddleware.RequireActive(authStateCache))
 			if rlMiddleware != nil {
 				r.With(rlMiddleware).Post("/reservations", reservationHandler.CreateReservation)
 				r.With(rlMiddleware).Get("/users/me", userHandler.GetMe)
@@ -306,10 +322,11 @@ func main() {
 		// Admin-only routes
 		r.Group(func(r chi.Router) {
 			r.Use(appmiddleware.RequireAuth(cfg.JWTSecret))
-			r.Use(appmiddleware.RequireActive(statusCache))
-			r.Use(appmiddleware.RequireAdmin)
+			r.Use(appmiddleware.RequireActive(authStateCache))
+			r.Use(appmiddleware.RequireAdmin(authStateCache))
 			r.Post("/activities", activityHandler.CreateActivity)
 			r.Put("/activities/{id}", activityHandler.UpdateActivity)
+			r.Post("/users/{id}/role", userHandler.UpdateUserRole)
 			r.Get("/admin/users", userHandler.ListUsers)
 			r.Post("/users/{id}/ban", userHandler.BanUser)
 			r.Delete("/users/{id}/ban", userHandler.UnbanUser)

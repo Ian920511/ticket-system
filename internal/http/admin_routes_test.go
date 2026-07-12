@@ -39,10 +39,11 @@ func makeAdminTestToken(secret, role string, expiry time.Duration) string {
 
 type mockAdminStatusChecker struct {
 	status string
+	role   string
 }
 
-func (m *mockAdminStatusChecker) GetUserStatus(_ context.Context, _ uuid.UUID) (string, error) {
-	return m.status, nil
+func (m *mockAdminStatusChecker) GetUserAuthState(_ context.Context, _ uuid.UUID) (string, string, error) {
+	return m.status, m.role, nil
 }
 
 func buildAdminRouter(
@@ -54,7 +55,7 @@ func buildAdminRouter(
 	r := chi.NewRouter()
 	r.Use(httpmw.RequireAuth(secret))
 	r.Use(httpmw.RequireActive(checker))
-	r.Use(httpmw.RequireAdmin)
+	r.Use(httpmw.RequireAdmin(checker))
 
 	actH := apphttp.NewActivityHandler(actRepo, noopLogger())
 	userH := apphttp.NewUserHandler(userRepo, noopLogger())
@@ -95,15 +96,21 @@ func TestAdminRoutes_Authorization(t *testing.T) {
 	}
 
 	authCases := []struct {
-		scenario  string
-		token     string
-		status    string
-		wantCode  int // 0 means "must not be 401 or 403"
+		scenario    string
+		token       string
+		status      string
+		checkerRole string // the role the DB/cache reports -- what actually decides RequireAdmin now
+		wantCode    int    // 0 means "must not be 401 or 403"
 	}{
-		{"NoToken", "", "active", http.StatusUnauthorized},
-		{"RegularUser", userToken, "active", http.StatusForbidden},
-		{"BannedUser", userToken, "banned", http.StatusForbidden},
-		{"Admin", adminToken, "active", 0},
+		{"NoToken", "", "active", "", http.StatusUnauthorized},
+		{"RegularUser", userToken, "active", "user", http.StatusForbidden},
+		{"BannedUser", userToken, "banned", "user", http.StatusForbidden},
+		{"Admin", adminToken, "active", "admin", 0},
+		// The JWT claims admin (adminToken), but the checker -- standing in
+		// for a fresh DB read -- reports the user has since been demoted.
+		// This is R-26's core acceptance criterion: RequireAdmin must trust
+		// the checker, not the stale claim.
+		{"StaleAdminClaim_DemotedInDB", adminToken, "active", "user", http.StatusForbidden},
 	}
 
 	for _, ep := range endpoints {
@@ -112,7 +119,7 @@ func TestAdminRoutes_Authorization(t *testing.T) {
 			for _, tc := range authCases {
 				tc := tc
 				t.Run(tc.scenario, func(t *testing.T) {
-					checker := &mockAdminStatusChecker{status: tc.status}
+					checker := &mockAdminStatusChecker{status: tc.status, role: tc.checkerRole}
 					r := buildAdminRouter(actRepo, userRepo, checker, adminTestSecret)
 
 					var bodyReader io.Reader

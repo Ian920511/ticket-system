@@ -45,6 +45,32 @@ export function login(email, password) {
   return res.json('token') || null;
 }
 
+// Returns { accessToken, refreshToken } on success, null otherwise (R-26).
+export function loginFull(email, password) {
+  const res = http.post(
+    `${baseURL()}/v1/login`,
+    JSON.stringify({ email, password }),
+    { headers: JSON_HEADERS },
+  );
+  if (res.status !== 200) return null;
+  const accessToken = res.json('access_token');
+  const refreshToken = res.json('refresh_token');
+  if (!accessToken || !refreshToken) return null;
+  return { accessToken, refreshToken };
+}
+
+// Rotates a refresh token (R-26). Returns the raw k6 http response so callers
+// can read status/timings/json('refresh_token') themselves -- unlike login(),
+// callers need more than just the token on success (latency, and the new
+// token to carry into the next iteration).
+export function refresh(refreshToken) {
+  return http.post(
+    `${baseURL()}/v1/refresh`,
+    JSON.stringify({ refresh_token: refreshToken }),
+    { headers: JSON_HEADERS, tags: { name: 'refresh' } },
+  );
+}
+
 // Returns activity id (number) on success, null otherwise.
 export function createActivity(name, totalTickets, token) {
   const res = http.post(

@@ -158,26 +158,137 @@ func (r *UserRepo) UpdateUserStatus(ctx context.Context, id uuid.UUID, status st
 	return nil
 }
 
-func (r *UserRepo) GetUserStatus(ctx context.Context, id uuid.UUID) (string, error) {
-	ctx, span := userTracer.Start(ctx, "UserRepo.GetUserStatus",
+// BanUserAndRevokeTokens sets a user's status to 'banned' and revokes all of
+// their active refresh tokens in the same transaction, so a banned user
+// cannot silently mint a new access token via /refresh -- the only remaining
+// exposure is whatever's left of their current access token's (short) TTL.
+func (r *UserRepo) BanUserAndRevokeTokens(ctx context.Context, id uuid.UUID) error {
+	ctx, span := userTracer.Start(ctx, "UserRepo.BanUserAndRevokeTokens",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.String("user.id", id.String()),
+		),
+	)
+	defer span.End()
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `UPDATE users SET status = 'banned' WHERE id = $1`, id)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	rows, _ := result.RowsAffected()
+	if rows == 0 {
+		span.RecordError(appErr.ErrUserNotFound)
+		span.SetStatus(codes.Error, appErr.ErrUserNotFound.Error())
+		return appErr.ErrUserNotFound
+	}
+
+	if err := revokeRefreshTokensTx(ctx, tx, id, "ban"); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	return nil
+}
+
+// UpdateUserRole changes a user's role between 'user' and 'admin'. An
+// admin->user transition (demotion) revokes all of the user's active refresh
+// tokens in the same transaction, mirroring BanUserAndRevokeTokens;
+// user->admin (promotion) revokes nothing, since an upgrade needs no
+// blast-radius bound.
+func (r *UserRepo) UpdateUserRole(ctx context.Context, id uuid.UUID, newRole string) error {
+	ctx, span := userTracer.Start(ctx, "UserRepo.UpdateUserRole",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+			attribute.String("user.id", id.String()),
+			attribute.String("user.new_role", newRole),
+		),
+	)
+	defer span.End()
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	defer tx.Rollback()
+
+	var oldRole string
+	err = tx.QueryRowContext(ctx, `SELECT role FROM users WHERE id = $1`, id).Scan(&oldRole)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			span.RecordError(appErr.ErrUserNotFound)
+			span.SetStatus(codes.Error, appErr.ErrUserNotFound.Error())
+			return appErr.ErrUserNotFound
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET role = $2 WHERE id = $1`, id, newRole); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+
+	if oldRole == "admin" && newRole == "user" {
+		if err := revokeRefreshTokensTx(ctx, tx, id, "demotion"); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	return nil
+}
+
+// GetUserAuthState returns the user's current status and role in a single
+// query -- the pair an AuthStateCache caches together, since RequireActive
+// and RequireAdmin both need a fresh (or freshness-bounded) read of the same
+// row.
+func (r *UserRepo) GetUserAuthState(ctx context.Context, id uuid.UUID) (status, role string, err error) {
+	ctx, span := userTracer.Start(ctx, "UserRepo.GetUserAuthState",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(semconv.DBSystemPostgreSQL),
 	)
 	defer span.End()
 
-	var status string
-	err := r.db.QueryRowContext(ctx, `SELECT status FROM users WHERE id = $1`, id).Scan(&status)
+	err = r.db.QueryRowContext(ctx, `SELECT status, role FROM users WHERE id = $1`, id).Scan(&status, &role)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			span.RecordError(appErr.ErrUserNotFound)
 			span.SetStatus(codes.Error, appErr.ErrUserNotFound.Error())
-			return "", appErr.ErrUserNotFound
+			return "", "", appErr.ErrUserNotFound
 		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		return "", err
+		return "", "", err
 	}
-	return status, nil
+	return status, role, nil
 }
 
 func (r *UserRepo) GetActiveReservations(ctx context.Context, userID uuid.UUID) ([]UserReservation, error) {

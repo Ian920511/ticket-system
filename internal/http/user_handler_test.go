@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,11 +22,13 @@ import (
 // ── Mock userProfileRepository ────────────────────────────────────────────────
 
 type mockUserProfileRepository struct {
-	getUserByID          func(ctx context.Context, id uuid.UUID) (*repository.User, error)
-	updateUserStatus     func(ctx context.Context, id uuid.UUID, status string) error
-	listUsers            func(ctx context.Context, limit, offset int) ([]*repository.User, int, error)
-	getActiveReservations func(ctx context.Context, userID uuid.UUID) ([]repository.UserReservation, error)
-	getUserOrders        func(ctx context.Context, userID uuid.UUID) ([]repository.UserOrder, error)
+	getUserByID            func(ctx context.Context, id uuid.UUID) (*repository.User, error)
+	updateUserStatus       func(ctx context.Context, id uuid.UUID, status string) error
+	banUserAndRevokeTokens func(ctx context.Context, id uuid.UUID) error
+	updateUserRole         func(ctx context.Context, id uuid.UUID, newRole string) error
+	listUsers              func(ctx context.Context, limit, offset int) ([]*repository.User, int, error)
+	getActiveReservations  func(ctx context.Context, userID uuid.UUID) ([]repository.UserReservation, error)
+	getUserOrders          func(ctx context.Context, userID uuid.UUID) ([]repository.UserOrder, error)
 }
 
 func (m *mockUserProfileRepository) GetUserByID(ctx context.Context, id uuid.UUID) (*repository.User, error) {
@@ -38,6 +41,20 @@ func (m *mockUserProfileRepository) GetUserByID(ctx context.Context, id uuid.UUI
 func (m *mockUserProfileRepository) UpdateUserStatus(ctx context.Context, id uuid.UUID, status string) error {
 	if m.updateUserStatus != nil {
 		return m.updateUserStatus(ctx, id, status)
+	}
+	return nil
+}
+
+func (m *mockUserProfileRepository) BanUserAndRevokeTokens(ctx context.Context, id uuid.UUID) error {
+	if m.banUserAndRevokeTokens != nil {
+		return m.banUserAndRevokeTokens(ctx, id)
+	}
+	return nil
+}
+
+func (m *mockUserProfileRepository) UpdateUserRole(ctx context.Context, id uuid.UUID, newRole string) error {
+	if m.updateUserRole != nil {
+		return m.updateUserRole(ctx, id, newRole)
 	}
 	return nil
 }
@@ -161,7 +178,7 @@ func TestUserHandler_BanUser_Success(t *testing.T) {
 	var bannedID uuid.UUID
 
 	repo := &mockUserProfileRepository{
-		updateUserStatus: func(_ context.Context, id uuid.UUID, status string) error {
+		banUserAndRevokeTokens: func(_ context.Context, id uuid.UUID) error {
 			bannedID = id
 			return nil
 		},
@@ -210,7 +227,7 @@ func TestUserHandler_BanUser_SelfBan(t *testing.T) {
 
 func TestUserHandler_BanUser_NotFound(t *testing.T) {
 	repo := &mockUserProfileRepository{
-		updateUserStatus: func(_ context.Context, _ uuid.UUID, _ string) error {
+		banUserAndRevokeTokens: func(_ context.Context, _ uuid.UUID) error {
 			return appErr.ErrUserNotFound
 		},
 	}
@@ -228,7 +245,7 @@ func TestUserHandler_BanUser_NotFound(t *testing.T) {
 
 func TestUserHandler_BanUser_InternalError(t *testing.T) {
 	repo := &mockUserProfileRepository{
-		updateUserStatus: func(_ context.Context, _ uuid.UUID, _ string) error {
+		banUserAndRevokeTokens: func(_ context.Context, _ uuid.UUID) error {
 			return errors.New("db error")
 		},
 	}
@@ -296,6 +313,110 @@ func TestUserHandler_UnbanUser_NotFound(t *testing.T) {
 
 	if rr.Code != http.StatusNotFound {
 		t.Errorf("expected 404, got %d", rr.Code)
+	}
+}
+
+// ── UpdateUserRole ────────────────────────────────────────────────────────────
+
+func postUpdateUserRole(repo *mockUserProfileRepository, targetID uuid.UUID, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/users/"+targetID.String()+"/role", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req = withChiID(req, targetID.String())
+	rr := httptest.NewRecorder()
+	newUserHandler(repo).UpdateUserRole(rr, req)
+	return rr
+}
+
+func TestUserHandler_UpdateUserRole_Success(t *testing.T) {
+	targetID := uuid.New()
+	var gotID uuid.UUID
+	var gotRole string
+
+	repo := &mockUserProfileRepository{
+		updateUserRole: func(_ context.Context, id uuid.UUID, newRole string) error {
+			gotID, gotRole = id, newRole
+			return nil
+		},
+	}
+
+	rr := postUpdateUserRole(repo, targetID, `{"role":"admin"}`)
+
+	if rr.Code != http.StatusNoContent {
+		t.Errorf("expected 204, got %d", rr.Code)
+	}
+	if gotID != targetID {
+		t.Errorf("expected update call with id %v, got %v", targetID, gotID)
+	}
+	if gotRole != "admin" {
+		t.Errorf("expected role %q, got %q", "admin", gotRole)
+	}
+}
+
+func TestUserHandler_UpdateUserRole_InvalidID(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/users/not-a-uuid/role", strings.NewReader(`{"role":"admin"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = withChiID(req, "not-a-uuid")
+	rr := httptest.NewRecorder()
+	newUserHandler(&mockUserProfileRepository{}).UpdateUserRole(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUserHandler_UpdateUserRole_InvalidRole(t *testing.T) {
+	rr := postUpdateUserRole(&mockUserProfileRepository{}, uuid.New(), `{"role":"superadmin"}`)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUserHandler_UpdateUserRole_InvalidJSON(t *testing.T) {
+	rr := postUpdateUserRole(&mockUserProfileRepository{}, uuid.New(), `not-json`)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestUserHandler_UpdateUserRole_SelfChange(t *testing.T) {
+	adminID := uuid.New()
+
+	req := httptest.NewRequest(http.MethodPost, "/users/"+adminID.String()+"/role", strings.NewReader(`{"role":"user"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = withChiID(req, adminID.String())
+	ctx := context.WithValue(req.Context(), httpmw.UserContextKey,
+		httpmw.AuthenticatedUser{ID: adminID, Email: "admin@example.com", Role: "admin"})
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	newUserHandler(&mockUserProfileRepository{}).UpdateUserRole(rr, req)
+
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rr.Code)
+	}
+}
+
+func TestUserHandler_UpdateUserRole_NotFound(t *testing.T) {
+	repo := &mockUserProfileRepository{
+		updateUserRole: func(_ context.Context, _ uuid.UUID, _ string) error {
+			return appErr.ErrUserNotFound
+		},
+	}
+	rr := postUpdateUserRole(repo, uuid.New(), `{"role":"admin"}`)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rr.Code)
+	}
+}
+
+func TestUserHandler_UpdateUserRole_InternalError(t *testing.T) {
+	repo := &mockUserProfileRepository{
+		updateUserRole: func(_ context.Context, _ uuid.UUID, _ string) error {
+			return errors.New("db error")
+		},
+	}
+	rr := postUpdateUserRole(repo, uuid.New(), `{"role":"admin"}`)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
 	}
 }
 

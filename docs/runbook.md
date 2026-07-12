@@ -148,8 +148,11 @@ openssl rand -hex 32
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `JWT_EXPIRY` | `24h` | JWT token lifetime |
-| `AUTH_STATUS_CACHE_TTL` | `30s` | TTL for RequireActive's in-process user-status cache (ban delay SLO) |
+| `JWT_EXPIRY` | `15m` | Access token lifetime (shortened from 24h in R-26 — see "Refresh Tokens" below) |
+| `REFRESH_TOKEN_TTL` | `720h` | How long a refresh token chain stays usable before forcing full re-login |
+| `REFRESH_TOKEN_CLEANUP_INTERVAL` | `1h` | How often the expired-refresh-token sweep runs |
+| `REFRESH_TOKEN_RETENTION` | `720h` | How long expired/used/revoked refresh_tokens rows are kept before being purged |
+| `AUTH_STATUS_CACHE_TTL` | `30s` | TTL for RequireActive/RequireAdmin's in-process user-status+role cache (ban/demotion delay SLO) |
 
 ### Logging
 
@@ -281,7 +284,9 @@ All routes are prefixed with `/v1`. Authentication uses `Authorization: Bearer <
 | Method | Path | Body | Response | Description |
 |--------|------|------|----------|-------------|
 | POST | `/v1/register` | `{"email":"..","password":".."}` | 201 `{}` | Register (no auto-login) |
-| POST | `/v1/login` | `{"email":"..","password":".."}` | 200 `{"token":"..."}` | Login, returns JWT |
+| POST | `/v1/login` | `{"email":"..","password":".."}` | 200 `{"token":"..","access_token":"..","refresh_token":".."}` | Login, returns access+refresh tokens (`token` is a deprecated alias for `access_token`) |
+| POST | `/v1/refresh` | `{"refresh_token":".."}` | 200 `{"access_token":"..","refresh_token":".."}` / 401 | Rotate a refresh token for a new pair (R-26) |
+| POST | `/v1/logout` | `{"refresh_token":".."}` | 204 | Revoke a single refresh token (R-26) |
 
 ### Activities (public read, admin write)
 
@@ -318,8 +323,9 @@ All routes are prefixed with `/v1`. Authentication uses `Authorization: Bearer <
 | Method | Path | Response | Description |
 |--------|------|----------|-------------|
 | GET | `/v1/admin/users` | 200 `[{...}]` | List all users |
-| POST | `/v1/users/{id}/ban` | 200 | Ban user |
+| POST | `/v1/users/{id}/ban` | 200 | Ban user (also revokes their refresh tokens, R-26) |
 | DELETE | `/v1/users/{id}/ban` | 200 | Unban user |
+| POST | `/v1/users/{id}/role` | 204 | Promote/demote user (`{"role":"admin"\|"user"}`); demotion revokes refresh tokens (R-26) |
 
 ### Notable Status Codes
 
@@ -879,20 +885,53 @@ If backlog is large:
 ### Banning / Unbanning Users
 
 ```bash
-# Ban
+# Ban (also revokes all of the user's active refresh tokens, R-26)
 curl -X POST http://localhost:8080/v1/users/{id}/ban \
   -H "Authorization: Bearer <admin_token>"
 
-# Unban
+# Unban (does not restore any refresh token revoked by the ban above --
+# the user must log in again)
 curl -X DELETE http://localhost:8080/v1/users/{id}/ban \
   -H "Authorization: Bearer <admin_token>"
 ```
 
 Banned users are rejected at the `RequireActive` middleware, backed by an in-process TTL cache (`AUTH_STATUS_CACHE_TTL`, default 30s) rather than a live DB check on every request. **SLO: a ban takes effect for `RequireActive` within at most `AUTH_STATUS_CACHE_TTL`** — a request may still pass the middleware on a stale "active" read during that window. Writes are protected regardless of cache staleness: `CreateReservation`, `ConfirmReservation`, and `Checkout` each re-check status inside their own transaction (`reservation_repo.go`) before mutating state, so a banned user cannot create/confirm/checkout even during the cache's staleness window.
 
+Since R-26, `BanUser` also revokes every active refresh token for that user in the same transaction as the status change — this part is immediate, not bounded by `AUTH_STATUS_CACHE_TTL`. **The remaining exposure is whatever's left of the user's current access token's TTL** (`JWT_EXPIRY`, default 15m): that token is not itself revoked and keeps working for `RequireAuth`/`RequireActive` until it naturally expires or the cache-bounded status check above catches it, whichever comes first. A banned user cannot silently extend their session past that point, since `POST /v1/refresh` will reject their (now-revoked) refresh token.
+
+### Promoting / Demoting Users
+
+```bash
+curl -X POST http://localhost:8080/v1/users/{id}/role \
+  -H "Authorization: Bearer <admin_token>" \
+  -H "Content-Type: application/json" \
+  -d '{"role":"admin"}'   # or {"role":"user"} to demote
+```
+
+Admins cannot change their own role (self-change is rejected with 403, same guard as self-ban). Demoting an admin (`admin` → `user`) revokes all of their active refresh tokens in the same transaction, mirroring `BanUser` above — the same "immediate revocation, access-token-TTL-bounded residual exposure" SLO applies. Promoting a user (`user` → `admin`) revokes nothing; an upgrade needs no blast-radius bound.
+
+### Refresh Tokens (R-26)
+
+Login (`POST /v1/login`) returns both an `access_token` (short-lived, `JWT_EXPIRY`, default 15m; the deprecated `token` field is a byte-identical alias) and a `refresh_token` (long-lived, `REFRESH_TOKEN_TTL`, default 30 days; DB-backed in the `refresh_tokens` table, not a JWT).
+
+```bash
+# Exchange a refresh token for a new access/refresh pair (rotation: the
+# presented refresh token is consumed and cannot be used again)
+curl -X POST http://localhost:8080/v1/refresh \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token":"<refresh_token>"}'
+
+# Revoke a single refresh token (e.g. user-initiated logout)
+curl -X POST http://localhost:8080/v1/logout \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token":"<refresh_token>"}'
+```
+
+`/v1/refresh` always returns a uniform 401 on any rejection (expired, already revoked, not found, or the token was already rotated once before) — the response never reveals which case occurred. **Presenting an already-rotated refresh token is treated as a possible theft signal: it revokes every active refresh token for that user**, not just the one presented, forcing a full re-login on all devices/sessions. A background sweep (`REFRESH_TOKEN_CLEANUP_INTERVAL`, default hourly) permanently deletes rows once they've been expired/used/revoked for longer than `REFRESH_TOKEN_RETENTION` (default 30 days) — this is storage hygiene only, not a security boundary.
+
 ### Rotating JWT Secret
 
-JWT tokens are stateless — there is no revocation list. Rotating the secret immediately invalidates all existing tokens.
+Access tokens are stateless — rotating `JWT_SECRET` immediately invalidates all existing access tokens (they fail signature verification on their next request). **This does not revoke refresh tokens**, which are DB rows, not JWTs, and are unaffected by a secret rotation: a client holding a still-valid refresh token can call `POST /v1/refresh` right after the rotation and receive a new access token signed with the new secret. If a secret rotation is meant to force every user to fully re-authenticate, also revoke the relevant refresh tokens directly (e.g. `UPDATE refresh_tokens SET revoked_at = now(), revoked_reason = 'ban' WHERE revoked_at IS NULL AND used_at IS NULL` for all users, or ban/demote the specific accounts of concern).
 
 1. Generate new secret: `openssl rand -hex 32`
 2. Update `JWT_SECRET` environment variable

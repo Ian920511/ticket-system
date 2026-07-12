@@ -132,8 +132,20 @@ definitions:
     type: object
   http.LoginResponse:
     properties:
+      access_token:
+        example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        type: string
+      refresh_token:
+        example: pXQ1c2VyX2lkIjoiN2Y5N...
+        type: string
       token:
         example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        type: string
+    type: object
+  http.LogoutRequest:
+    properties:
+      refresh_token:
+        example: pXQ1c2VyX2lkIjoiN2Y5N...
         type: string
     type: object
   http.MeResponse:
@@ -173,6 +185,21 @@ definitions:
         type: string
       after_id:
         type: integer
+    type: object
+  http.RefreshRequest:
+    properties:
+      refresh_token:
+        example: pXQ1c2VyX2lkIjoiN2Y5N...
+        type: string
+    type: object
+  http.RefreshResponse:
+    properties:
+      access_token:
+        example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        type: string
+      refresh_token:
+        example: pXQ1c2VyX2lkIjoiN2Y5N...
+        type: string
     type: object
   http.RegisterRequest:
     properties:
@@ -217,6 +244,17 @@ definitions:
       total_tickets:
         example: 100
         type: integer
+    type: object
+  http.UpdateUserRoleRequest:
+    properties:
+      role:
+        enum:
+        - user
+        - admin
+        example: admin
+        type: string
+    required:
+    - role
     type: object
   repository.Activity:
     properties:
@@ -470,7 +508,8 @@ paths:
     post:
       consumes:
       - application/json
-      description: Authenticate with email and password, receive a JWT token
+      description: Authenticate with email and password, receive a short-lived access
+        token and a longer-lived refresh token
       parameters:
       - description: Login credentials
         in: body
@@ -506,6 +545,36 @@ paths:
           schema:
             $ref: '#/definitions/http.ErrorResponse'
       summary: Login
+      tags:
+      - auth
+  /logout:
+    post:
+      consumes:
+      - application/json
+      description: Revokes the presented refresh token
+      parameters:
+      - description: Refresh token to revoke
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.LogoutRequest'
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Invalid request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      summary: Logout
       tags:
       - auth
   /orders:
@@ -640,6 +709,49 @@ paths:
       summary: Readiness check
       tags:
       - health
+  /refresh:
+    post:
+      consumes:
+      - application/json
+      description: Rotates a refresh token, returning a new access token and a new
+        refresh token
+      parameters:
+      - description: Refresh token
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.RefreshRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/http.RefreshResponse'
+        "400":
+          description: Invalid request
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Invalid refresh token
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "429":
+          description: Rate limit exceeded
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      summary: Refresh access token
+      tags:
+      - auth
   /register:
     post:
       consumes:
@@ -1020,6 +1132,59 @@ paths:
       security:
       - BearerAuth: []
       summary: Ban user
+      tags:
+      - admin
+  /users/{id}/role:
+    post:
+      consumes:
+      - application/json
+      description: Promotes or demotes a user between "user" and "admin". Admin only.
+        Demoting an admin revokes their refresh tokens.
+      parameters:
+      - description: User UUID
+        example: '"550e8400-e29b-41d4-a716-446655440000"'
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: New role
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.UpdateUserRoleRequest'
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Invalid user id or role
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden - admin only or self-change
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "404":
+          description: User not found
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "500":
+          description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update user role
       tags:
       - admin
   /users/me:

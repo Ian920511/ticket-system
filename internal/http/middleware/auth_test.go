@@ -48,15 +48,16 @@ func injectUser(r *http.Request, user middleware.AuthenticatedUser) *http.Reques
 	return r.WithContext(ctx)
 }
 
-// ── Mock UserStatusChecker ────────────────────────────────────────────────────
+// ── Mock AuthStateChecker ─────────────────────────────────────────────────────
 
 type mockStatusChecker struct {
 	status string
+	role   string
 	err    error
 }
 
-func (m *mockStatusChecker) GetUserStatus(_ context.Context, _ uuid.UUID) (string, error) {
-	return m.status, m.err
+func (m *mockStatusChecker) GetUserAuthState(_ context.Context, _ uuid.UUID) (string, string, error) {
+	return m.status, m.role, m.err
 }
 
 // ── RequireAuth ───────────────────────────────────────────────────────────────
@@ -134,31 +135,62 @@ func TestRequireAuth_ExpiredToken(t *testing.T) {
 // ── RequireAdmin ──────────────────────────────────────────────────────────────
 
 func TestRequireAdmin_AdminAllowed(t *testing.T) {
+	checker := &mockStatusChecker{status: "active", role: "admin"}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req = injectUser(req, middleware.AuthenticatedUser{ID: uuid.New(), Email: "admin@example.com", Role: "admin"})
 	rr := httptest.NewRecorder()
-	middleware.RequireAdmin(okHandler).ServeHTTP(rr, req)
+	middleware.RequireAdmin(checker)(okHandler).ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rr.Code)
 	}
 }
 
 func TestRequireAdmin_Forbidden(t *testing.T) {
+	checker := &mockStatusChecker{status: "active", role: "user"}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req = injectUser(req, middleware.AuthenticatedUser{ID: uuid.New(), Email: "user@example.com", Role: "user"})
 	rr := httptest.NewRecorder()
-	middleware.RequireAdmin(okHandler).ServeHTTP(rr, req)
+	middleware.RequireAdmin(checker)(okHandler).ServeHTTP(rr, req)
 	if rr.Code != http.StatusForbidden {
 		t.Errorf("expected 403, got %d", rr.Code)
 	}
 }
 
 func TestRequireAdmin_NoContextUser(t *testing.T) {
+	checker := &mockStatusChecker{status: "active", role: "admin"}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rr := httptest.NewRecorder()
-	middleware.RequireAdmin(okHandler).ServeHTTP(rr, req)
+	middleware.RequireAdmin(checker)(okHandler).ServeHTTP(rr, req)
 	if rr.Code != http.StatusForbidden {
 		t.Errorf("expected 403, got %d", rr.Code)
+	}
+}
+
+func TestRequireAdmin_CheckerError(t *testing.T) {
+	checker := &mockStatusChecker{err: errors.New("db down")}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req = injectUser(req, middleware.AuthenticatedUser{ID: uuid.New(), Email: "admin@example.com", Role: "admin"})
+	rr := httptest.NewRecorder()
+	middleware.RequireAdmin(checker)(okHandler).ServeHTTP(rr, req)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// TestRequireAdmin_StaleAdminClaim_ButDemotedInDB_Forbidden is the direct
+// regression test for R-26's literal complaint: a JWT minted while the user
+// was still admin must not grant admin access once the checker reports
+// they've since been demoted, even though the claim embedded in the token
+// itself never changes for the token's lifetime.
+func TestRequireAdmin_StaleAdminClaim_ButDemotedInDB_Forbidden(t *testing.T) {
+	checker := &mockStatusChecker{status: "active", role: "user"} // demoted in DB
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	// The JWT-derived context still claims admin -- stale, must not be trusted.
+	req = injectUser(req, middleware.AuthenticatedUser{ID: uuid.New(), Email: "admin@example.com", Role: "admin"})
+	rr := httptest.NewRecorder()
+	middleware.RequireAdmin(checker)(okHandler).ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403 (fresh role check must override the stale claim), got %d", rr.Code)
 	}
 }
 

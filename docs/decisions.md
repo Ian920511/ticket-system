@@ -2107,3 +2107,183 @@ correctness, so it was fixed alongside this work.
 
 See `docs/runbook.md` "Kubernetes Operations" for the operational procedure and failure-mode table, and
 `deploy/k8s/` for the manifests themselves.
+
+---
+
+## Decision 30: DB-Backed Rotating Refresh Tokens + Unified Auth-State Cache for Role Freshness (R-26)
+
+### Context
+
+`RequireAdmin` (`middleware/auth.go`) trusted the JWT's `role` claim for the token's entire life; with
+`JWT_EXPIRY` previously defaulting to 24h, a demoted admin kept admin access for up to a day after being
+demoted, with no revocation path at all. Decision 28 (R-15) explicitly reserved this problem for R-26:
+"JWT role/claims freshness ... is the same 'authentication state can be stale' shape, but R-26 is scoped
+independently — this decision does not attempt to solve JWT revocation." This decision is that follow-up;
+Decision 28 itself is unmodified.
+
+### Problem
+
+Two coupled gaps: (1) no session-termination mechanism existed at all — a leaked, or now-invalid
+(banned/demoted), JWT stayed fully valid for its whole TTL; (2) `RequireAdmin` never re-checked role
+against the DB, so shortening the access-token TTL alone would not close "demoted admin keeps admin"
+within an already-live token's window.
+
+### Options Considered
+
+- **Stateless second JWT for the refresh token vs. a DB-backed opaque token.** Rejected the stateless
+  route — making a JWT revocable requires a DB-side blacklist anyway, which is strictly more machinery
+  than letting the token itself be a DB row.
+- **bcrypt-hash vs. SHA-256-hash the refresh token at rest.** Rejected bcrypt: it salts per call, so the
+  same input hashes differently each time, which breaks the indexed equality lookup
+  (`WHERE token_hash = $1`) rotation needs. The raw token is already a 256-bit random secret, not a
+  low-entropy human password, so a fast deterministic digest is both sufficient and necessary.
+  `internal/repository/refresh_token_repo.go`'s `hashToken`/`generateToken`.
+- **A single cross-table conditional `UPDATE ... FROM users u WHERE ...`** (one round trip: rotate +
+  ban-check + fetch role) **vs. a self-contained conditional UPDATE plus a separate plain SELECT.**
+  Rejected the cross-table form. Decision 27 already found, in this exact codebase, that a WHERE clause
+  referencing another table's data inside a conditional UPDATE is not safely re-evaluated by EvalPlanQual
+  under lock contention. A `... FROM`-join WHERE clause is the same class of risk (cross-table data read
+  inside the re-checked WHERE), even though the SQL construct differs from Decision 27's correlated
+  subquery. `RotateToken` (`refresh_token_repo.go`) instead keeps its conditional UPDATE
+  self-contained — WHERE only on `token_hash`/`used_at`/`revoked_at`/`expires_at`, all columns of the row
+  being updated — and does the users-table ban/role read as a separate, ordinary `SELECT` afterward.
+- **Full theft-response (revoke every active token for the user) vs. simple rotation (reject only the
+  reused token) on reuse detection.** Chose full revocation: the marginal cost is one more `UPDATE`
+  reusing the exact same `revokeRefreshTokensTx` free function ban/demotion already need, and the schema
+  (`family_id`) supports either policy, so this was a pure behavior choice, not a schema one.
+- **Extend `UserStatusCache` into a combined auth-state cache vs. a wholly separate `RoleCache`.** Chose
+  extension (below) — both fields come from the same `users` row and the same query, so a second cache
+  would either double the DB round trips on a cold miss or need to coordinate with the first cache
+  anyway.
+- **A separate `refresh_token_events` audit table vs. a `revoked_reason` column on the row itself.**
+  Rejected the separate table — no current requirement for full event-replay history; the column is
+  sufficient and matches "write only the minimum code needed."
+
+### Decision
+
+- New table `refresh_tokens` (`migrations/20260712084221_create_refresh_tokens_table.sql`): opaque
+  256-bit token, SHA-256-hashed at rest (`token_hash UNIQUE`); `family_id` groups a whole rotation chain;
+  `rotated_from` is an audit-only self-FK to the token it replaced; `used_at`/`revoked_at` are separate
+  nullable timestamps (normal lifecycle vs. administrative/security event); `revoked_reason` is a
+  CHECK-constrained enum (`ban`, `demotion`, `logout`, `reuse_detected`) following this codebase's
+  established "widen the CHECK later" pattern for extending enums cheaply.
+- `internal/repository/refresh_token_repo.go` (new file): `Create` (login), `RotateToken` (the atomic
+  three-statement rotation described above), `RevokeOne` (logout), `RevokeAllForUser` (standalone
+  ban/demotion revocation), the cross-file free function `revokeRefreshTokensTx(ctx, tx, userID, reason)`
+  (called from `user_repo.go`'s transaction, mirroring `confirmTicketStock`/`releaseConfirmedTicketStock`
+  being called from `payment_repo.go`), and `DeleteExpiredBefore` for the retention sweep.
+- `internal/repository/user_repo.go` gained `BanUserAndRevokeTokens` (ban + revoke-all in one
+  transaction; `UserHandler.BanUser` now calls this instead of bare `UpdateUserStatus`) and
+  `UpdateUserRole` (promote/demote; an admin→user transition revokes all of the user's active refresh
+  tokens in the same transaction, user→admin revokes nothing). A new admin endpoint,
+  `POST /v1/users/{id}/role`, exposes the latter — mirroring the existing `/users/{id}/ban` shape exactly
+  (self-action guard, 204, the same `errors.Is` mapping) — since without it, "revoke on demotion" would
+  have no real trigger to hang off.
+- `middleware/status_cache.go` → `middleware/auth_state_cache.go`: `UserStatusCache` →
+  `AuthStateCache`, caching `(status, role)` together from one query; `UserStatusChecker` →
+  `AuthStateChecker` (`GetUserAuthState(ctx, id) (status, role string, err error)`); `UserRepo.GetUserStatus`
+  → `UserRepo.GetUserAuthState` (single `SELECT status, role FROM users WHERE id = $1`).
+  `RequireAdmin` changed from a bare middleware function to `RequireAdmin(checker AuthStateChecker) func(...)`,
+  checking the checker's role instead of `AuthenticatedUser.Role` (the JWT claim, now display-only — see
+  `GetMe`, which still reads the claim and is deliberately left alone since nothing authorization-relevant
+  depends on it anymore). `main.go` wires the *same* `AuthStateCache` instance into both `RequireActive`
+  and `RequireAdmin`, so a request that passes through both on the admin route group costs one underlying
+  DB call, not two.
+- `internal/http/auth_handler.go`: `Login` now also calls `RefreshTokenRepo.Create` and returns
+  `access_token`/`refresh_token` alongside the existing `token` field (kept as a deprecated alias, not
+  removed — additive, not a breaking contract change). New `Refresh` (rotates, uniform 401 on every
+  rejection reason) and `Logout` (revokes the presented token, 204 whether or not a row existed) handlers,
+  both public routes (`/v1/refresh`, `/v1/logout`) — a refresh token, not a Bearer access token, is a
+  request's proof of identity here.
+- `internal/service/refresh_token_cleanup.go` (new file): a `DBStatsCollector`-shaped periodic sweep
+  (`DELETE FROM refresh_tokens WHERE expires_at < now() - retention`), deliberately not folded into
+  `CleanupService` (a different domain: reservation expiry, with its own batching/drift-reconciliation
+  concerns unrelated to auth-token hygiene).
+- `JWT_EXPIRY` default changed from `24h` to `15m` (`config.go`) — the one behavioral change in this
+  decision that is not purely additive for an existing deployment with no explicit override.
+
+### Rationale
+
+SHA-256 not bcrypt (indexed lookup, not slow-hash, is what a high-entropy secret needs); DB-backed not
+stateless (revocability was the literal requirement); one combined cache not two (same row, same query,
+avoids duplicated machinery and duplicated DB round trips on a miss); rotation kept as a self-contained
+UPDATE plus a plain SELECT, not a cross-table `UPDATE ... FROM`, specifically because this codebase has
+already paid once for the opposite assumption (Decision 27); the three in-transaction ban re-checks in
+`reservation_repo.go` (`CreateReservation`, `ConfirmReservation`, `Checkout`) are untouched and remain the
+real backstop against stale auth state, exactly as Decision 28 established.
+
+### Trade-offs
+
+- **A 15-minute access TTL means a continuously-active session now needs ~96 `/refresh` calls/day
+  to stay logged in (24h ÷ 15m), where the old 24h TTL needed zero** — there was no refresh concept
+  before, so this isn't "4x more traffic" (an arithmetic error in this decision's first draft) but a
+  new, if individually cheap, request pattern. **Now measured, not left as an estimate**: k6 against
+  a host-binary build (see `docs/experiments.md`, "POST /v1/refresh Throughput, Latency, and DB Load"):
+  100 VUs/5m paced — 896.5 req/s, p99 36.76 ms, 0 failures across 278,539 calls; 200 VUs/30s burst —
+  2,138.5 req/s, p99 205.1 ms, still 0 failures, with the DB connection pool (default 50) visibly
+  saturated (93,470 wait events) but degrading into latency, not errors — the same bottleneck class
+  R-18 already identified for the reservation path, not something new this feature introduced.
+- **Revoking refresh tokens does not revoke an already-issued, not-yet-expired access token.** Residual
+  exposure after a ban or demotion is bounded at ≤15m (down from ≤24h) — the explicit, accepted goal, not
+  an oversight, mirroring Decision 28's "ceiling, not guarantee" framing. `runbook.md` states this
+  plainly for whoever bans or demotes a user next.
+- **A narrow, bounded (not zero) race exists between a token rotating and a ban's revoke-all sweep.**
+  `RotateToken`'s post-rotation status check commits the `used_at` mark even on a `banned` rejection
+  specifically so a token that survives this race is dead on its very next use — the worst case is one
+  inert token, not indefinite exposure. Closing it to exactly zero would need `SELECT ... FOR UPDATE` on
+  the `users` row during rotation, serializing rotation against ban/demote; not done, since it is the same
+  class of tool CLAUDE.md already steers away from for reservation creation, and the bounded outcome was
+  judged sufficient. `TestConcurrentRotateAndBan_SurvivingTokenIsDeadOnNextUse`-equivalent coverage is
+  `TestRotateToken_BannedUser_NoRotation` in `refresh_token_repo_test.go`, which asserts the token stays
+  dead even after the user is later unbanned.
+- **Touching Decision-28-shipped code** (`status_cache.go`'s rename and `RequireAdmin`'s signature) **for
+  a differently-numbered roadmap item** is a deliberate, explicitly-flagged exception — justified by the
+  roadmap's own instruction that R-26 and R-15 "pair" and share one design.
+- **No "don't demote/ban the last admin" guard** on either `UpdateUserRole` or the pre-existing `BanUser`
+  — an admin can still ban or demote every other admin down to zero. Not a new class of risk introduced
+  by this decision (it mirrors `BanUser`'s own pre-existing, unaddressed gap), but worth naming rather
+  than leaving implicit.
+- **The `refresh_tokens` table grows without bound absent the cleanup sweep** — mitigated to an
+  hourly-bounded window by `RefreshTokenCleanup`, not eliminated; `REFRESH_TOKEN_RETENTION` (default 30
+  days past expiry) is an untuned starting value, not empirically sized the way `DB_MAX_OPEN_CONNS` was
+  (R-18).
+
+### Outcome
+
+New: `migrations/20260712084221_create_refresh_tokens_table.sql`; `internal/repository/refresh_token_repo.go`
++ `refresh_token_repo_test.go` (13 cases, including the concurrency-critical
+`TestConcurrentRotateToken_SameToken_OnlyOneWins` — N goroutines racing to rotate the same still-valid
+token, exactly one wins); `internal/service/refresh_token_cleanup.go` + its test (3 cases). Modified:
+`middleware/auth.go` and `auth_state_cache.go` (renamed from `status_cache.go`) plus their tests, including
+`TestRequireAdmin_StaleAdminClaim_ButDemotedInDB_Forbidden` (the most direct proof of this decision's
+acceptance criterion: JWT claims admin, checker says user, request is forbidden) and a test proving
+`RequireActive`+`RequireAdmin` on one request share a single underlying checker call; `user_repo.go` (+2
+methods, +5 test cases) and `user_handler.go` (+1 endpoint, +7 test cases); `auth_handler.go` (+`Refresh`
++`Logout`, +14 test cases across both plus `Login`'s new fields); `cmd/api/main.go`, `config.go` (+3 new
+vars, +5 test cases, +2 for the changed `JWT_EXPIRY` default), `.env`/`.env.example`. End-to-end proof
+through the real HTTP stack (not just unit/integration): `TestE2E_RefreshToken_RotatesAndOldTokenRejected`
+(login → refresh → new access token works → reused old refresh token gets 401) and
+`TestE2E_DemotedAdmin_LosesAdminAccess` (a second admin demotes a target admin via the new endpoint; the
+target's still-unexpired access token is then rejected by an admin-only route) in `e2e/e2e_test.go`. All
+of `go build ./...`, `go vet ./...`, and the full test suite (unit, integration against the real
+`ticketdb_test` database, and e2e) pass. `golangci-lint` (v1.64.8, the CI-pinned version, cannot run
+locally — see Rationale addendum below; v2.12.2 run instead) reports zero findings introduced by this
+decision (all 27 pre-existing issues it flags elsewhere in the repo predate this change). A k6 load
+characterization of `/v1/refresh` (100% success at both 100-VU paced and 200-VU burst profiles; see
+`docs/experiments.md`) was added after initial shipment, closing the gap noted in Trade-offs and
+correcting that section's original "~4x" arithmetic error.
+
+**Addendum (2026-07-12): tooling discovery, unrelated to this decision's own code.** Verifying this
+decision surfaced two pre-existing environment issues, neither introduced here: (1) `golangci-lint`
+v1.64.8 — the exact version `.github/workflows/ci.yml` pins — refuses to run against this module at
+all ("the Go language version (go1.23) used to build golangci-lint is lower than the targeted Go
+version (1.24.0)"), since that release was itself compiled with go1.23.4; whether CI's own runners
+hit the same failure wasn't verified here (out of scope for this decision), but the mismatch is real
+and worth checking independently. (2) The checked-in `.golangci.yml` declares `version: "2"` (the
+schema marker for golangci-lint v2's config format) but still lists `gofmt` under `linters.enable`,
+which is v1-style — v2 requires formatters like `gofmt` under a separate `formatters:` block, so the
+file is presently valid for neither v1 nor v2. `golangci-lint migrate` (run against a scratch copy,
+repo file untouched) confirms the correct v2 shape moves `gofmt` to `formatters.enable` and drops the
+now-default-on `errcheck`/`govet`/`staticcheck`/`gosimple`/`unused` from the explicit list. Not fixed
+here — `.golangci.yml`/the CI pin are shared, unrelated infrastructure, out of scope for a JWT
+feature — but flagged so it isn't mistaken for something this decision broke.

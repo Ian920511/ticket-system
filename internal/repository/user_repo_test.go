@@ -221,9 +221,132 @@ func TestUpdateUserStatus_NotFound(t *testing.T) {
 	}
 }
 
-// ── GetUserStatus ─────────────────────────────────────────────────────────────
+// ── BanUserAndRevokeTokens ────────────────────────────────────────────────────
 
-func TestGetUserStatus_Active(t *testing.T) {
+func TestBanUserAndRevokeTokens_RevokesActiveTokens(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	userRepo := newUserRepo()
+	tokenRepo := newRefreshTokenRepo()
+
+	u, err := userRepo.CreateUser(ctx, "heidi@example.com", "hashed-pw", "user")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	raw, err := tokenRepo.Create(ctx, u.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("Create refresh token: %v", err)
+	}
+
+	if err := userRepo.BanUserAndRevokeTokens(ctx, u.ID); err != nil {
+		t.Fatalf("BanUserAndRevokeTokens: %v", err)
+	}
+
+	fetched, err := userRepo.GetUserByID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if fetched.Status != "banned" {
+		t.Errorf("expected status %q, got %q", "banned", fetched.Status)
+	}
+
+	if _, err := tokenRepo.RotateToken(ctx, raw, time.Hour); !errors.Is(err, appErr.ErrRefreshTokenInvalid) {
+		t.Errorf("expected the refresh token to be revoked (ErrRefreshTokenInvalid), got %v", err)
+	}
+}
+
+func TestBanUserAndRevokeTokens_NotFound(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	err := newUserRepo().BanUserAndRevokeTokens(ctx, uuid.New())
+	if !errors.Is(err, appErr.ErrUserNotFound) {
+		t.Errorf("expected ErrUserNotFound, got %v", err)
+	}
+}
+
+// ── UpdateUserRole ────────────────────────────────────────────────────────────
+
+func TestUpdateUserRole_DemotionRevokesTokens(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	userRepo := newUserRepo()
+	tokenRepo := newRefreshTokenRepo()
+
+	u, err := userRepo.CreateUser(ctx, "ivan@example.com", "hashed-pw", "admin")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	raw, err := tokenRepo.Create(ctx, u.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("Create refresh token: %v", err)
+	}
+
+	if err := userRepo.UpdateUserRole(ctx, u.ID, "user"); err != nil {
+		t.Fatalf("UpdateUserRole: %v", err)
+	}
+
+	fetched, err := userRepo.GetUserByID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if fetched.Role != "user" {
+		t.Errorf("expected role %q, got %q", "user", fetched.Role)
+	}
+
+	if _, err := tokenRepo.RotateToken(ctx, raw, time.Hour); !errors.Is(err, appErr.ErrRefreshTokenInvalid) {
+		t.Errorf("expected the refresh token to be revoked on demotion (ErrRefreshTokenInvalid), got %v", err)
+	}
+}
+
+// TestUpdateUserRole_PromotionDoesNotRevoke proves the asymmetry is
+// deliberate: an upgrade needs no blast-radius bound, so promoting a user to
+// admin must leave their existing sessions alone.
+func TestUpdateUserRole_PromotionDoesNotRevoke(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+	userRepo := newUserRepo()
+	tokenRepo := newRefreshTokenRepo()
+
+	u, err := userRepo.CreateUser(ctx, "judy@example.com", "hashed-pw", "user")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	raw, err := tokenRepo.Create(ctx, u.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("Create refresh token: %v", err)
+	}
+
+	if err := userRepo.UpdateUserRole(ctx, u.ID, "admin"); err != nil {
+		t.Fatalf("UpdateUserRole: %v", err)
+	}
+
+	fetched, err := userRepo.GetUserByID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if fetched.Role != "admin" {
+		t.Errorf("expected role %q, got %q", "admin", fetched.Role)
+	}
+
+	if _, err := tokenRepo.RotateToken(ctx, raw, time.Hour); err != nil {
+		t.Errorf("expected promotion to leave existing refresh tokens usable, got error: %v", err)
+	}
+}
+
+func TestUpdateUserRole_NotFound(t *testing.T) {
+	truncateAll(t)
+	ctx := context.Background()
+
+	err := newUserRepo().UpdateUserRole(ctx, uuid.New(), "admin")
+	if !errors.Is(err, appErr.ErrUserNotFound) {
+		t.Errorf("expected ErrUserNotFound, got %v", err)
+	}
+}
+
+// ── GetUserAuthState ──────────────────────────────────────────────────────────
+
+func TestGetUserAuthState_ActiveUser(t *testing.T) {
 	truncateAll(t)
 	ctx := context.Background()
 	repo := newUserRepo()
@@ -233,21 +356,24 @@ func TestGetUserStatus_Active(t *testing.T) {
 		t.Fatalf("CreateUser: %v", err)
 	}
 
-	status, err := repo.GetUserStatus(ctx, u.ID)
+	status, role, err := repo.GetUserAuthState(ctx, u.ID)
 	if err != nil {
-		t.Fatalf("GetUserStatus: %v", err)
+		t.Fatalf("GetUserAuthState: %v", err)
 	}
 	if status != "active" {
-		t.Errorf("expected %q, got %q", "active", status)
+		t.Errorf("expected status %q, got %q", "active", status)
+	}
+	if role != "user" {
+		t.Errorf("expected role %q, got %q", "user", role)
 	}
 }
 
-func TestGetUserStatus_Banned(t *testing.T) {
+func TestGetUserAuthState_BannedAdmin(t *testing.T) {
 	truncateAll(t)
 	ctx := context.Background()
 	repo := newUserRepo()
 
-	u, err := repo.CreateUser(ctx, "grace@example.com", "hashed-pw", "user")
+	u, err := repo.CreateUser(ctx, "grace@example.com", "hashed-pw", "admin")
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
@@ -255,20 +381,23 @@ func TestGetUserStatus_Banned(t *testing.T) {
 		t.Fatalf("UpdateUserStatus: %v", err)
 	}
 
-	status, err := repo.GetUserStatus(ctx, u.ID)
+	status, role, err := repo.GetUserAuthState(ctx, u.ID)
 	if err != nil {
-		t.Fatalf("GetUserStatus: %v", err)
+		t.Fatalf("GetUserAuthState: %v", err)
 	}
 	if status != "banned" {
-		t.Errorf("expected %q, got %q", "banned", status)
+		t.Errorf("expected status %q, got %q", "banned", status)
+	}
+	if role != "admin" {
+		t.Errorf("expected role %q, got %q", "admin", role)
 	}
 }
 
-func TestGetUserStatus_NotFound(t *testing.T) {
+func TestGetUserAuthState_NotFound(t *testing.T) {
 	truncateAll(t)
 	ctx := context.Background()
 
-	_, err := newUserRepo().GetUserStatus(ctx, uuid.New())
+	_, _, err := newUserRepo().GetUserAuthState(ctx, uuid.New())
 	if !errors.Is(err, appErr.ErrUserNotFound) {
 		t.Errorf("expected ErrUserNotFound, got %v", err)
 	}

@@ -32,4 +32,7 @@ var (
 	ErrOrderNotFound          = errors.New("order not found")
 	ErrOrderNotRefundable     = errors.New("order not refundable")
 	ErrConfirmedQuantityDrift = errors.New("confirmed quantity drift detected")
+
+	ErrRefreshTokenInvalid = errors.New("refresh token invalid")
+	ErrRefreshTokenReused  = errors.New("refresh token reused")
 )

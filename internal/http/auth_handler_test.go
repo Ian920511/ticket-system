@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -48,16 +49,47 @@ func (m *mockUserRepo) UpdateUserStatus(_ context.Context, _ uuid.UUID, _ string
 func (m *mockUserRepo) ListUsers(_ context.Context, _, _ int) ([]*repository.User, int, error) {
 	return nil, 0, nil
 }
-func (m *mockUserRepo) GetUserStatus(_ context.Context, _ uuid.UUID) (string, error) {
-	return "active", nil
+
+// ── Mock refreshTokenRepository ───────────────────────────────────────────────
+
+type mockRefreshTokenRepo struct {
+	create      func(ctx context.Context, userID uuid.UUID, ttl time.Duration) (string, error)
+	rotateToken func(ctx context.Context, rawToken string, newTTL time.Duration) (repository.RotationResult, error)
+	revokeOne   func(ctx context.Context, rawToken string) error
+}
+
+func (m *mockRefreshTokenRepo) Create(ctx context.Context, userID uuid.UUID, ttl time.Duration) (string, error) {
+	if m.create != nil {
+		return m.create(ctx, userID, ttl)
+	}
+	return "mock-refresh-token", nil
+}
+
+func (m *mockRefreshTokenRepo) RotateToken(ctx context.Context, rawToken string, newTTL time.Duration) (repository.RotationResult, error) {
+	if m.rotateToken != nil {
+		return m.rotateToken(ctx, rawToken, newTTL)
+	}
+	return repository.RotationResult{}, appErr.ErrRefreshTokenInvalid
+}
+
+func (m *mockRefreshTokenRepo) RevokeOne(ctx context.Context, rawToken string) error {
+	if m.revokeOne != nil {
+		return m.revokeOne(ctx, rawToken)
+	}
+	return nil
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 const testJWTSecret = "test-secret"
+const testRefreshTTL = 7 * 24 * time.Hour
 
 func newAuthHandler(repo *mockUserRepo) *apphttp.AuthHandler {
-	return apphttp.NewAuthHandler(repo, testJWTSecret, time.Hour, noopLogger())
+	return newAuthHandlerWithTokens(repo, &mockRefreshTokenRepo{})
+}
+
+func newAuthHandlerWithTokens(repo *mockUserRepo, tokenRepo *mockRefreshTokenRepo) *apphttp.AuthHandler {
+	return apphttp.NewAuthHandler(repo, tokenRepo, testJWTSecret, time.Hour, testRefreshTTL, noopLogger())
 }
 
 func postRegister(t *testing.T, body string, repo *mockUserRepo) *httptest.ResponseRecorder {
@@ -77,6 +109,22 @@ func postLogin(t *testing.T, body string, repo *mockUserRepo) *httptest.Response
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	h.Login(rr, req)
+	return rr
+}
+
+func postRefresh(h *apphttp.AuthHandler, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/refresh", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	h.Refresh(rr, req)
+	return rr
+}
+
+func postLogout(h *apphttp.AuthHandler, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/logout", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	h.Logout(rr, req)
 	return rr
 }
 
@@ -224,6 +272,38 @@ func TestLogin_Success(t *testing.T) {
 	if resp["token"] == "" {
 		t.Error("expected non-empty token in response")
 	}
+	if resp["access_token"] == "" {
+		t.Error("expected non-empty access_token in response")
+	}
+	if resp["access_token"] != resp["token"] {
+		t.Errorf("expected access_token to equal the deprecated token alias, got %q vs %q", resp["access_token"], resp["token"])
+	}
+	if resp["refresh_token"] == "" {
+		t.Error("expected non-empty refresh_token in response")
+	}
+}
+
+func TestLogin_RefreshTokenCreateFails(t *testing.T) {
+	hash := bcryptHash(t, "secret123")
+	userRepo := &mockUserRepo{
+		getUserByEmail: func(_ context.Context, _ string) (*repository.User, error) {
+			return &repository.User{ID: uuid.New(), Email: "user@example.com", Password: hash, Role: "user", Status: "active"}, nil
+		},
+	}
+	tokenRepo := &mockRefreshTokenRepo{
+		create: func(_ context.Context, _ uuid.UUID, _ time.Duration) (string, error) {
+			return "", errors.New("db down")
+		},
+	}
+	h := newAuthHandlerWithTokens(userRepo, tokenRepo)
+	req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBufferString(`{"email":"user@example.com","password":"secret123"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	h.Login(rr, req)
+
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
 }
 
 func TestLogin_InvalidJSON(t *testing.T) {
@@ -261,5 +341,157 @@ func TestLogin_WrongPassword(t *testing.T) {
 	rr := postLogin(t, `{"email":"user@example.com","password":"wrongpassword"}`, repo)
 	if rr.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401, got %d", rr.Code)
+	}
+}
+
+// ── Refresh ───────────────────────────────────────────────────────────────────
+
+func TestRefresh_Success(t *testing.T) {
+	userID := uuid.New()
+	tokenRepo := &mockRefreshTokenRepo{
+		rotateToken: func(_ context.Context, rawToken string, _ time.Duration) (repository.RotationResult, error) {
+			if rawToken != "valid-refresh-token" {
+				t.Errorf("expected raw token %q, got %q", "valid-refresh-token", rawToken)
+			}
+			return repository.RotationResult{
+				RawToken: "new-refresh-token",
+				UserID:   userID,
+				Email:    "user@example.com",
+				Role:     "user",
+			}, nil
+		},
+	}
+	h := newAuthHandlerWithTokens(&mockUserRepo{}, tokenRepo)
+
+	rr := postRefresh(h, `{"refresh_token":"valid-refresh-token"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+
+	var resp map[string]string
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp["access_token"] == "" {
+		t.Error("expected non-empty access_token in response")
+	}
+	if resp["refresh_token"] != "new-refresh-token" {
+		t.Errorf("expected refresh_token %q, got %q", "new-refresh-token", resp["refresh_token"])
+	}
+}
+
+func TestRefresh_InvalidJSON(t *testing.T) {
+	h := newAuthHandler(&mockUserRepo{})
+	rr := postRefresh(h, `not-json`)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestRefresh_EmptyToken(t *testing.T) {
+	h := newAuthHandler(&mockUserRepo{})
+	rr := postRefresh(h, `{"refresh_token":""}`)
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401, got %d", rr.Code)
+	}
+}
+
+// TestRefresh_UniformRejection proves the "never let a client distinguish
+// why" contract: invalid, reused, and banned all map to the identical 401.
+func TestRefresh_UniformRejection(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"Invalid", appErr.ErrRefreshTokenInvalid},
+		{"Reused", appErr.ErrRefreshTokenReused},
+		{"Banned", appErr.ErrUserBanned},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tokenRepo := &mockRefreshTokenRepo{
+				rotateToken: func(_ context.Context, _ string, _ time.Duration) (repository.RotationResult, error) {
+					return repository.RotationResult{}, tc.err
+				},
+			}
+			h := newAuthHandlerWithTokens(&mockUserRepo{}, tokenRepo)
+			rr := postRefresh(h, `{"refresh_token":"some-token"}`)
+			if rr.Code != http.StatusUnauthorized {
+				t.Errorf("expected 401, got %d", rr.Code)
+			}
+		})
+	}
+}
+
+func TestRefresh_UnexpectedError(t *testing.T) {
+	tokenRepo := &mockRefreshTokenRepo{
+		rotateToken: func(_ context.Context, _ string, _ time.Duration) (repository.RotationResult, error) {
+			return repository.RotationResult{}, errors.New("db down")
+		},
+	}
+	h := newAuthHandlerWithTokens(&mockUserRepo{}, tokenRepo)
+	rr := postRefresh(h, `{"refresh_token":"some-token"}`)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// ── Logout ────────────────────────────────────────────────────────────────────
+
+func TestLogout_Success(t *testing.T) {
+	var revoked string
+	tokenRepo := &mockRefreshTokenRepo{
+		revokeOne: func(_ context.Context, rawToken string) error {
+			revoked = rawToken
+			return nil
+		},
+	}
+	h := newAuthHandlerWithTokens(&mockUserRepo{}, tokenRepo)
+
+	rr := postLogout(h, `{"refresh_token":"some-token"}`)
+	if rr.Code != http.StatusNoContent {
+		t.Errorf("expected 204, got %d", rr.Code)
+	}
+	if revoked != "some-token" {
+		t.Errorf("expected RevokeOne called with %q, got %q", "some-token", revoked)
+	}
+}
+
+func TestLogout_AlreadyDeadToken_StillNoContent(t *testing.T) {
+	// RevokeOne's own contract treats revoking an already-dead or unknown
+	// token as a no-op, not an error -- Logout must not leak that distinction.
+	h := newAuthHandlerWithTokens(&mockUserRepo{}, &mockRefreshTokenRepo{})
+	rr := postLogout(h, `{"refresh_token":"never-issued"}`)
+	if rr.Code != http.StatusNoContent {
+		t.Errorf("expected 204, got %d", rr.Code)
+	}
+}
+
+func TestLogout_EmptyToken(t *testing.T) {
+	h := newAuthHandler(&mockUserRepo{})
+	rr := postLogout(h, `{"refresh_token":""}`)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestLogout_InvalidJSON(t *testing.T) {
+	h := newAuthHandler(&mockUserRepo{})
+	rr := postLogout(h, `not-json`)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestLogout_RevokeFails(t *testing.T) {
+	tokenRepo := &mockRefreshTokenRepo{
+		revokeOne: func(_ context.Context, _ string) error {
+			return errors.New("db down")
+		},
+	}
+	h := newAuthHandlerWithTokens(&mockUserRepo{}, tokenRepo)
+	rr := postLogout(h, `{"refresh_token":"some-token"}`)
+	if rr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rr.Code)
 	}
 }

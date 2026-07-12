@@ -12,6 +12,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	appErr "ticket-system/internal/errors"
+	"ticket-system/internal/metrics"
 	"ticket-system/internal/repository"
 	"ticket-system/internal/validator"
 )
@@ -22,23 +23,55 @@ type userRepository interface {
 	GetUserByID(ctx context.Context, id uuid.UUID) (*repository.User, error)
 	UpdateUserStatus(ctx context.Context, id uuid.UUID, status string) error
 	ListUsers(ctx context.Context, limit, offset int) ([]*repository.User, int, error)
-	GetUserStatus(ctx context.Context, id uuid.UUID) (string, error)
+}
+
+// refreshTokenRepository is the subset of RefreshTokenRepo that AuthHandler
+// needs for login, refresh, and logout.
+type refreshTokenRepository interface {
+	Create(ctx context.Context, userID uuid.UUID, ttl time.Duration) (string, error)
+	RotateToken(ctx context.Context, rawToken string, newTTL time.Duration) (repository.RotationResult, error)
+	RevokeOne(ctx context.Context, rawToken string) error
 }
 
 type AuthHandler struct {
-	repo      userRepository
-	jwtSecret string
-	jwtExpiry time.Duration
-	logger    *slog.Logger
+	repo             userRepository
+	refreshTokenRepo refreshTokenRepository
+	jwtSecret        string
+	jwtExpiry        time.Duration
+	refreshTokenTTL  time.Duration
+	logger           *slog.Logger
 }
 
-func NewAuthHandler(repo userRepository, jwtSecret string, jwtExpiry time.Duration, logger *slog.Logger) *AuthHandler {
+func NewAuthHandler(
+	repo userRepository,
+	refreshTokenRepo refreshTokenRepository,
+	jwtSecret string,
+	jwtExpiry time.Duration,
+	refreshTokenTTL time.Duration,
+	logger *slog.Logger,
+) *AuthHandler {
 	return &AuthHandler{
-		repo:      repo,
-		jwtSecret: jwtSecret,
-		jwtExpiry: jwtExpiry,
-		logger:    logger.With("handler", "auth"),
+		repo:             repo,
+		refreshTokenRepo: refreshTokenRepo,
+		jwtSecret:        jwtSecret,
+		jwtExpiry:        jwtExpiry,
+		refreshTokenTTL:  refreshTokenTTL,
+		logger:           logger.With("handler", "auth"),
 	}
+}
+
+// signAccessToken mints a short-lived access-token JWT for the given
+// identity. Shared by Login (fresh login) and Refresh (rotation) so both
+// issue byte-for-byte identical claim shapes.
+func (h *AuthHandler) signAccessToken(userID uuid.UUID, email, role string) (string, error) {
+	claims := jwt.MapClaims{
+		"user_id": userID.String(),
+		"email":   email,
+		"role":    role,
+		"exp":     time.Now().Add(h.jwtExpiry).Unix(),
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	return token.SignedString([]byte(h.jwtSecret))
 }
 
 // RegisterRequest is the request body for POST /register.
@@ -113,15 +146,19 @@ type LoginRequest struct {
 	Password string `json:"password" example:"secret123"`
 }
 
-// LoginResponse is the response body for POST /login.
+// LoginResponse is the response body for POST /login. Token is a deprecated
+// alias for AccessToken, kept for existing callers; new integrations should
+// read AccessToken/RefreshToken directly.
 type LoginResponse struct {
-	Token string `json:"token" example:"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`
+	Token        string `json:"token" example:"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`
+	AccessToken  string `json:"access_token" example:"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`
+	RefreshToken string `json:"refresh_token" example:"pXQ1c2VyX2lkIjoiN2Y5N..."`
 }
 
-// Login authenticates a user and returns a JWT token.
+// Login authenticates a user and returns an access token plus a refresh token.
 //
 //	@Summary		Login
-//	@Description	Authenticate with email and password, receive a JWT token
+//	@Description	Authenticate with email and password, receive a short-lived access token and a longer-lived refresh token
 //	@Tags			auth
 //	@Accept			json
 //	@Produce		json
@@ -161,19 +198,129 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims := jwt.MapClaims{
-		"user_id": user.ID.String(),
-		"email":   user.Email,
-		"role":    user.Role,
-		"exp":     time.Now().Add(h.jwtExpiry).Unix(),
-	}
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	signed, err := token.SignedString([]byte(h.jwtSecret))
+	signed, err := h.signAccessToken(user.ID, user.Email, user.Role)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "jwt sign failed", "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, LoginResponse{Token: signed})
+	refreshToken, err := h.refreshTokenRepo.Create(r.Context(), user.ID, h.refreshTokenTTL)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "create refresh token failed", "error", err)
+		writeError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, LoginResponse{Token: signed, AccessToken: signed, RefreshToken: refreshToken})
+}
+
+// RefreshRequest is the request body for POST /refresh.
+type RefreshRequest struct {
+	RefreshToken string `json:"refresh_token" example:"pXQ1c2VyX2lkIjoiN2Y5N..."`
+}
+
+// RefreshResponse is the response body for POST /refresh.
+type RefreshResponse struct {
+	AccessToken  string `json:"access_token" example:"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."`
+	RefreshToken string `json:"refresh_token" example:"pXQ1c2VyX2lkIjoiN2Y5N..."`
+}
+
+// Refresh rotates a refresh token: the presented token is consumed and, if
+// still valid, a new access/refresh pair is issued in its place. Every
+// rejection reason (not found, expired, already revoked, reused, or the
+// owning user no longer active) maps to the same 401 -- a client must never
+// be able to distinguish which case occurred.
+//
+//	@Summary		Refresh access token
+//	@Description	Rotates a refresh token, returning a new access token and a new refresh token
+//	@Tags			auth
+//	@Accept			json
+//	@Produce		json
+//	@Param			body	body		RefreshRequest	true	"Refresh token"
+//	@Success		200		{object}	RefreshResponse
+//	@Failure		400		{object}	ErrorResponse	"Invalid request"
+//	@Failure		401		{object}	ErrorResponse	"Invalid refresh token"
+//	@Failure		413		{object}	ErrorResponse	"Request body too large"
+//	@Failure		429		{object}	ErrorResponse	"Rate limit exceeded"
+//	@Failure		500		{object}	ErrorResponse	"Internal error"
+//	@Router			/refresh [post]
+func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
+	var req RefreshRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	if req.RefreshToken == "" {
+		writeError(w, "invalid refresh token", http.StatusUnauthorized)
+		return
+	}
+
+	result, err := h.refreshTokenRepo.RotateToken(r.Context(), req.RefreshToken, h.refreshTokenTTL)
+	if err != nil {
+		switch {
+		case errors.Is(err, appErr.ErrRefreshTokenReused):
+			metrics.AuthRefreshRotationTotal.WithLabelValues("reuse_detected").Inc()
+		case errors.Is(err, appErr.ErrUserBanned):
+			metrics.AuthRefreshRotationTotal.WithLabelValues("banned").Inc()
+		case errors.Is(err, appErr.ErrRefreshTokenInvalid):
+			metrics.AuthRefreshRotationTotal.WithLabelValues("invalid").Inc()
+		default:
+			h.logger.ErrorContext(r.Context(), "refresh token rotation failed", "error", err)
+			writeError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		writeError(w, "invalid refresh token", http.StatusUnauthorized)
+		return
+	}
+	metrics.AuthRefreshRotationTotal.WithLabelValues("rotated").Inc()
+
+	signed, err := h.signAccessToken(result.UserID, result.Email, result.Role)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "jwt sign failed", "error", err)
+		writeError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, RefreshResponse{AccessToken: signed, RefreshToken: result.RawToken})
+}
+
+// LogoutRequest is the request body for POST /logout.
+type LogoutRequest struct {
+	RefreshToken string `json:"refresh_token" example:"pXQ1c2VyX2lkIjoiN2Y5N..."`
+}
+
+// Logout revokes exactly the presented refresh token. It is intentionally
+// public (no RequireAuth) -- the refresh token itself, a 256-bit secret, is
+// sufficient proof of authorization to revoke itself. Revoking an
+// already-dead or nonexistent token is a no-op (204), matching RefreshTokenRepo's
+// own "revoking is idempotent" contract.
+//
+//	@Summary		Logout
+//	@Description	Revokes the presented refresh token
+//	@Tags			auth
+//	@Accept			json
+//	@Param			body	body	LogoutRequest	true	"Refresh token to revoke"
+//	@Success		204	"No Content"
+//	@Failure		400	{object}	ErrorResponse	"Invalid request"
+//	@Failure		413	{object}	ErrorResponse	"Request body too large"
+//	@Failure		500	{object}	ErrorResponse	"Internal error"
+//	@Router			/logout [post]
+func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	var req LogoutRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	if req.RefreshToken == "" {
+		writeError(w, "refresh_token is required", http.StatusBadRequest)
+		return
+	}
+
+	if err := h.refreshTokenRepo.RevokeOne(r.Context(), req.RefreshToken); err != nil {
+		h.logger.ErrorContext(r.Context(), "revoke refresh token failed", "error", err)
+		writeError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	metrics.AuthRefreshRevocationTotal.WithLabelValues("logout").Inc()
+
+	w.WriteHeader(http.StatusNoContent)
 }

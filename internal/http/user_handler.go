@@ -19,6 +19,8 @@ import (
 type userProfileRepository interface {
 	GetUserByID(ctx context.Context, id uuid.UUID) (*repository.User, error)
 	UpdateUserStatus(ctx context.Context, id uuid.UUID, status string) error
+	BanUserAndRevokeTokens(ctx context.Context, id uuid.UUID) error
+	UpdateUserRole(ctx context.Context, id uuid.UUID, newRole string) error
 	ListUsers(ctx context.Context, limit, offset int) ([]*repository.User, int, error)
 	GetActiveReservations(ctx context.Context, userID uuid.UUID) ([]repository.UserReservation, error)
 	GetUserOrders(ctx context.Context, userID uuid.UUID) ([]repository.UserOrder, error)
@@ -203,7 +205,7 @@ func (h *UserHandler) BanUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.repo.UpdateUserStatus(r.Context(), id, "banned"); err != nil {
+	if err := h.repo.BanUserAndRevokeTokens(r.Context(), id); err != nil {
 		if errors.Is(err, appErr.ErrUserNotFound) {
 			writeError(w, "user not found", http.StatusNotFound)
 			return
@@ -244,6 +246,67 @@ func (h *UserHandler) UnbanUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.logger.ErrorContext(r.Context(), "unban user failed", "user_id", id, "error", err)
+		writeError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// UpdateUserRoleRequest is the request body for POST /users/{id}/role.
+type UpdateUserRoleRequest struct {
+	Role string `json:"role" validate:"required,oneof=user admin" example:"admin"`
+}
+
+// UpdateUserRole promotes or demotes a user (admin only). Demoting an admin
+// revokes all of their active refresh tokens in the same transaction, so the
+// blast radius of continuing to hold admin access is bounded by the (short)
+// remaining life of any access token they already hold, not by the refresh
+// token's much longer TTL.
+//
+//	@Summary		Update user role
+//	@Description	Promotes or demotes a user between "user" and "admin". Admin only. Demoting an admin revokes their refresh tokens.
+//	@Tags			admin
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			id		path	string					true	"User UUID"	example("550e8400-e29b-41d4-a716-446655440000")
+//	@Param			body	body	UpdateUserRoleRequest	true	"New role"
+//	@Success		204	"No Content"
+//	@Failure		400	{object}	ErrorResponse	"Invalid user id or role"
+//	@Failure		401	{object}	ErrorResponse	"Unauthorized"
+//	@Failure		403	{object}	ErrorResponse	"Forbidden - admin only or self-change"
+//	@Failure		404	{object}	ErrorResponse	"User not found"
+//	@Failure		413	{object}	ErrorResponse	"Request body too large"
+//	@Failure		500	{object}	ErrorResponse	"Internal error"
+//	@Router			/users/{id}/role [post]
+func (h *UserHandler) UpdateUserRole(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, "invalid user id", http.StatusBadRequest)
+		return
+	}
+
+	var req UpdateUserRoleRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	if req.Role != "user" && req.Role != "admin" {
+		writeError(w, `role must be "user" or "admin"`, http.StatusBadRequest)
+		return
+	}
+
+	if caller, ok := r.Context().Value(httpmw.UserContextKey).(httpmw.AuthenticatedUser); ok && caller.ID == id {
+		writeError(w, "cannot change your own role", http.StatusForbidden)
+		return
+	}
+
+	if err := h.repo.UpdateUserRole(r.Context(), id, req.Role); err != nil {
+		if errors.Is(err, appErr.ErrUserNotFound) {
+			writeError(w, "user not found", http.StatusNotFound)
+			return
+		}
+		h.logger.ErrorContext(r.Context(), "update user role failed", "user_id", id, "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)
 		return
 	}

@@ -2015,3 +2015,123 @@ buys double-digit throughput; at microbench-scale populations the old query's pe
 alone would exceed this system's entire p95 budget. The switch's primary justification remains
 the deterministic correctness fix (Decision 27); this experiment prices the performance side at
 two population scales.
+
+## Experiment: POST /v1/refresh Throughput, Latency, and DB Load (R-26)
+
+### Objective
+
+Decision 30 shipped without a k6 run (noted there as a known gap). Unlike R-15's status-cache
+comparison, `/v1/refresh` is a brand-new endpoint — there is no prior build to compare against, so
+this isn't a before/after. The question this answers instead: does the endpoint itself perform
+acceptably under paced and burst load, and what does the 15-minute-access-TTL-driven refresh
+traffic actually cost in DB reads/writes, so the "no k6 run for this decision" gap in Decision 30
+can be closed with real numbers rather than left as an estimate.
+
+### Environment
+
+- Apple Silicon (darwin/arm64). API run as a host binary (`go build ./cmd/api`), not the
+  already-running docker-compose `ticket-api` container — that container predates this session's
+  code (no `/v1/refresh` route yet) and is wired to the persistent `ticketdb` on port 5432, which
+  this measurement must not pollute with load-test users. The host binary instead points at
+  `postgres-test` (tmpfs, 5433) on alternate ports (`SERVER_ADDR=:8090`, `METRICS_ADDR=:9091`) so it
+  doesn't collide with the running container, and shares the existing local Redis (6379, unused by
+  `/v1/refresh` itself — no queue or rate-limit path is on this route).
+- Unlike R-15/R-16/R-18's `TRUNCATE`-and-reset methodology (this environment's destructive-DB-op
+  guard rightly blocks an agent from running a raw `psql TRUNCATE` without asking first), this
+  experiment reads `pg_stat_user_tables` before and after each run and reports the **delta**
+  instead of resetting counters — methodologically equivalent, no destructive statement needed.
+  Load-test rows are left in `postgres-test`; the next `make test-integration`/`make test-all` run's
+  `truncateAll(t)` clears them as an ordinary side effect (same "no cleanup needed" precedent as the
+  R-19 experiment above).
+- `RATE_LIMIT_ENABLED=false` (so `setup()`'s serial registrations aren't throttled), `DB_MAX_OPEN_CONNS`
+  left at its default (50) — deliberately not tuned for this run, since the pool's behavior under
+  saturation is itself one of the things being observed.
+- Load: k6 v1.6.1, `loadtest/refresh.js` (new script, mirrors `status-cache.js`'s two-profile shape).
+  Each VU registers + logs in once in `setup()`, then repeatedly calls `/v1/refresh`, carrying the
+  *rotated* token from each response into the next iteration (unlike `status-cache.js`'s reused,
+  never-consumed JWT — a refresh token is consumed on every successful call, so the same token
+  cannot be replayed across iterations without tripping reuse-detection).
+  - **paced** — 100 VUs, 5m, `sleep(0.1)` (matches `status-cache.js`'s own scale/duration).
+  - **burst** — 200 VUs, 30s, no think-time, driven to the throughput ceiling.
+
+### Results — paced (100 VUs, 5m, sleep 0.1s)
+
+| Metric | Value |
+|---|---|
+| Successful iterations | 278,539 (100.00% — 0 failures) |
+| Throughput | 896.5 req/s |
+| Latency avg / med | 7.44 / 5.42 ms |
+| Latency p90 / p95 / p99 / max | 13.53 / 19.1 / 36.76 / 225.5 ms |
+| `refresh_tokens` reads (`idx_scan`) | +859,572 (≈ 3.1/iteration — see Interpretation) |
+| `refresh_tokens` writes (`n_tup_ins` + `n_tup_upd`) | +278,555 insert / +278,455 update (≈ 1 each per iteration, as expected: one rotated-in INSERT, one rotated-out UPDATE) |
+| `users` reads (`seq_scan`, this run planned as Seq Scan — see Interpretation) | +557,110 (≈ 2.0/iteration) |
+| `auth_refresh_rotation_total{result="rotated"}` | 278,539 (matches iteration count exactly) |
+
+### Results — burst (200 VUs, 30s, no think-time)
+
+| Metric | Value |
+|---|---|
+| Successful iterations | 109,826 (100.00% — 0 failures) |
+| Throughput | 2,138.5 req/s |
+| Latency avg / med | 54.66 / 42.16 ms |
+| Latency p90 / p95 / p99 / max | 108.36 / 137.36 / 205.1 / 519.68 ms |
+| `users` reads (`idx_scan` this time, not `seq_scan` — see Interpretation) | +218,674 (≈ 1.99/iteration) |
+| `db_connections_waited_total` (delta) | +93,470 |
+| `db_connections_open` / `db_connections_in_use` (point-in-time, during run) | 50 / 50 (pool fully saturated) |
+
+### Interpretation
+
+1. **The endpoint itself is cheap and reliable at both scales — 0 failures across 388,365 total
+   refresh calls.** Paced latency (p99 = 36.76 ms) is in the same ballpark as R-15's `GetMe`
+   paced p99 (26.6 ms after caching) despite `/refresh` doing strictly more work (a 3-statement
+   read-modify-write transaction vs. two read-only queries) — the rotation's self-contained
+   conditional UPDATE (Decision 30) evidently isn't a meaningful tax at this scale.
+2. **`refresh_tokens` itself shows ≈3.1 index touches per iteration (859,572/278,539), not the ≈2
+   a naive count of "one UPDATE by `token_hash`, one INSERT with a unique check on `token_hash`"
+   would predict — held with less confidence than point 3 below, not run down to a specific cause.**
+   The table carries five indexes (PK `id`, unique `token_hash`, plus `user_id`, the partial
+   `idx_refresh_tokens_active_by_user` on `user_id WHERE revoked_at IS NULL AND used_at IS NULL`, and
+   `family_id`); the partial index's predicate references `used_at`, so Statement 1's `UPDATE ...
+   SET used_at = now()` plausibly can't take Postgres's HOT (heap-only-tuple) update path — flipping
+   a row out of a partial index's predicate requires touching that index, not just the heap. Plausible,
+   not confirmed with `EXPLAIN (ANALYZE, BUFFERS)` on the actual statements; reported as an honest
+   "the ratio is a bit higher than the simplest model, here's a candidate reason" rather than a
+   proven mechanism.
+3. **Users-table reads run at ≈2/iteration, not 1 — a real, explainable structural cost, not a bug.**
+   `RotateToken` issues exactly one explicit `SELECT status, email, role FROM users WHERE id=$1`
+   per success. The second read is the implicit foreign-key existence check Postgres performs when
+   `refresh_tokens.user_id REFERENCES users(id)` is validated on the rotated-in `INSERT` — every
+   refresh's replacement row re-verifies its own FK, which costs a second, separate lookup into
+   `users`. This ratio held almost exactly at 2.0 in *both* runs (557,110/278,539 ≈ 2.00 paced;
+   218,674/109,826 ≈ 1.99 burst) despite the two runs using different physical access paths (see
+   next point), which is itself evidence this is a structural per-call cost, not an artifact of one
+   query plan.
+4. **The paced run planned the `users` lookup as a Seq Scan; the burst run (on a larger, by-then
+   ~300-row table) planned it as an Index Scan — inferred from the counters, not confirmed with
+   `EXPLAIN ANALYZE` at each point in time, so held with the same confidence as an inference, not a
+   proven fact.** Consistent with the R-15 experiment's own note that Postgres plans this table as a
+   Seq Scan at ~100 rows; plausibly autovacuum/auto-analyze updated the table's row-count estimate
+   between the two runs (100 paced-only users, then +200 more from burst's own `setup()`) and
+   crossed the planner's cost-model threshold. Either way, the *ratio* (≈2 reads/iteration) is the
+   load-bearing number, not which physical path Postgres chose to get there.
+5. **The DB connection pool (`DB_MAX_OPEN_CONNS=50`, default, untuned for this run) is the binding
+   constraint under burst, exactly as R-18 found for the reservation path — but it degrades into
+   wait, not failure.** 93,470 wait events against a 50-connection pool during a 200-VU burst, and
+   0 failed requests: every request that had to wait for a connection got one and completed
+   successfully, just at higher latency (burst p99 205 ms vs. paced p99 37 ms). This is the pool
+   doing exactly its job — bounding concurrency without shedding load — not a defect.
+6. **The "no k6 run for this decision" gap (Decision 30) is closed, and its "~4x more `/refresh`
+   traffic" framing was arithmetically wrong, corrected there:** 24h/15m = 96, not 4 — see the
+   correction in Decision 30's Trade-offs.
+
+### Conclusion
+
+`/v1/refresh` handles both realistic (100 VUs, think-time) and saturating (200 VUs, no think-time)
+load with 100% success and latency comparable to this codebase's other lightweight auth-adjacent
+endpoints. The per-call DB cost is small and well-understood (3 statements, 2 of which touch
+`users` — one explicit, one an implicit FK check on insert); the only real pressure point observed
+is DB-connection-pool saturation under burst, which degrades gracefully (added latency, not
+failures) and is the same, already-known bottleneck class R-18 identified for the reservation path,
+not something new this feature introduced. No before/after comparison is possible here (no prior
+`/refresh` existed to compare against) — this experiment stands as the first real measurement of a
+brand-new endpoint, not a regression check.

@@ -62,9 +62,28 @@ var (
 	AuthStatusCacheTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "auth_status_cache_total",
-			Help: "Total RequireActive user-status cache lookups by result (hit, miss).",
+			Help: "Total RequireActive/RequireAdmin auth-state cache lookups by result (hit, miss).",
 		},
 		[]string{"result"},
+	)
+
+	AuthRefreshRotationTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auth_refresh_rotation_total",
+			Help: "Total refresh token rotation attempts by result.",
+		},
+		// Coarser than the OTel span's refresh.result attribute (which also
+		// distinguishes not_found/revoked/expired) -- that finer breakdown is
+		// what tracing is for; this counter is sized for alerting/dashboards.
+		[]string{"result"}, // rotated, reuse_detected, banned, invalid
+	)
+
+	AuthRefreshRevocationTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "auth_refresh_revocation_total",
+			Help: "Total refresh token revocation events by reason.",
+		},
+		[]string{"reason"}, // ban, demotion, logout, reuse_detected
 	)
 )
 
@@ -247,6 +266,8 @@ func init() {
 
 		// Auth
 		AuthStatusCacheTotal,
+		AuthRefreshRotationTotal,
+		AuthRefreshRevocationTotal,
 
 		// Queue
 		QueueDepth,

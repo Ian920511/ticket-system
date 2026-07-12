@@ -235,6 +235,40 @@ curl -s http://localhost:9090/metrics | grep -E \
 
 ---
 
+## 8-8 Auth metrics（R-15／R-26）
+
+```bash
+curl -s http://localhost:9090/metrics | grep -E '^auth_'
+```
+
+預期輸出：
+
+```
+auth_status_cache_total{result="hit"} 12
+auth_status_cache_total{result="miss"} 3
+auth_refresh_rotation_total{result="rotated"} 2
+auth_refresh_rotation_total{result="reuse_detected"} 0
+auth_refresh_rotation_total{result="banned"} 0
+auth_refresh_rotation_total{result="invalid"} 1
+auth_refresh_revocation_total{reason="ban"} 0
+auth_refresh_revocation_total{reason="demotion"} 0
+auth_refresh_revocation_total{reason="logout"} 1
+```
+
+| Metric | 說明 |
+|---|---|
+| `auth_status_cache_total{result="hit"}` | `RequireActive`/`RequireAdmin` 共用的 auth-state cache（`AuthStateCache`）命中次數 |
+| `auth_status_cache_total{result="miss"}` | 同一 cache 未命中、實際查詢 DB 的次數 |
+| `auth_refresh_rotation_total{result="rotated"}` | `POST /v1/refresh` 成功換發新的 access/refresh token 對 |
+| `auth_refresh_rotation_total{result="reuse_detected"}` | 偵測到已輪替過的 refresh token 被重放（可能遭竊訊號），已連坐撤銷該使用者所有 token |
+| `auth_refresh_rotation_total{result="banned"}` | Refresh 時發現使用者已被停權，拒絕換發 |
+| `auth_refresh_rotation_total{result="invalid"}` | 其餘拒絕原因（不存在、已撤銷、已過期）之統稱——為避免讓 client 分辨拒絕原因，這些原因對外一律回傳相同的 401，此 metric 也刻意不再細分（更細的分類只寫進 OTel span 的 `refresh.result` 屬性，供追蹤除錯用） |
+| `auth_refresh_revocation_total{reason="ban"}` | 因 `BanUser` 撤銷 refresh token 的次數 |
+| `auth_refresh_revocation_total{reason="demotion"}` | 因 `UpdateUserRole` 降級（admin→user）撤銷 refresh token 的次數 |
+| `auth_refresh_revocation_total{reason="logout"}` | 因 `POST /v1/logout` 撤銷 refresh token 的次數 |
+
+---
+
 ## 快速驗證清單
 
 | 要確認的事項 | 指令 | 預期結果 |
@@ -248,6 +282,7 @@ curl -s http://localhost:9090/metrics | grep -E \
 | Cleanup tick 有執行 | `grep cleanup_tick_total` | `result="ok"` > 0 |
 | DB 連線存在 | `grep db_connections_open` | 值 >= 1 |
 | Go runtime 有收集 | `grep go_goroutines` | 值 > 0 |
+| Refresh token 有被輪替 | `grep auth_refresh_rotation_total` | `result="rotated"` > 0（走過至少一次 `POST /v1/refresh`） |
 
 ---
 
@@ -258,3 +293,5 @@ curl -s http://localhost:9090/metrics | grep -E \
 - Queue metrics 裝飾器：`internal/queue/metrics_queue.go`
 - DB 連線池收集器：`internal/metrics/collector.go`
 - Metrics server 啟動設定：`cmd/api/main.go`
+- Auth-state cache（R-15／R-26）：`internal/http/middleware/auth_state_cache.go`
+- Refresh token 輪替/撤銷（R-26）：`internal/repository/refresh_token_repo.go`

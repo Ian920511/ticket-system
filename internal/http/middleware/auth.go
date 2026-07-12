@@ -76,21 +76,40 @@ func RequireAuth(jwtSecret string) func(http.Handler) http.Handler {
 	}
 }
 
-// RequireAdmin rejects requests from non-admin users. Must be placed after RequireAuth.
-func RequireAdmin(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, ok := r.Context().Value(UserContextKey).(AuthenticatedUser)
-		if !ok || user.Role != "admin" {
-			writeJSONError(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+// RequireAdmin rejects requests from non-admin users. The role is looked up
+// fresh (subject to the checker's own caching policy) rather than trusted
+// from the JWT's role claim -- a claim, once issued, cannot reflect a
+// demotion that happens before the token expires. Must be placed after
+// RequireAuth.
+func RequireAdmin(checker AuthStateChecker) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, ok := r.Context().Value(UserContextKey).(AuthenticatedUser)
+			if !ok {
+				writeJSONError(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			_, role, err := checker.GetUserAuthState(r.Context(), user.ID)
+			if err != nil {
+				if errors.Is(err, appErr.ErrUserNotFound) {
+					writeJSONError(w, "forbidden", http.StatusForbidden)
+				} else {
+					writeJSONError(w, "internal server error", http.StatusInternalServerError)
+				}
+				return
+			}
+			if role != "admin" {
+				writeJSONError(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // RequireActive checks that the user's status is active by looking up the DB.
-// It relies on a userStatusChecker injected at construction time.
-func RequireActive(checker UserStatusChecker) func(http.Handler) http.Handler {
+// It relies on an AuthStateChecker injected at construction time.
+func RequireActive(checker AuthStateChecker) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user, ok := r.Context().Value(UserContextKey).(AuthenticatedUser)
@@ -98,7 +117,7 @@ func RequireActive(checker UserStatusChecker) func(http.Handler) http.Handler {
 				writeJSONError(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			status, err := checker.GetUserStatus(r.Context(), user.ID)
+			status, _, err := checker.GetUserAuthState(r.Context(), user.ID)
 			if err != nil {
 				if errors.Is(err, appErr.ErrUserNotFound) {
 					writeJSONError(w, "unauthorized", http.StatusUnauthorized)
@@ -116,7 +135,8 @@ func RequireActive(checker UserStatusChecker) func(http.Handler) http.Handler {
 	}
 }
 
-// UserStatusChecker is a minimal interface for checking user status.
-type UserStatusChecker interface {
-	GetUserStatus(ctx context.Context, id uuid.UUID) (string, error)
+// AuthStateChecker is a minimal interface for checking a user's current
+// status and role, bypassing whatever the JWT claims say.
+type AuthStateChecker interface {
+	GetUserAuthState(ctx context.Context, id uuid.UUID) (status, role string, err error)
 }

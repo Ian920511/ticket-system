@@ -51,6 +51,10 @@ type Config struct {
 	JWTSecret string
 	JWTExpiry time.Duration
 
+	RefreshTokenTTL             time.Duration
+	RefreshTokenCleanupInterval time.Duration
+	RefreshTokenRetention       time.Duration
+
 	AuthStatusCacheTTL time.Duration
 
 	PaymentWebhookSecret string
@@ -141,7 +145,11 @@ func Load() Config {
 		RedisMinIdleConns: getEnvInt("REDIS_MIN_IDLE_CONNS", 5),
 
 		JWTSecret: jwtSecret,
-		JWTExpiry: getEnvDuration("JWT_EXPIRY", 24*time.Hour),
+		JWTExpiry: getEnvDuration("JWT_EXPIRY", 15*time.Minute),
+
+		RefreshTokenTTL:             getEnvDuration("REFRESH_TOKEN_TTL", 720*time.Hour),
+		RefreshTokenCleanupInterval: getEnvDuration("REFRESH_TOKEN_CLEANUP_INTERVAL", time.Hour),
+		RefreshTokenRetention:       getEnvDuration("REFRESH_TOKEN_RETENTION", 720*time.Hour),
 
 		AuthStatusCacheTTL: getEnvDuration("AUTH_STATUS_CACHE_TTL", 30*time.Second),
 
@@ -180,6 +188,19 @@ func Load() Config {
 	}
 	if cfg.QueueProcessingSlotTTL <= 0 {
 		slog.Error("QUEUE_PROCESSING_SLOT_TTL must be > 0", "value", cfg.QueueProcessingSlotTTL)
+		os.Exit(1)
+	}
+
+	if cfg.RefreshTokenTTL <= 0 {
+		slog.Error("REFRESH_TOKEN_TTL must be > 0", "value", cfg.RefreshTokenTTL)
+		os.Exit(1)
+	}
+	if cfg.RefreshTokenCleanupInterval <= 0 {
+		slog.Error("REFRESH_TOKEN_CLEANUP_INTERVAL must be > 0", "value", cfg.RefreshTokenCleanupInterval)
+		os.Exit(1)
+	}
+	if cfg.RefreshTokenRetention <= 0 {
+		slog.Error("REFRESH_TOKEN_RETENTION must be > 0", "value", cfg.RefreshTokenRetention)
 		os.Exit(1)
 	}
 

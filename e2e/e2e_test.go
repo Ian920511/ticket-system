@@ -53,6 +53,7 @@ import (
 const (
 	e2eJWTSecret            = "e2e-test-secret"
 	e2eJWTExpiry            = 24 * time.Hour
+	e2eRefreshTokenTTL      = 7 * 24 * time.Hour
 	e2ePaymentWebhookSecret = "e2e-test-payment-webhook-secret"
 )
 
@@ -143,6 +144,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 	userRepo := repository.NewUserRepo(testDB)
 	paymentRepo := repository.NewPaymentRepo(testDB)
 	orderRepo := repository.NewOrderRepo(testDB)
+	refreshTokenRepo := repository.NewRefreshTokenRepo(testDB)
 
 	paymentProvider := payment.NewMockProvider(e2ePaymentWebhookSecret)
 	reservationSvc := service.NewReservationService(
@@ -160,7 +162,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 	reservationHandler := apphttp.NewReservationHandler(reservationSvc, 10*time.Second, logger)
 	activityHandler := apphttp.NewActivityHandler(activityRepo, logger)
 	healthHandler := apphttp.NewHealthHandler(testDB, noopRedisPinger{})
-	authHandler := apphttp.NewAuthHandler(userRepo, e2eJWTSecret, e2eJWTExpiry, logger)
+	authHandler := apphttp.NewAuthHandler(userRepo, refreshTokenRepo, e2eJWTSecret, e2eJWTExpiry, e2eRefreshTokenTTL, logger)
 	userHandler := apphttp.NewUserHandler(userRepo, logger)
 	paymentHandler := apphttp.NewPaymentHandler(paymentProvider, paymentRepo, "mock", logger)
 	orderHandler := apphttp.NewOrderHandler(orderRepo, orderSvc, 10*time.Second, logger)
@@ -174,6 +176,8 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 		// Public routes
 		r.Post("/register", authHandler.Register)
 		r.Post("/login", authHandler.Login)
+		r.Post("/refresh", authHandler.Refresh)
+		r.Post("/logout", authHandler.Logout)
 		r.Get("/activities", activityHandler.ListActivities)
 		r.Get("/activities/{id}", activityHandler.GetActivity)
 		r.Post("/payments/webhook", paymentHandler.Webhook)
@@ -194,11 +198,12 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 		r.Group(func(r chi.Router) {
 			r.Use(appmiddleware.RequireAuth(e2eJWTSecret))
 			r.Use(appmiddleware.RequireActive(userRepo))
-			r.Use(appmiddleware.RequireAdmin)
+			r.Use(appmiddleware.RequireAdmin(userRepo))
 			r.Post("/activities", activityHandler.CreateActivity)
 			r.Get("/admin/users", userHandler.ListUsers)
 			r.Post("/users/{id}/ban", userHandler.BanUser)
 			r.Delete("/users/{id}/ban", userHandler.UnbanUser)
+			r.Post("/users/{id}/role", userHandler.UpdateUserRole)
 		})
 	})
 
@@ -301,6 +306,26 @@ func (s *testServer) mustLogin(t *testing.T, email, password string) string {
 	return result.Token
 }
 
+// mustLoginFull authenticates and returns both the access and refresh tokens.
+func (s *testServer) mustLoginFull(t *testing.T, email, password string) (accessToken, refreshToken string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"email":%q,"password":%q}`, email, password)
+	resp := s.post(t, "/v1/login", body, "")
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("login %s: expected 200, got %d", email, resp.StatusCode)
+	}
+	var result struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	decodeBody(t, resp, &result)
+	if result.AccessToken == "" || result.RefreshToken == "" {
+		t.Fatalf("login %s: expected non-empty access_token and refresh_token", email)
+	}
+	return result.AccessToken, result.RefreshToken
+}
+
 // mustCreateActivity creates an activity as admin and returns its ID.
 func (s *testServer) mustCreateActivity(t *testing.T, name string, totalTickets int, adminToken string) int64 {
 	t.Helper()
@@ -342,9 +367,14 @@ func (s *testServer) mustCreateReservation(t *testing.T, activityID int64, token
 // seedAdmin inserts an admin user directly into the DB and returns their JWT.
 func (s *testServer) seedAdmin(t *testing.T) string {
 	t.Helper()
-	const email = "admin@e2e.test"
-	const password = "adminpass123"
+	return s.seedAdminWithEmail(t, "admin@e2e.test", "adminpass123")
+}
 
+// seedAdminWithEmail is seedAdmin generalized to a caller-chosen email, so a
+// test can seed more than one distinct admin (e.g. one to demote another --
+// admins cannot demote themselves).
+func (s *testServer) seedAdminWithEmail(t *testing.T, email, password string) string {
+	t.Helper()
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("bcrypt admin: %v", err)
@@ -354,7 +384,7 @@ func (s *testServer) seedAdmin(t *testing.T) string {
 		uuid.New(), email, string(hash),
 	)
 	if err != nil {
-		t.Fatalf("seedAdmin insert: %v", err)
+		t.Fatalf("seedAdminWithEmail insert: %v", err)
 	}
 	return s.mustLogin(t, email, password)
 }
@@ -835,5 +865,89 @@ func TestE2E_ExpiredJWT(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("expired JWT: expected 401, got %d", resp.StatusCode)
+	}
+}
+
+// TestE2E_RefreshToken_RotatesAndOldTokenRejected exercises R-26's core
+// refresh flow through the real stack: Login → Refresh → new access token
+// works → the old, now-rotated refresh token is rejected on reuse.
+func TestE2E_RefreshToken_RotatesAndOldTokenRejected(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	srv.mustRegister(t, "refresh@e2e.test", "userpass123")
+	_, refreshToken := srv.mustLoginFull(t, "refresh@e2e.test", "userpass123")
+
+	resp := srv.post(t, "/v1/refresh", fmt.Sprintf(`{"refresh_token":%q}`, refreshToken), "")
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("refresh: expected 200, got %d", resp.StatusCode)
+	}
+	var result struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	decodeBody(t, resp, &result)
+	if result.AccessToken == "" || result.RefreshToken == "" {
+		t.Fatal("refresh: expected non-empty access_token and refresh_token")
+	}
+	if result.RefreshToken == refreshToken {
+		t.Fatal("refresh: expected a new, different refresh token")
+	}
+
+	// The new access token must actually work against a protected route.
+	meResp := srv.get(t, "/v1/users/me", result.AccessToken)
+	defer meResp.Body.Close()
+	if meResp.StatusCode != http.StatusOK {
+		t.Errorf("/v1/users/me with new access token: expected 200, got %d", meResp.StatusCode)
+	}
+
+	// Presenting the old (now-rotated) refresh token again must be rejected.
+	reuseResp := srv.post(t, "/v1/refresh", fmt.Sprintf(`{"refresh_token":%q}`, refreshToken), "")
+	defer reuseResp.Body.Close()
+	if reuseResp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("reuse of old refresh token: expected 401, got %d", reuseResp.StatusCode)
+	}
+}
+
+// TestE2E_DemotedAdmin_LosesAdminAccess is the end-to-end proof of R-26's
+// literal acceptance criterion: an admin's already-issued access token stops
+// granting admin access as soon as they are demoted, without waiting for the
+// token to expire (this harness wires RequireActive/RequireAdmin straight to
+// UserRepo with no cache, so there is no TTL window to wait out either).
+func TestE2E_DemotedAdmin_LosesAdminAccess(t *testing.T) {
+	srv := setupServer(t, 30*time.Second)
+
+	superAdminToken := srv.seedAdminWithEmail(t, "super@e2e.test", "superpass123")
+	targetAdminToken := srv.seedAdminWithEmail(t, "target@e2e.test", "targetpass123")
+
+	// Confirm the target genuinely has admin access before demotion.
+	srv.mustCreateActivity(t, "Pre-Demotion Show", 5, targetAdminToken)
+
+	meResp := srv.get(t, "/v1/users/me", targetAdminToken)
+	if meResp.StatusCode != http.StatusOK {
+		meResp.Body.Close()
+		t.Fatalf("/v1/users/me before demotion: expected 200, got %d", meResp.StatusCode)
+	}
+	var me struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, meResp, &me)
+	if me.ID == "" {
+		t.Fatal("empty user id from /users/me")
+	}
+
+	// The super-admin demotes the target (admins cannot demote themselves).
+	demoteResp := srv.post(t, "/v1/users/"+me.ID+"/role", `{"role":"user"}`, superAdminToken)
+	defer demoteResp.Body.Close()
+	if demoteResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("demote: expected 204, got %d", demoteResp.StatusCode)
+	}
+
+	// The demoted admin's still-unexpired access token must now be rejected
+	// by an admin-only route -- proving role freshness, not just the claim.
+	resp := srv.post(t, "/v1/activities", `{"name":"Post-Demotion Show","total_tickets":5}`, targetAdminToken)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("demoted admin creating activity: expected 403, got %d", resp.StatusCode)
 	}
 }
