@@ -2,6 +2,7 @@ package http_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -366,6 +367,40 @@ func TestRefund_ProviderUnavailable(t *testing.T) {
 	rr := postRefund(t, "42", svc, true)
 	if rr.Code != http.StatusBadGateway {
 		t.Errorf("expected 502, got %d", rr.Code)
+	}
+}
+
+func TestRefund_RequestTimeout(t *testing.T) {
+	svc := &mockOrderService{refund: func(context.Context, int64, uuid.UUID) error {
+		return context.DeadlineExceeded
+	}}
+	rr := postRefund(t, "42", svc, true)
+	if rr.Code != http.StatusRequestTimeout {
+		t.Errorf("expected 408, got %d", rr.Code)
+	}
+}
+
+// TestRefund_RequestTimeout_DriverShapedError pins the same ctx-cancellation
+// gap covered for the reservation handlers, on the refund path: a real ctx
+// expiry surfacing as sql.ErrTxDone must still map to 408, not fall through
+// to a default 500.
+func TestRefund_RequestTimeout_DriverShapedError(t *testing.T) {
+	svc := &mockOrderService{refund: func(ctx context.Context, _ int64, _ uuid.UUID) error {
+		<-ctx.Done()
+		return sql.ErrTxDone
+	}}
+	handler := apphttp.NewOrderHandler(&mockOrderRepository{}, svc, 30*time.Millisecond, noopLogger())
+
+	r := chi.NewRouter()
+	r.Post("/orders/{id}/refund", handler.Refund)
+
+	req := httptest.NewRequest(http.MethodPost, "/orders/42/refund", nil)
+	req = withAuthUser(req)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusRequestTimeout {
+		t.Errorf("expected 408, got %d", rr.Code)
 	}
 }
 

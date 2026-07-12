@@ -823,6 +823,10 @@ paths:
           description: Unauthorized
           schema:
             $ref: '#/definitions/http.ErrorResponse'
+        "403":
+          description: Forbidden / user banned
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
         "408":
           description: Queue timeout or request timed out
           schema:
@@ -845,6 +849,10 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "500":
           description: Internal error
+          schema:
+            $ref: '#/definitions/http.ErrorResponse'
+        "503":
+          description: Queue closed, service shutting down
           schema:
             $ref: '#/definitions/http.ErrorResponse'
       security:
@@ -1036,10 +1044,6 @@ paths:
             $ref: '#/definitions/http.ErrorResponse'
         "408":
           description: Request timed out
-          schema:
-            $ref: '#/definitions/http.ErrorResponse'
-        "409":
-          description: Sold out
           schema:
             $ref: '#/definitions/http.ErrorResponse'
         "410":

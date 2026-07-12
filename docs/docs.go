@@ -809,6 +809,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
                     },
+                    "403": {
+                        "description": "Forbidden / user banned",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
                     "408": {
                         "description": "Queue timeout or request timed out",
                         "schema": {
@@ -841,6 +847,12 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal error",
+                        "schema": {
+                            "$ref": "#/definitions/http.ErrorResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Queue closed, service shutting down",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }
@@ -1129,12 +1141,6 @@ const docTemplate = `{
                     },
                     "408": {
                         "description": "Request timed out",
-                        "schema": {
-                            "$ref": "#/definitions/http.ErrorResponse"
-                        }
-                    },
-                    "409": {
-                        "description": "Sold out",
                         "schema": {
                             "$ref": "#/definitions/http.ErrorResponse"
                         }

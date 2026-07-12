@@ -149,7 +149,7 @@ func (h *OrderHandler) Refund(w http.ResponseWriter, r *http.Request) {
 
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		h.logger.WarnContext(r.Context(), "request timed out", "order_id", orderID, "request_id", reqID)
-		writeError(w, "request timed out", http.StatusRequestTimeout)
+		writeRequestTimedOut(w)
 
 	case errors.Is(err, appErr.ErrOrderNotFound):
 		h.logger.WarnContext(r.Context(), "order not found", "order_id", orderID, "request_id", reqID)
@@ -157,7 +157,7 @@ func (h *OrderHandler) Refund(w http.ResponseWriter, r *http.Request) {
 
 	case errors.Is(err, appErr.ErrForbidden):
 		h.logger.WarnContext(r.Context(), "order owned by different user", "order_id", orderID, "request_id", reqID)
-		writeError(w, "forbidden", http.StatusForbidden)
+		writeForbidden(w)
 
 	case errors.Is(err, appErr.ErrOrderNotRefundable):
 		h.logger.WarnContext(r.Context(), "order not refundable", "order_id", orderID, "request_id", reqID)
@@ -165,7 +165,11 @@ func (h *OrderHandler) Refund(w http.ResponseWriter, r *http.Request) {
 
 	case errors.Is(err, appErr.ErrPaymentProviderUnavailable):
 		h.logger.ErrorContext(r.Context(), "payment provider unavailable", "order_id", orderID, "request_id", reqID, "error", err)
-		writeError(w, "payment provider unavailable, please retry", http.StatusBadGateway)
+		writePaymentProviderUnavailable(w)
+
+	case requestTimedOut(ctx):
+		h.logger.WarnContext(r.Context(), "request timed out", "order_id", orderID, "request_id", reqID)
+		writeRequestTimedOut(w)
 
 	default:
 		h.logger.ErrorContext(r.Context(), "refund failed", "order_id", orderID, "request_id", reqID, "error", err)

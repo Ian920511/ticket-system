@@ -77,12 +77,14 @@ type CreateReservationResponse struct {
 //	@Success		201		{object}	CreateReservationResponse
 //	@Failure		400		{object}	ErrorResponse	"Invalid request"
 //	@Failure		401		{object}	ErrorResponse	"Unauthorized"
+//	@Failure		403		{object}	ErrorResponse	"Forbidden / user banned"
 //	@Failure		408		{object}	ErrorResponse	"Queue timeout or request timed out"
 //	@Failure		409		{object}	ErrorResponse	"Sold out / already purchased / already in queue"
 //	@Failure		413		{object}	ErrorResponse	"Request body too large"
 //	@Failure		429		{object}	ErrorResponse	"Queue full or retry exceeded"
 //	@Header			429		{string}	Retry-After		"Seconds to wait before retrying"
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
+//	@Failure		503		{object}	ErrorResponse	"Queue closed, service shutting down"
 //	@Router			/reservations [post]
 func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Request) {
 	var req CreateReservationRequest
@@ -125,7 +127,7 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 			// Request-level budget spent (REQUEST_TIMEOUT) or client gone.
 			h.logger.WarnContext(r.Context(), "request timed out", "activity_id", req.ActivityID, "request_id", reqID)
-			writeError(w, "request timed out", http.StatusRequestTimeout)
+			writeRequestTimedOut(w)
 
 		case errors.Is(err, appErr.ErrSoldOut):
 			h.logger.WarnContext(r.Context(), "sold out", "activity_id", req.ActivityID, "request_id", reqID)
@@ -139,9 +141,21 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 			h.logger.WarnContext(r.Context(), "already in queue", "activity_id", req.ActivityID, "request_id", reqID)
 			writeError(w, "already in queue", http.StatusConflict)
 
+		case errors.Is(err, appErr.ErrForbidden):
+			h.logger.WarnContext(r.Context(), "user record missing during create reservation ban check", "activity_id", req.ActivityID, "user_id", user.ID, "request_id", reqID)
+			writeForbidden(w)
+
 		case errors.Is(err, appErr.ErrUserBanned):
 			h.logger.WarnContext(r.Context(), "banned user attempted create reservation", "activity_id", req.ActivityID, "request_id", reqID)
-			writeError(w, "forbidden", http.StatusForbidden)
+			writeForbidden(w)
+
+		case errors.Is(err, appErr.ErrQueueClosed):
+			h.logger.WarnContext(r.Context(), "queue closed", "activity_id", req.ActivityID, "request_id", reqID)
+			writeError(w, "queue closed", http.StatusServiceUnavailable)
+
+		case requestTimedOut(ctx):
+			h.logger.WarnContext(r.Context(), "request timed out", "activity_id", req.ActivityID, "request_id", reqID)
+			writeRequestTimedOut(w)
 
 		default:
 			h.logger.ErrorContext(r.Context(), "create reservation failed", "activity_id", req.ActivityID, "request_id", reqID, "error", err)
@@ -168,7 +182,6 @@ func (h *ReservationHandler) CreateReservation(w http.ResponseWriter, r *http.Re
 //	@Failure		403	{object}	ErrorResponse	"Reservation belongs to a different user"
 //	@Failure		404	{object}	ErrorResponse	"Reservation not found"
 //	@Failure		408	{object}	ErrorResponse	"Request timed out"
-//	@Failure		409	{object}	ErrorResponse	"Sold out"
 //	@Failure		410	{object}	ErrorResponse	"Reservation expired or already confirmed"
 //	@Failure		500	{object}	ErrorResponse	"Internal error"
 //	@Router			/reservations/{id}/confirm [post]
@@ -192,34 +205,38 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 
 	reqID := chimiddleware.GetReqID(r.Context())
 
-	switch err {
-	case nil:
+	switch {
+	case err == nil:
 		w.WriteHeader(http.StatusOK)
 
-	case context.DeadlineExceeded, context.Canceled:
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		// Request-level budget spent (REQUEST_TIMEOUT) or client gone.
 		h.logger.WarnContext(r.Context(), "request timed out", "reservation_id", reservationID, "request_id", reqID)
-		writeError(w, "request timed out", http.StatusRequestTimeout)
+		writeRequestTimedOut(w)
 
-	case appErr.ErrReservationNotFound:
+	case errors.Is(err, appErr.ErrReservationNotFound):
 		h.logger.WarnContext(r.Context(), "reservation not found", "reservation_id", reservationID, "request_id", reqID)
 		writeError(w, "reservation not found", http.StatusNotFound)
 
-	case appErr.ErrForbidden:
+	case errors.Is(err, appErr.ErrForbidden):
 		h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
-		writeError(w, "forbidden", http.StatusForbidden)
+		writeForbidden(w)
 
-	case appErr.ErrUserBanned:
+	case errors.Is(err, appErr.ErrUserBanned):
 		h.logger.WarnContext(r.Context(), "banned user attempted confirm", "reservation_id", reservationID, "request_id", reqID)
-		writeError(w, "forbidden", http.StatusForbidden)
+		writeForbidden(w)
 
-	case appErr.ErrReservationExpired:
+	case errors.Is(err, appErr.ErrReservationExpired):
 		h.logger.WarnContext(r.Context(), "reservation expired", "reservation_id", reservationID, "request_id", reqID)
 		writeError(w, "reservation expired", http.StatusGone)
 
-	case appErr.ErrActiveReservationsDrift:
+	case errors.Is(err, appErr.ErrActiveReservationsDrift):
 		h.logger.ErrorContext(r.Context(), "stock drift on confirm", "reservation_id", reservationID, "request_id", reqID)
 		writeError(w, "internal error", http.StatusInternalServerError)
+
+	case requestTimedOut(ctx):
+		h.logger.WarnContext(r.Context(), "request timed out", "reservation_id", reservationID, "request_id", reqID)
+		writeRequestTimedOut(w)
 
 	default:
 		h.logger.ErrorContext(r.Context(), "confirm reservation failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
@@ -306,7 +323,7 @@ func (h *ReservationHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		h.logger.WarnContext(r.Context(), "request timed out", "reservation_id", reservationID, "request_id", reqID)
-		writeError(w, "request timed out", http.StatusRequestTimeout)
+		writeRequestTimedOut(w)
 
 	case errors.Is(err, appErr.ErrReservationNotFound):
 		h.logger.WarnContext(r.Context(), "reservation not found", "reservation_id", reservationID, "request_id", reqID)
@@ -314,11 +331,11 @@ func (h *ReservationHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 
 	case errors.Is(err, appErr.ErrForbidden):
 		h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
-		writeError(w, "forbidden", http.StatusForbidden)
+		writeForbidden(w)
 
 	case errors.Is(err, appErr.ErrUserBanned):
 		h.logger.WarnContext(r.Context(), "banned user attempted checkout", "reservation_id", reservationID, "request_id", reqID)
-		writeError(w, "forbidden", http.StatusForbidden)
+		writeForbidden(w)
 
 	case errors.Is(err, appErr.ErrReservationAlreadyConfirmed):
 		h.logger.WarnContext(r.Context(), "reservation already confirmed", "reservation_id", reservationID, "request_id", reqID)
@@ -338,7 +355,11 @@ func (h *ReservationHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 
 	case errors.Is(err, appErr.ErrPaymentProviderUnavailable):
 		h.logger.ErrorContext(r.Context(), "payment provider unavailable", "reservation_id", reservationID, "order_id", result.OrderID, "request_id", reqID, "error", err)
-		writeError(w, "payment provider unavailable, please retry", http.StatusBadGateway)
+		writePaymentProviderUnavailable(w)
+
+	case requestTimedOut(ctx):
+		h.logger.WarnContext(r.Context(), "request timed out", "reservation_id", reservationID, "request_id", reqID)
+		writeRequestTimedOut(w)
 
 	default:
 		h.logger.ErrorContext(r.Context(), "checkout failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
@@ -393,7 +414,7 @@ func (h *ReservationHandler) GetReservation(w http.ResponseWriter, r *http.Reque
 			writeError(w, "reservation not found", http.StatusNotFound)
 		case errors.Is(err, appErr.ErrForbidden):
 			h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
-			writeError(w, "forbidden", http.StatusForbidden)
+			writeForbidden(w)
 		default:
 			h.logger.ErrorContext(r.Context(), "get reservation failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
 			writeError(w, "internal error", http.StatusInternalServerError)
@@ -455,7 +476,7 @@ func (h *ReservationHandler) CancelReservation(w http.ResponseWriter, r *http.Re
 
 	case errors.Is(err, appErr.ErrForbidden):
 		h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
-		writeError(w, "forbidden", http.StatusForbidden)
+		writeForbidden(w)
 
 	case errors.Is(err, appErr.ErrReservationAlreadyConfirmed):
 		h.logger.WarnContext(r.Context(), "cannot cancel confirmed reservation", "reservation_id", reservationID, "request_id", reqID)
