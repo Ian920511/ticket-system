@@ -384,6 +384,58 @@ goose -dir migrations postgres "$DATABASE_URL" down
 goose -dir migrations postgres "$DATABASE_URL" down-to 20260205170922
 ```
 
+### Expand→Contract Migrations — Old-Version Writer Check
+
+Multi-step migrations follow the expand → migrate → contract naming convention
+(e.g. the `202607121923xx_expand_*` / `_migrate_*` / `_contract_*` series that re-keyed
+`ticket_stock` to a per-tier composite PK). The *expand* and *migrate* steps are
+backward-compatible by design. The **contract** steps are not — and, critically, old
+binaries do not *fail* against the contracted schema. They keep running with the old
+semantics and **silently corrupt data** (no errors, no failed queries, nothing in their
+logs that looks wrong).
+
+**Rule: run contract migrations only after confirming that no old-version writer is
+still connected to the database.** In a rolling deploy this means: wait until the old
+ReplicaSet is scaled to zero (`kubectl rollout status`), *then* apply the contract
+steps — never the other way around.
+
+Writer inventory checklist (every one of these has actually happened on this project):
+
+```bash
+# 1. Compose stack — including the dual-instance override's api2
+docker compose ps
+
+# 2. Kubernetes pods — old-image replicas keep their workers (cleanup!) running
+kubectl -n ticket-system get pods -o wide
+
+# 3. Stray host processes — a forgotten `go run ./cmd/api` survives for days
+ps aux | grep -E 'go-build.*exe/api|cmd/api' | grep -v grep
+
+# 4. Final authority — ask Postgres who is actually connected
+docker exec ticket-postgres psql -U ticket -d ticketdb -c \
+  "SELECT pid, client_addr, backend_start, state FROM pg_stat_activity
+   WHERE datname = 'ticketdb' ORDER BY backend_start;"
+```
+
+Any connection whose `backend_start` predates the current deploy — or any `client_addr`
+you cannot attribute to a known current-version instance — must be identified and
+stopped before contract.
+
+**Incident: old-version writers after the R-31 contract (2026-07-12).** Right after the
+`ticket_stock` PK contract, per-tier `active_reservations` counters started drifting
+with zero errors anywhere. Root cause: two 38-hour-old kind pods (pre-R-31 image, left
+over from R-20 verification) plus one week-old stray `go run ./cmd/api` process were
+still connected to the dev DB. Their cleanup workers raced the current binary for expiry
+batches via `FOR UPDATE SKIP LOCKED` — every batch the old code won was settled with
+activity-scoped semantics against the now tier-scoped schema (the old
+`ReconcileCounters` even wrote the *activity-wide* active total into *each* tier row).
+Diagnosis trail, reusable as a template: `xmin` transaction archaeology on the affected
+rows → `ALTER SYSTEM SET log_statement='all'` caught two different SQL shapes of the
+expiry batch running concurrently → the old pods' logs showed the pre-R-31
+`activities_fixed` log field, closing the case. Detection and repair of the resulting
+drift: see [Counter Drift — Silent / Residual](#counter-drift--silent--residual-drift-with-the-metric-at-zero)
+in section 12.
+
 ### Useful Queries
 
 Check inventory state:
@@ -773,21 +825,72 @@ Two standalone workflows also run outside `ci.yml` (R-30):
 
 **Symptom:** `counter_drift_reconcile_total` metric is non-zero.
 
-**Cause:** `active_reservations` counter in `ticket_stock` table drifted from actual count of active reservation rows. Possible causes: manual DB edits, migration side effects, application bug.
+**Cause:** `active_reservations` counter in `ticket_stock` drifted from the actual
+`SUM(quantity)` of active reservation rows for that tier. Possible causes: manual DB
+edits, migration side effects, application bug, or an **old-version writer** still
+connected after a contract migration (see
+[Expand→Contract Migrations — Old-Version Writer Check](#6-database-operations),
+incident of 2026-07-12).
 
 **Resolution:**
 1. Auto-reconciliation fires automatically — check if the drift is self-correcting
 2. Investigate root cause in logs around the time of drift
-3. Manual reconciliation if needed:
+3. Manual reconciliation if needed — per tier, `SUM(quantity)`, matching what
+   `ReconcileCounters` does (post-R-31 schema; an activity-scoped `COUNT(*)` is the
+   *old* semantics and will itself corrupt the counters):
    ```sql
-   UPDATE ticket_stock
-   SET active_reservations = (
-       SELECT COUNT(*) FROM reservations r
-       WHERE r.activity_id = ticket_stock.activity_id AND r.status = 'active'
-   )
-   WHERE activity_id = <activity_id>;
+   UPDATE ticket_stock ts
+   SET active_reservations = sub.actual
+   FROM (
+       SELECT COALESCE(SUM(quantity), 0) AS actual
+       FROM reservations
+       WHERE activity_id = <activity_id> AND tier_id = <tier_id> AND status = 'active'
+   ) sub
+   WHERE ts.activity_id = <activity_id> AND ts.tier_id = <tier_id>
+     AND ts.active_reservations <> sub.actual;
    ```
+   Run it one tier at a time. A single all-tiers `UPDATE` rolls back *everything* if
+   any one tier's real rows violate `chk_ts_active_plus_confirmed_le_total` — the exact
+   cascade-wedge mechanism documented in section 17's 2026-07-11 incident. If a tier's
+   update is rejected by that CHECK, the tier's *rows* are corrupt (not just the
+   counter): fix the rows first.
 4. If recurring, treat as a bug — file an issue
+
+---
+
+### Counter Drift — Silent / Residual (drift with the metric at zero)
+
+**Symptom:** a tier's `active_reservations` disagrees with its actual active rows, but
+`counter_drift_reconcile_total` is **zero**, there is no `"counter drift reconciled"`
+log line, and no alert ever fired.
+
+**Why the alert is blind here:** `ReconcileCounters` is only invoked when an expiry
+batch's counter decrement on that tier comes back with zero affected rows. A residual
+drift where the counter is *too high* (undersell direction) on a tier with **no future
+expiry traffic** never makes a decrement fail — so it never triggers reconciliation,
+never increments the metric, and never self-heals. This is exactly the state the
+2026-07-12 old-version-writer incident left behind.
+
+**Detection** (also run as routine maintenance, see
+[Counter Drift Sweep](#13-routine-maintenance)):
+```sql
+SELECT ts.activity_id, ts.tier_id, ts.active_reservations AS counter,
+       COALESCE(SUM(r.quantity) FILTER (WHERE r.status = 'active'), 0) AS actual
+FROM ticket_stock ts
+LEFT JOIN reservations r
+  ON r.activity_id = ts.activity_id AND r.tier_id = ts.tier_id
+GROUP BY ts.activity_id, ts.tier_id, ts.active_reservations
+HAVING ts.active_reservations
+       <> COALESCE(SUM(r.quantity) FILTER (WHERE r.status = 'active'), 0);
+```
+Zero rows = healthy. (`status = 'active'` without an `expires_at` filter is correct:
+expired-but-not-yet-swept rows still hold their counter share until the cleanup batch
+settles them.)
+
+**Resolution:** apply the per-tier manual reconciliation from the previous entry to
+each row the query returns, then re-run the detection query and confirm it returns
+zero rows. Drift in the *oversell* direction (counter lower than actual) is a
+sell-more-than-stock risk — treat as an incident, not maintenance.
 
 ---
 
@@ -884,14 +987,35 @@ GROUP BY activity_id;
 
 If backlog is large:
 - Temporarily decrease `CLEANUP_BATCH_SIZE` and increase `CLEANUP_INTERVAL` to avoid timeout
-- Or manually expire in batches:
+- Or manually expire in batches (PostgreSQL has no `UPDATE ... LIMIT`; bound the
+  batch through a subquery, `SKIP LOCKED` so it never blocks on the cleanup worker):
   ```sql
   UPDATE reservations
   SET status = 'expired'
-  WHERE status = 'active' AND expires_at <= now()
-  LIMIT 500;
-  -- Then update counters: see counter reconciliation above
+  WHERE id IN (
+      SELECT id FROM reservations
+      WHERE status = 'active' AND expires_at <= now()
+      ORDER BY expires_at
+      LIMIT 500
+      FOR UPDATE SKIP LOCKED
+  );
+  -- Then release the counters: run the per-tier reconciliation from
+  -- section 12 (manual expiry bypasses the worker's stock release).
   ```
+
+### Counter Drift Sweep
+
+The drift alert only covers drift that expiry traffic *trips over*; residual drift on
+quiet tiers is invisible to it (see
+[Counter Drift — Silent / Residual](#counter-drift--silent--residual-drift-with-the-metric-at-zero)
+in section 12). Compensate by running the detection query from that entry proactively:
+
+- **after every deploy that included a contract migration** (this is the moment
+  old-version writers would have left residue — 2026-07-12 incident), and
+- **periodically** (weekly is proportionate for current traffic).
+
+Zero rows = healthy. Any hit: follow the resolution steps in section 12. A hit in the
+oversell direction (counter *lower* than actual) is an incident, not maintenance.
 
 ### Banning / Unbanning Users
 
