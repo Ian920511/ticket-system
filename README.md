@@ -498,8 +498,7 @@ Logs are JSON by default (`LOG_FORMAT=json`). Each request log includes:
   "method": "POST",
   "path": "/v1/reservations",
   "status": 201,
-  "latency_ms": 12,
-  "user_id": "uuid",
+  "duration_ms": 12,
   "trace_id": "abc123",
   "span_id": "def456",
   "request_id": "req-xyz"

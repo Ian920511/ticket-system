@@ -1,5 +1,9 @@
 # Prometheus Metrics 驗證指南
 
+> **語言說明**：本文件刻意採繁體中文撰寫（沿用 `docs/slo.md` 的語言慣例），與 `docs/`
+> 目錄下其餘文件（`decisions.md`／`runbook.md`／`experiments.md`，皆為英文）不同——這是刻意的
+> 落差，不是遺漏。
+
 Metrics server 預設跑在 `:9090`，可透過 `METRICS_ADDR` 環境變數覆蓋。
 API server 在 `:8080`。確認兩個服務都啟動後再執行以下指令。
 
