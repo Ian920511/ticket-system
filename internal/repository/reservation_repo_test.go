@@ -443,8 +443,8 @@ func TestConfirmReservation_WrongUser(t *testing.T) {
 	}
 }
 
-// TestConfirmReservation_AlreadyConfirmed: second confirm should fail because
-// the reservation status is no longer 'active'.
+// TestConfirmReservation_AlreadyConfirmed: second confirm must fail with the
+// state-specific error (not the generic expired one), mirroring Cancel/Checkout.
 func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
 	truncateAll(t)
 	activityID, activityIDTier := insertActivity(t, 10)
@@ -457,8 +457,30 @@ func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
 	if err := repo.ConfirmReservation(ctx, reservationID, userID); err != nil {
 		t.Fatalf("first confirm: %v", err)
 	}
-	if err := repo.ConfirmReservation(ctx, reservationID, userID); err == nil {
-		t.Fatal("expected error on second confirm, got nil")
+	if err := repo.ConfirmReservation(ctx, reservationID, userID); !errors.Is(err, appErr.ErrReservationAlreadyConfirmed) {
+		t.Fatalf("expected ErrReservationAlreadyConfirmed on second confirm, got %v", err)
+	}
+}
+
+// TestConfirmReservation_Cancelled: confirming a cancelled reservation must
+// fail with the state-specific error, not the generic expired one.
+func TestConfirmReservation_Cancelled(t *testing.T) {
+	truncateAll(t)
+	activityID, activityIDTier := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, activityIDTier, userID, 30*time.Second, 1)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+	if err := repo.CancelReservation(ctx, reservationID, userID); err != nil {
+		t.Fatalf("CancelReservation: %v", err)
+	}
+
+	if err := repo.ConfirmReservation(ctx, reservationID, userID); !errors.Is(err, appErr.ErrReservationCancelled) {
+		t.Fatalf("expected ErrReservationCancelled, got %v", err)
 	}
 }
 

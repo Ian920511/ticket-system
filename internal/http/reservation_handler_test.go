@@ -466,6 +466,22 @@ func TestConfirmReservation_Expired(t *testing.T) {
 	}
 }
 
+func TestConfirmReservation_AlreadyConfirmed(t *testing.T) {
+	svc := &mockReservationService{confirmErr: appErr.ErrReservationAlreadyConfirmed}
+	rr := postConfirmReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("expected 409, got %d", rr.Code)
+	}
+}
+
+func TestConfirmReservation_Cancelled(t *testing.T) {
+	svc := &mockReservationService{confirmErr: appErr.ErrReservationCancelled}
+	rr := postConfirmReservation(t, uuid.New().String(), svc)
+	if rr.Code != http.StatusGone {
+		t.Errorf("expected 410, got %d", rr.Code)
+	}
+}
+
 
 func TestConfirmReservation_NotFound(t *testing.T) {
 	svc := &mockReservationService{confirmErr: appErr.ErrReservationNotFound}

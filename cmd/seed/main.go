@@ -85,19 +85,31 @@ func main() {
 		if err != nil {
 			log.Fatalf("begin tx for activity %q: %v", a.name, err)
 		}
+		// Pricing lives on ticket_tiers since the tier migrations
+		// (202607121923xx); each activity gets one "General" tier whose
+		// ticket_stock row (keyed by activity+tier) carries the quantity.
 		var id int64
 		err = tx.QueryRowContext(ctx,
-			`INSERT INTO activities (name, price_cents)
-			 SELECT $1::text, $2::bigint
+			`INSERT INTO activities (name)
+			 SELECT $1::text
 			 WHERE NOT EXISTS (SELECT 1 FROM activities WHERE name = $1::text)
 			 RETURNING id`,
-			a.name, a.priceCents,
+			a.name,
 		).Scan(&id)
 		switch {
 		case err == nil:
+			var tierID int64
+			if err = tx.QueryRowContext(ctx,
+				`INSERT INTO ticket_tiers (activity_id, name, price_cents, currency)
+				 VALUES ($1, 'General', $2, 'TWD') RETURNING id`,
+				id, a.priceCents,
+			).Scan(&tierID); err != nil {
+				tx.Rollback()
+				log.Fatalf("insert ticket_tiers %q: %v", a.name, err)
+			}
 			if _, err = tx.ExecContext(ctx,
-				`INSERT INTO ticket_stock (activity_id, total_quantity) VALUES ($1, $2)`,
-				id, a.totalTickets,
+				`INSERT INTO ticket_stock (activity_id, tier_id, total_quantity) VALUES ($1, $2, $3)`,
+				id, tierID, a.totalTickets,
 			); err != nil {
 				tx.Rollback()
 				log.Fatalf("insert ticket_stock %q: %v", a.name, err)

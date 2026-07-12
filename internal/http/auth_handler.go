@@ -166,6 +166,7 @@ type LoginResponse struct {
 //	@Success		200		{object}	LoginResponse
 //	@Failure		400		{object}	ErrorResponse	"Invalid request"
 //	@Failure		401		{object}	ErrorResponse	"Invalid credentials"
+//	@Failure		403		{object}	ErrorResponse	"Account banned"
 //	@Failure		413		{object}	ErrorResponse	"Request body too large"
 //	@Failure		429		{object}	ErrorResponse	"Rate limit exceeded"
 //	@Failure		500		{object}	ErrorResponse	"Internal error"
@@ -195,6 +196,14 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
 		writeError(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
+
+	// Checked after the password so a wrong guess can't probe account status.
+	// 403 matches RequireActive's treatment of banned users; refresh already
+	// rejects banned users in RotateToken.
+	if user.Status != "active" {
+		writeError(w, "forbidden", http.StatusForbidden)
 		return
 	}
 

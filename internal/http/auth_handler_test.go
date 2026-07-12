@@ -344,6 +344,29 @@ func TestLogin_WrongPassword(t *testing.T) {
 	}
 }
 
+// TestLogin_BannedUser: a banned user with the correct password must not be
+// issued a token pair. Checked after bcrypt so a wrong password still reads
+// as plain 401 and can't probe account status.
+func TestLogin_BannedUser(t *testing.T) {
+	const password = "secret123"
+	hash := bcryptHash(t, password)
+	repo := &mockUserRepo{
+		getUserByEmail: func(_ context.Context, _ string) (*repository.User, error) {
+			return &repository.User{
+				ID:       uuid.New(),
+				Email:    "banned@example.com",
+				Password: hash,
+				Role:     "user",
+				Status:   "banned",
+			}, nil
+		},
+	}
+	rr := postLogin(t, `{"email":"banned@example.com","password":"secret123"}`, repo)
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403, got %d", rr.Code)
+	}
+}
+
 // ── Refresh ───────────────────────────────────────────────────────────────────
 
 func TestRefresh_Success(t *testing.T) {

@@ -116,6 +116,11 @@ func truncateAll(t *testing.T) {
 type testServer struct {
 	*httptest.Server
 	db *sql.DB
+	// authCache is the same TTL cache production wires in front of
+	// RequireActive/RequireAdmin (cmd/api/main.go). Tests that assert
+	// post-TTL convergence advance its clock via SetNowFunc instead of
+	// sleeping through the TTL.
+	authCache *appmiddleware.AuthStateCache
 }
 
 // noopRedisPinger satisfies the health handler's redisPinger interface.
@@ -159,6 +164,11 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
+	// Same wiring as production (cmd/api/main.go): RequireActive/RequireAdmin
+	// read auth state through a 30s TTL cache, not straight from the repo —
+	// so these tests exercise the real staleness semantics.
+	authCache := appmiddleware.NewAuthStateCache(userRepo, 30*time.Second)
+
 	reservationHandler := apphttp.NewReservationHandler(reservationSvc, 10*time.Second, logger)
 	activityHandler := apphttp.NewActivityHandler(activityRepo, logger)
 	healthHandler := apphttp.NewHealthHandler(testDB, noopRedisPinger{})
@@ -185,7 +195,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 		// Authenticated routes
 		r.Group(func(r chi.Router) {
 			r.Use(appmiddleware.RequireAuth(e2eJWTSecret))
-			r.Use(appmiddleware.RequireActive(userRepo))
+			r.Use(appmiddleware.RequireActive(authCache))
 			r.Post("/reservations", reservationHandler.CreateReservation)
 			r.Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 			r.Post("/reservations/{id}/checkout", reservationHandler.Checkout)
@@ -197,8 +207,8 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 		// Admin-only routes
 		r.Group(func(r chi.Router) {
 			r.Use(appmiddleware.RequireAuth(e2eJWTSecret))
-			r.Use(appmiddleware.RequireActive(userRepo))
-			r.Use(appmiddleware.RequireAdmin(userRepo))
+			r.Use(appmiddleware.RequireActive(authCache))
+			r.Use(appmiddleware.RequireAdmin(authCache))
 			r.Post("/activities", activityHandler.CreateActivity)
 			r.Post("/activities/{id}/tiers", activityHandler.CreateTier)
 			r.Put("/activities/{id}/tiers/{tierId}", activityHandler.UpdateTier)
@@ -216,7 +226,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 		rdb.Close()
 	})
 
-	return &testServer{Server: srv, db: testDB}
+	return &testServer{Server: srv, db: testDB, authCache: authCache}
 }
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
@@ -1081,12 +1091,22 @@ func TestE2E_BannedUser(t *testing.T) {
 		t.Fatalf("ban user: expected 204, got %d", banResp.StatusCode)
 	}
 
-	// Banned user's request to create a reservation should now be rejected.
+	// Banned user's request to create a reservation must be rejected
+	// immediately — the auth cache may still hold a stale "active" entry
+	// within its TTL, but writes never rely on it: CreateReservation
+	// re-checks status inside its own transaction.
 	body := fmt.Sprintf(`{"activity_id":%d,"tier_id":%d,"quantity":1}`, activityID, tierID)
 	resp := srv.post(t, "/v1/reservations", body, userToken)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("banned user reservation: expected 403, got %d", resp.StatusCode)
+	}
+
+	// A banned user must not be issued a fresh token pair either.
+	reloginResp := srv.post(t, "/v1/login", `{"email":"banned@e2e.test","password":"userpass123"}`, "")
+	defer reloginResp.Body.Close()
+	if reloginResp.StatusCode != http.StatusForbidden {
+		t.Errorf("banned user re-login: expected 403, got %d", reloginResp.StatusCode)
 	}
 }
 
@@ -1160,10 +1180,13 @@ func TestE2E_RefreshToken_RotatesAndOldTokenRejected(t *testing.T) {
 }
 
 // TestE2E_DemotedAdmin_LosesAdminAccess is the end-to-end proof of R-26's
-// literal acceptance criterion: an admin's already-issued access token stops
-// granting admin access as soon as they are demoted, without waiting for the
-// token to expire (this harness wires RequireActive/RequireAdmin straight to
-// UserRepo with no cache, so there is no TTL window to wait out either).
+// acceptance criterion under the real production wiring: RequireAdmin reads
+// role through the 30s AuthStateCache, so a demoted admin's already-issued
+// access token keeps admin access for at most AUTH_STATUS_CACHE_TTL and is
+// rejected as soon as the cached entry expires — long before the token
+// itself does. The test asserts both halves of that contract, advancing the
+// cache clock via SetNowFunc instead of sleeping through the TTL. (Refresh
+// tokens are revoked immediately on demotion, independent of this TTL.)
 func TestE2E_DemotedAdmin_LosesAdminAccess(t *testing.T) {
 	srv := setupServer(t, 30*time.Second)
 
@@ -1193,11 +1216,24 @@ func TestE2E_DemotedAdmin_LosesAdminAccess(t *testing.T) {
 		t.Fatalf("demote: expected 204, got %d", demoteResp.StatusCode)
 	}
 
-	// The demoted admin's still-unexpired access token must now be rejected
-	// by an admin-only route -- proving role freshness, not just the claim.
+	// Within the cache TTL the stale "admin" entry may still grant access —
+	// that staleness window is the documented production semantics
+	// (.env AUTH_STATUS_CACHE_TTL), not a bug. Pin it so a future change
+	// that silently widens or narrows the contract shows up here.
+	midTTLResp := srv.post(t, "/v1/activities", `{"name":"Mid-TTL Show","tier":{"name":"General","total_tickets":5}}`, targetAdminToken)
+	defer midTTLResp.Body.Close()
+	if midTTLResp.StatusCode != http.StatusCreated {
+		t.Errorf("demoted admin within cache TTL: expected 201 (stale cache window), got %d", midTTLResp.StatusCode)
+	}
+
+	// Advance the cache clock past the TTL: the next check re-reads the DB
+	// and the demoted admin's still-unexpired access token must be rejected
+	// -- proving role freshness comes from the DB, not the JWT claim.
+	srv.authCache.SetNowFunc(func() time.Time { return time.Now().Add(31 * time.Second) })
+
 	resp := srv.post(t, "/v1/activities", `{"name":"Post-Demotion Show","tier":{"name":"General","total_tickets":5}}`, targetAdminToken)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
-		t.Errorf("demoted admin creating activity: expected 403, got %d", resp.StatusCode)
+		t.Errorf("demoted admin after cache TTL: expected 403, got %d", resp.StatusCode)
 	}
 }

@@ -244,9 +244,17 @@ func (h *ReservationHandler) ConfirmReservation(w http.ResponseWriter, r *http.R
 		h.logger.WarnContext(r.Context(), "banned user attempted confirm", "reservation_id", reservationID, "request_id", reqID)
 		writeForbidden(w)
 
+	case errors.Is(err, appErr.ErrReservationAlreadyConfirmed):
+		h.logger.WarnContext(r.Context(), "reservation already confirmed", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation already confirmed", http.StatusConflict)
+
 	case errors.Is(err, appErr.ErrReservationExpired):
 		h.logger.WarnContext(r.Context(), "reservation expired", "reservation_id", reservationID, "request_id", reqID)
 		writeError(w, "reservation expired", http.StatusGone)
+
+	case errors.Is(err, appErr.ErrReservationCancelled):
+		h.logger.WarnContext(r.Context(), "reservation already cancelled", "reservation_id", reservationID, "request_id", reqID)
+		writeError(w, "reservation already cancelled", http.StatusGone)
 
 	case errors.Is(err, appErr.ErrActiveReservationsDrift):
 		h.logger.ErrorContext(r.Context(), "stock drift on confirm", "reservation_id", reservationID, "request_id", reqID)

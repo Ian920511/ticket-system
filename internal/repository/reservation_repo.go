@@ -307,13 +307,24 @@ func (r *ReservationRepo) ConfirmReservation(ctx context.Context, reservationID 
 
 	if err != nil {
 		if err == sql.ErrNoRows {
-			if _, diagErr := diagnoseReservationForCaller(ctx, tx, span, reservationID, userID); diagErr != nil {
+			status, diagErr := diagnoseReservationForCaller(ctx, tx, span, reservationID, userID)
+			if diagErr != nil {
 				return diagErr
 			}
-			// Reservation belongs to user but is no longer active (expired or already confirmed).
-			span.RecordError(appErr.ErrReservationExpired)
-			span.SetStatus(codes.Error, appErr.ErrReservationExpired.Error())
-			return appErr.ErrReservationExpired
+			switch status {
+			case "confirmed":
+				span.RecordError(appErr.ErrReservationAlreadyConfirmed)
+				span.SetStatus(codes.Error, appErr.ErrReservationAlreadyConfirmed.Error())
+				return appErr.ErrReservationAlreadyConfirmed
+			case "cancelled":
+				span.RecordError(appErr.ErrReservationCancelled)
+				span.SetStatus(codes.Error, appErr.ErrReservationCancelled.Error())
+				return appErr.ErrReservationCancelled
+			default: // expired
+				span.RecordError(appErr.ErrReservationExpired)
+				span.SetStatus(codes.Error, appErr.ErrReservationExpired.Error())
+				return appErr.ErrReservationExpired
+			}
 		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
