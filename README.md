@@ -148,7 +148,9 @@ Background cleanup (every 5s):
 docker compose up -d
 ```
 
-This starts: `api` (8080), `postgres` (5432), `redis` (6379), `jaeger` (16686).
+This starts: `api` (8080), `postgres` (5432), `redis` (6379), `jaeger` (16686), plus the test database `postgres-test` (5433) and a one-shot `migrate-test` job that migrates it.
+
+Note: the initial migration seeds one `demo activity` row — remove it manually after a production deploy.
 
 ### Verify
 
@@ -549,7 +551,7 @@ This creates: `admin@ticket.test` / `Admin123!` (admin), `user1-3@ticket.test` /
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DB_MAX_OPEN_CONNS` | `25` | Max open connections in pool |
+| `DB_MAX_OPEN_CONNS` | `50` | Max open connections in pool |
 | `DB_MAX_IDLE_CONNS` | `10` | Max idle connections in pool |
 | `DB_CONN_MAX_LIFETIME` | `30m` | Connection max lifetime |
 
@@ -620,7 +622,7 @@ Three independent Redis-backed (Lua-script atomic) fixed-window buckets, each wi
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `JWT_EXPIRY` | `24h` | JWT token lifetime |
+| `JWT_EXPIRY` | `15m` | Access token lifetime (short by design, R-26; sessions continue via refresh tokens) |
 
 ### Payment
 
