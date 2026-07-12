@@ -150,7 +150,7 @@ docker compose up -d
 
 This starts: `api` (8080), `postgres` (5432), `redis` (6379), `jaeger` (16686), plus the test database `postgres-test` (5433) and a one-shot `migrate-test` job that migrates it.
 
-Note: the initial migration seeds one `demo activity` row — remove it manually after a production deploy.
+Note: the initial migration used to seed a `demo activity` row; migration `20260713060258` removes it automatically (skipped if the row has ever been referenced).
 
 ### Verify
 
