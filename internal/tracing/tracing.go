@@ -68,7 +68,7 @@ func Setup(ctx context.Context, cfg Config) (shutdown func(context.Context) erro
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{}, // W3C traceparent / tracestate
-		propagation.Baggage{},     // W3C baggage
+		propagation.Baggage{},      // W3C baggage
 	))
 
 	return tp.Shutdown, nil

@@ -482,7 +482,6 @@ func TestConfirmReservation_Cancelled(t *testing.T) {
 	}
 }
 
-
 func TestConfirmReservation_NotFound(t *testing.T) {
 	svc := &mockReservationService{confirmErr: appErr.ErrReservationNotFound}
 	rr := postConfirmReservation(t, uuid.New().String(), svc)

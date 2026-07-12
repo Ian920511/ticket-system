@@ -264,22 +264,6 @@ func (s *testServer) get(t *testing.T, path, token string) *http.Response {
 	return resp
 }
 
-func (s *testServer) delete(t *testing.T, path, token string) *http.Response {
-	t.Helper()
-	req, err := http.NewRequest(http.MethodDelete, s.URL+path, nil)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := s.Client().Do(req)
-	if err != nil {
-		t.Fatalf("DELETE %s: %v", path, err)
-	}
-	return resp
-}
-
 func decodeBody(t *testing.T, resp *http.Response, v any) {
 	t.Helper()
 	defer resp.Body.Close()

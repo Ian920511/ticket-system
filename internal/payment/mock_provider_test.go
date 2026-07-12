@@ -13,7 +13,7 @@ import (
 	"ticket-system/internal/payment"
 )
 
-const testWebhookSecret = "this-is-a-32-char-webhook-secret"
+const testWebhookSecret = "this-is-a-32-char-webhook-secret" //nolint:gosec // G101: test fixture, not a real credential
 
 func sign(secret string, payload []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))

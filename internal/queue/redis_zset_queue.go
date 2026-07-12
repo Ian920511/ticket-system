@@ -158,7 +158,7 @@ func NewRedisZSetQueue(
 	processingSlotTTL time.Duration,
 ) Queue {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &RedisZSetQueue{
+	return &RedisZSetQueue{ //nolint:gosec // G101: "token" in Redis key templates trips the credential heuristic; these are key names, not secrets
 		rdb:               rdb,
 		maxSize:           maxSize,
 		admissionWindow:   admissionWindow,
@@ -186,6 +186,7 @@ func (q *RedisZSetQueue) Enqueue(ctx context.Context, userID string) (Token, err
 	token := Token(uuid.NewString())
 
 	if userID != "" {
+		//nolint:staticcheck // SA1019: SetNX's replacement (SetArgs{Mode:"NX"}) returns *StatusCmd+redis.Nil instead of *BoolCmd+bool; this sits in the admission dedup path (concurrency-sensitive), not worth changing error semantics for a cosmetic deprecation
 		ok, err := q.rdb.SetNX(ctx, fmt.Sprintf(q.userFmt, userID), string(token), q.waitLeaseTTL).Result()
 		if err != nil {
 			return "", fmt.Errorf("queue: setnx user: %w", err)

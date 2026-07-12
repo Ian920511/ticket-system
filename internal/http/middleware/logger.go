@@ -32,12 +32,12 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 
 			status := ww.Status()
 			args := []any{
-				"method",      r.Method,
-				"path",        r.URL.Path,
-				"status",      status,
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", status,
 				"duration_ms", time.Since(start).Milliseconds(),
-				"bytes",       ww.BytesWritten(),
-				"request_id",  chimiddleware.GetReqID(r.Context()),
+				"bytes", ww.BytesWritten(),
+				"request_id", chimiddleware.GetReqID(r.Context()),
 			}
 			if spanCtx := trace.SpanFromContext(r.Context()).SpanContext(); spanCtx.IsValid() {
 				args = append(args,

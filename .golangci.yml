@@ -10,6 +10,13 @@ linters:
     - misspell      # common spelling mistakes
     - bodyclose     # HTTP response body close check
   settings:
+    errcheck:
+      exclude-functions:
+        # `defer tx.Rollback()` is the repo-wide tx-safety idiom: Commit()
+        # runs first on every success path, making the deferred Rollback a
+        # standard "already committed" no-op whose error is intentionally
+        # discarded.
+        - (*database/sql.Tx).Rollback
     gosec:
       excludes:
         - G404  # math/rand is acceptable for non-crypto use
@@ -25,10 +32,24 @@ linters:
       - common-false-positives
       - legacy
       - std-error-handling
+    rules:
+      # Test setup calls lean on test assertions as their safety net: an
+      # unchecked setup error cascades into a visible test failure. Checking
+      # ~100 return values in fixtures adds noise, not safety.
+      - path: _test\.go
+        linters:
+          - errcheck
     paths:
       - third_party$
       - builtin$
       - examples$
+
+# Disable the default truncation (50 per linter / 3 per identical issue) so
+# `make lint` and CI always report the true finding count — the old defaults
+# once masked 114 findings as "27".
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
 
 formatters:
   enable:

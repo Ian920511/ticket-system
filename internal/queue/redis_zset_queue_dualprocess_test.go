@@ -130,7 +130,7 @@ func TestRedisZSetQueue_DualProcess_NoStarvation(t *testing.T) {
 
 	newWorker := func(id string) *worker {
 		w := &worker{}
-		w.cmd = exec.Command(os.Args[0], "-test.run=^TestHelperProcess_QueueWorker$")
+		w.cmd = exec.Command(os.Args[0], "-test.run=^TestHelperProcess_QueueWorker$") //nolint:gosec // G204: re-exec of the test binary itself with a constant flag
 		w.cmd.Env = append(os.Environ(),
 			"GO_WANT_QUEUE_WORKER=1",
 			"TEST_REDIS_URL="+redisURL,

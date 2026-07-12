@@ -30,10 +30,10 @@ func Recoverer(logger *slog.Logger) func(http.Handler) http.Handler {
 				}
 
 				args := []any{
-					"panic",      fmt.Sprint(rvr),
-					"stack",      string(debug.Stack()),
-					"method",     r.Method,
-					"path",       r.URL.Path,
+					"panic", fmt.Sprint(rvr),
+					"stack", string(debug.Stack()),
+					"method", r.Method,
+					"path", r.URL.Path,
 					"request_id", chimiddleware.GetReqID(r.Context()),
 				}
 				if spanCtx := trace.SpanFromContext(r.Context()).SpanContext(); spanCtx.IsValid() {

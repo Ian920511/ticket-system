@@ -11,17 +11,17 @@ import (
 )
 
 type queue struct {
-	mu          sync.Mutex
-	cond        *sync.Cond
-	queue       []queueEntry
-	timeout     time.Duration
-	closed      bool
-	maxSize     int
-	userIDs     map[string]bool  // userID → in queue
-	tokenUsers  map[Token]string // token → userID (for reverse lookup on Leave)
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
+	mu         sync.Mutex
+	cond       *sync.Cond
+	queue      []queueEntry
+	timeout    time.Duration
+	closed     bool
+	maxSize    int
+	userIDs    map[string]bool  // userID → in queue
+	tokenUsers map[Token]string // token → userID (for reverse lookup on Leave)
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 type queueEntry struct {

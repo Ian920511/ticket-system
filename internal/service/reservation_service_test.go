@@ -99,8 +99,8 @@ func (m *mockQueueSequence) Enqueue(_ context.Context, _ string) (queue.Token, e
 }
 
 func (m *mockQueueSequence) WaitTurn(_ context.Context, _ queue.Token) error { return nil }
-func (m *mockQueueSequence) Leave(_ queue.Token)                              { m.leaveCount++ }
-func (m *mockQueueSequence) Close()                                           {}
+func (m *mockQueueSequence) Leave(_ queue.Token)                             { m.leaveCount++ }
+func (m *mockQueueSequence) Close()                                          {}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 

@@ -40,24 +40,6 @@ func histogramSampleCount(name string) uint64 {
 	return 0
 }
 
-// histogramSum reads the total observation sum for a named histogram.
-func histogramSum(name string) float64 {
-	mfs, err := metrics.Registry.Gather()
-	if err != nil {
-		return 0
-	}
-	for _, mf := range mfs {
-		if mf.GetName() == name {
-			var sum float64
-			for _, m := range mf.GetMetric() {
-				sum += m.GetHistogram().GetSampleSum()
-			}
-			return sum
-		}
-	}
-	return 0
-}
-
 func TestMetricsQueue_Enqueue_Success(t *testing.T) {
 	deltaCounter := delta(func() float64 {
 		return testutil.ToFloat64(metrics.QueueEnqueueTotal.WithLabelValues("success"))

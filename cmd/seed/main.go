@@ -96,8 +96,8 @@ func main() {
 			 RETURNING id`,
 			a.name,
 		).Scan(&id)
-		switch {
-		case err == nil:
+		switch err {
+		case nil:
 			var tierID int64
 			if err = tx.QueryRowContext(ctx,
 				`INSERT INTO ticket_tiers (activity_id, name, price_cents, currency)
@@ -114,7 +114,7 @@ func main() {
 				tx.Rollback()
 				log.Fatalf("insert ticket_stock %q: %v", a.name, err)
 			}
-		case err == sql.ErrNoRows:
+		case sql.ErrNoRows:
 			// activity already exists; skip
 		default:
 			tx.Rollback()

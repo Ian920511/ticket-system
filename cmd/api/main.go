@@ -36,8 +36,8 @@ import (
 	"github.com/riandyrn/otelchi"
 	httpSwagger "github.com/swaggo/http-swagger"
 
-	"ticket-system/internal/config"
 	_ "ticket-system/docs"
+	"ticket-system/internal/config"
 	httpHandler "ticket-system/internal/http"
 	appmiddleware "ticket-system/internal/http/middleware"
 	"ticket-system/internal/metrics"

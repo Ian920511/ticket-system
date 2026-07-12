@@ -9,14 +9,14 @@ import (
 	"ticket-system/internal/config"
 )
 
-const validSecret = "this-is-a-32-char-valid-secret!!"
-const validWebhookSecret = "this-is-a-32-char-webhook-secret"
+const validSecret = "this-is-a-32-char-valid-secret!!"        //nolint:gosec // G101: test fixture, not a real credential
+const validWebhookSecret = "this-is-a-32-char-webhook-secret" //nolint:gosec // G101: test fixture, not a real credential
 
 // subprocessEnv runs Load() inside the current test binary as a subprocess
 // and returns the *exec.ExitError (nil if the process exited 0).
 func subprocessEnv(t *testing.T, run string, env map[string]string) error {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run="+run)
+	cmd := exec.Command(os.Args[0], "-test.run="+run) //nolint:gosec // G204: re-exec of the test binary itself with a constant flag
 	base := os.Environ()
 	for k, v := range env {
 		base = append(base, k+"="+v)

@@ -17,16 +17,6 @@ func newUserRepo() *repository.UserRepo {
 	return repository.NewUserRepo(testDB)
 }
 
-// insertUserFull creates a test user with the given email and returns the full User record.
-func insertUserFull(t *testing.T, email string) *repository.User {
-	t.Helper()
-	u, err := newUserRepo().CreateUser(context.Background(), email, "hashed-pw", "user")
-	if err != nil {
-		t.Fatalf("insertUserFull: %v", err)
-	}
-	return u
-}
-
 // ── CreateUser ────────────────────────────────────────────────────────────────
 
 func TestCreateUser_Basic(t *testing.T) {
