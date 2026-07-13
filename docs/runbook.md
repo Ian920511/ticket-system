@@ -100,8 +100,9 @@ Operational guide for deploying, monitoring, troubleshooting, and maintaining th
 | `DATABASE_URL` | `postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require` | PostgreSQL DSN — `sslmode=require` since R-23 (see [§16](#16-tls--transport-security)) |
 | `REDIS_URL` | `localhost:6379` | Redis host:port |
 | `JWT_SECRET` | _(32+ char random string)_ | HS256 signing key — minimum 32 bytes |
+| `PAYMENT_WEBHOOK_SECRET` | _(32+ char random string)_ | HMAC-SHA256 key for payment webhook signatures — minimum 32 bytes, same rule as `JWT_SECRET` |
 
-Generate a secure JWT secret:
+Generate a secure secret (one per variable):
 ```bash
 openssl rand -hex 32
 ```
@@ -208,6 +209,16 @@ route breakdown).
 
 ### Start all services
 
+First run only — create `.env` (compose interpolates `POSTGRES_PASSWORD`,
+`JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET` from it; the `.env.example` placeholders
+are intentionally too short and fail startup validation) and generate the
+Postgres TLS cert (see [§16](#16-tls--transport-security)):
+
+```bash
+cp .env.example .env   # then set POSTGRES_PASSWORD + two openssl rand -hex 32 secrets
+make db-certs
+```
+
 ```bash
 docker compose up -d
 ```
@@ -236,15 +247,17 @@ docker compose run --rm migrate-test
 ### Seed demo data
 
 ```bash
-DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require \
+DATABASE_URL="postgres://ticket:<your POSTGRES_PASSWORD>@localhost:5432/ticketdb?sslmode=require" \
   go run ./cmd/seed/
 ```
+
+(Or, without a host Go toolchain: `docker compose exec api /app/seed`.)
 
 Creates:
 - `admin@ticket.test` / `Admin123!` (admin role)
 - `user1@ticket.test`, `user2@ticket.test`, `user3@ticket.test` / `User123!` (user role)
 - `banned@ticket.test` / `User123!` (banned status)
-- 4 sample activities with 100 tickets each
+- 4 sample activities (200 / 500 / 50 / 10 tickets; IDs start at 2)
 
 ### Run the API locally (without Docker)
 
@@ -252,6 +265,7 @@ Creates:
 export DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require
 export REDIS_URL=localhost:6379
 export JWT_SECRET=$(openssl rand -hex 32)
+export PAYMENT_WEBHOOK_SECRET=$(openssl rand -hex 32)
 go run ./cmd/api/
 ```
 
@@ -264,6 +278,9 @@ docker compose down -v
 ```
 
 ### Enable tracing
+
+Requires the same exports as "Run the API locally" above (`DATABASE_URL`,
+`REDIS_URL`, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET`):
 
 ```bash
 docker compose up -d jaeger

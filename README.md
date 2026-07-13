@@ -141,14 +141,48 @@ Background cleanup (every 5s):
 ### Prerequisites
 
 - Docker + Docker Compose
+- `jq` (used by the curl examples below)
+- Go 1.24+ (only needed for seeding demo data and running tests)
 
-### Start All Services
+### 1. Create `.env` and set real secrets
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env` and replace the three placeholder values — the placeholders are
+intentionally invalid (`JWT_SECRET` and `PAYMENT_WEBHOOK_SECRET` must be at
+least 32 characters; startup exits otherwise):
+
+| Variable | Set to |
+|----------|--------|
+| `POSTGRES_PASSWORD` | any password (avoid `@ / : #` — it is interpolated into a DSN) |
+| `JWT_SECRET` | output of `openssl rand -hex 32` |
+| `PAYMENT_WEBHOOK_SECRET` | output of `openssl rand -hex 32` |
+
+### 2. Generate the Postgres TLS certificate
+
+The `postgres` service runs with `ssl=on`; the self-signed cert/key it needs
+are gitignored and must be generated once:
+
+```bash
+make db-certs
+```
+
+### 3. Start All Services
 
 ```bash
 docker compose up -d
 ```
 
-This starts: `api` (8080), `postgres` (5432), `redis` (6379), `jaeger` (16686), plus the test database `postgres-test` (5433) and a one-shot `migrate-test` job that migrates it.
+The first run builds the API image (takes a few minutes). This starts: `api` (8080), `postgres` (5432), `redis` (6379), `jaeger` (16686), plus the test database `postgres-test` (5433) and a one-shot `migrate-test` job that migrates it.
+
+> **If you ran `docker compose up` before completing steps 1–2**, reset the
+> half-initialized database volume before retrying: `docker compose down -v`.
+> A cluster initialized without a password (or interrupted by the missing TLS
+> cert) is left without the `ticketdb` database, and the API then crash-loops
+> on `FATAL: database "ticketdb" does not exist` even though `postgres` reports
+> healthy.
 
 Note: the initial migration used to seed a `demo activity` row; migration `20260713060258` removes it automatically (skipped if the row has ever been referenced).
 
@@ -161,8 +195,8 @@ curl http://localhost:8080/healthz
 # Readiness (checks DB + Redis)
 curl http://localhost:8080/readyz
 
-# Metrics (only accessible inside the Docker network; scrape from Prometheus or exec into the container)
-docker exec ticket-api wget -qO- http://localhost:9090/metrics | head -5
+# Metrics (compose publishes 9090:9090 to the host; in Kubernetes the port stays cluster-internal)
+curl -s http://localhost:9090/metrics | head -5
 ```
 
 ### Explore the API
@@ -175,6 +209,14 @@ http://localhost:8080/swagger/index.html
 
 ### Typical Flow
 
+A fresh database has no activities — seed the demo data first (see
+[Seeding](#seeding); requires Go):
+
+```bash
+DATABASE_URL="postgres://ticket:<your POSTGRES_PASSWORD>@localhost:5432/ticketdb?sslmode=require" \
+  go run ./cmd/seed/
+```
+
 ```bash
 # 1. Register
 curl -X POST http://localhost:8080/v1/register \
@@ -186,14 +228,16 @@ TOKEN=$(curl -s -X POST http://localhost:8080/v1/login \
   -H 'Content-Type: application/json' \
   -d '{"email":"user@example.com","password":"secret123"}' | jq -r .token)
 
-# 3. List activities
-curl http://localhost:8080/v1/activities
+# 3. List activities → pick an activity and one of its tiers
+ACTIVITY_ID=$(curl -s http://localhost:8080/v1/activities | jq -r '.activities[0].id')
+TIER_ID=$(curl -s http://localhost:8080/v1/activities | jq -r '.activities[0].tiers[0].id')
 
-# 4. Reserve a ticket (activity_id from step 3)
+# 4. Reserve a ticket (all three fields are required; don't hardcode IDs —
+#    seeded IDs start at 2, and a nonexistent tier_id reads as 409 "sold out")
 RES_ID=$(curl -s -X POST http://localhost:8080/v1/reservations \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"activity_id": 1}' | jq -r .reservation_id)
+  -d "{\"activity_id\":$ACTIVITY_ID,\"tier_id\":$TIER_ID,\"quantity\":1}" | jq -r .reservation_id)
 
 # 5. Confirm within 30s (default TTL)
 curl -X POST http://localhost:8080/v1/reservations/$RES_ID/confirm \
@@ -253,7 +297,9 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/readyz` | — | Readiness probe (DB + Redis) |
 | GET | `/swagger/*` | — | Interactive API docs |
 | POST | `/v1/register` | — | Register new user |
-| POST | `/v1/login` | — | Login, returns JWT |
+| POST | `/v1/login` | — | Login, returns access + refresh tokens |
+| POST | `/v1/refresh` | — | Rotate refresh token, returns a new token pair |
+| POST | `/v1/logout` | User | Revoke the presented refresh token |
 | GET | `/v1/activities` | — | List activities (keyset-paginated, `?limit=&after_id=`, default 20, max 100; response carries `next_cursor`) |
 | GET | `/v1/activities/{id}` | — | Get activity details |
 | POST | `/v1/payments/webhook` | — (HMAC-signed) | Payment provider callback; idempotent on `provider_payment_id` |
@@ -264,9 +310,13 @@ Authentication: `Authorization: Bearer <jwt>`
 | DELETE | `/v1/reservations/{id}` | User | Cancel active reservation |
 | GET | `/v1/users/me` | User | My profile + reservations + orders |
 | GET | `/v1/orders` | User | My orders (keyset-paginated, `?limit=&after_created_at=&after_id=`, default 20, max 100; response carries `next_cursor`) |
+| POST | `/v1/orders/{id}/refund` | User | Request a refund for a paid order (202; completed by the `charge.refunded` webhook) |
 | POST | `/v1/activities` | Admin | Create activity |
 | PUT | `/v1/activities/{id}` | Admin | Update activity (name, total_quantity, price_cents, currency) |
+| POST | `/v1/activities/{id}/tiers` | Admin | Add a ticket tier to an activity |
+| PUT | `/v1/activities/{id}/tiers/{tierId}` | Admin | Update a tier (name, total_tickets, price_cents, currency) |
 | GET | `/v1/admin/users` | Admin | List all users (paginated, `?limit=&offset=`, default 20, max 100) |
+| POST | `/v1/users/{id}/role` | Admin | Change a user's role (`user`/`admin`) |
 | POST | `/v1/users/{id}/ban` | Admin | Ban a user |
 | DELETE | `/v1/users/{id}/ban` | Admin | Unban a user |
 
@@ -318,6 +368,15 @@ make test-integration
 TEST_REDIS_URL=localhost:6379 make test-integration
 ```
 
+> The `postgres-test` container is initialized with `POSTGRES_PASSWORD` from
+> your `.env`, while the Makefile's default `TEST_DATABASE_URL` assumes the
+> password `ticket`. If your password differs, pass the DSN explicitly:
+>
+> ```bash
+> TEST_DATABASE_URL="postgres://ticket:<your POSTGRES_PASSWORD>@localhost:5433/ticketdb_test?sslmode=disable" \
+>   make test-integration   # same override applies to make test-all / test-e2e
+> ```
+
 > Schema setup is automatic: the repository/service/e2e `TestMain`s apply the
 > real goose migrations (embedded via `migrations/embed.go`, idempotent), so a
 > fresh tmpfs database needs no manual `goose up` before running tests.
@@ -352,6 +411,21 @@ make test-e2e
 #### Smoke Test — quick sanity check (1 VU, 30s)
 
 Exercises all endpoints: health, activities, register, login, reserve, confirm.
+
+Two prerequisites (mirroring what `.github/workflows/loadtest.yml` does):
+
+1. Seed the load-test admin the script's `setup()` logs in as:
+
+   ```bash
+   go run ./loadtest/seed/main.go \
+     --db-url "postgres://ticket:<your POSTGRES_PASSWORD>@localhost:5432/ticketdb?sslmode=require" \
+     --email admin@loadtest.test --password 'AdminLoad123!'
+   ```
+
+2. Disable rate limiting — each iteration registers + logs in, which trips the
+   default per-IP `auth` bucket (10/min) and blows the <1% error threshold.
+   Set `RATE_LIMIT_ENABLED=false` in `.env`, then `docker compose up -d api`.
+   (Revert it afterwards.)
 
 ```bash
 docker compose --profile loadtest run --rm k6 run /loadtest/smoke.js
@@ -426,9 +500,13 @@ ADMIN_PASSWORD=AdminLoad123! \
 
 ## Observability
 
-### Prometheus Metrics (internal only, `:9090`)
+### Prometheus Metrics (separate port, `:9090`)
 
-The metrics port is not exposed to the host. Prometheus should scrape from inside the Docker network (`http://api:9090/metrics`). To inspect metrics manually:
+Metrics are served on their own port. Docker Compose publishes it to the host
+(`9090:9090`), so `curl http://localhost:9090/metrics` works locally; in
+Kubernetes the port stays cluster-internal and Prometheus scrapes
+`http://api:9090/metrics` from inside the network. To inspect from inside the
+container:
 
 ```bash
 docker exec ticket-api wget -qO- http://localhost:9090/metrics | head -20
@@ -538,14 +616,21 @@ All configuration is via environment variables. Required variables must be set; 
 
 ### Seeding
 
-Run the seed binary manually to insert demo users and activities (idempotent):
+Run the seed binary manually to insert demo users and activities (idempotent).
+The DSN password must match `POSTGRES_PASSWORD` in your `.env`:
 
 ```bash
-DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb?sslmode=require \
+DATABASE_URL="postgres://ticket:<your POSTGRES_PASSWORD>@localhost:5432/ticketdb?sslmode=require" \
   go run ./cmd/seed/
 ```
 
-This creates: `admin@ticket.test` / `Admin123!` (admin), `user1-3@ticket.test` / `User123!` (users), `banned@ticket.test` / `User123!` (banned), and 4 sample activities.
+Without a host Go toolchain, run the copy baked into the image instead:
+
+```bash
+docker compose exec api /app/seed
+```
+
+This creates: `admin@ticket.test` / `Admin123!` (admin), `user1-3@ticket.test` / `User123!` (users), `banned@ticket.test` / `User123!` (banned), and 4 sample activities (200 / 500 / 50 / 10 tickets; IDs start at 2).
 
 ### Database
 
@@ -607,7 +692,7 @@ Three independent Redis-backed (Lua-script atomic) fixed-window buckets, each wi
 
 - **`auth`** (per-IP): `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh`.
 - **`default`** (per authenticated user ID): `GET /v1/users/me`, `POST /v1/reservations/{id}/confirm`, `POST /v1/reservations/{id}/checkout`, `DELETE /v1/reservations/{id}`, `POST /v1/orders/{id}/refund`, and the admin-only write routes (`POST /v1/activities`, `PUT /v1/activities/{id}`, `POST /v1/users/{id}/role`, `POST`/`DELETE /v1/users/{id}/ban`).
-- **`reservation`** (per authenticated user ID): `POST /v1/reservations` only — sized more generously than `default` since it's the only route that interacts with the admission queue, and a saturated sale legitimately drives a higher per-user retry rate (see `docs/roadmap.md` R-28).
+- **`reservation`** (per authenticated user ID): `POST /v1/reservations` only — sized more generously than `default` since it's the only route that interacts with the admission queue, and a saturated sale legitimately drives a higher per-user retry rate (limit co-designed with queue capacity).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
