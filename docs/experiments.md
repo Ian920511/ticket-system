@@ -2135,3 +2135,98 @@ failures) and is the same, already-known bottleneck class R-18 identified for th
 not something new this feature introduced. No before/after comparison is possible here (no prior
 `/refresh` existed to compare against) — this experiment stands as the first real measurement of a
 brand-new endpoint, not a regression check.
+
+## Experiment: Sellout at Scale — 3,000-Way Simultaneous Burst and a 30,000-Arrival Spike (2026-07-14)
+
+### Objective
+
+Two questions the earlier 400-user sellout run (Run 4 above) leaves open:
+
+1. **Closed model, genuinely concurrent**: with every user *simultaneously* parked in the
+   admission queue (not 100 VUs multiplexing 400 users), does "sold == stock exactly, everyone
+   else gets a clean answer" still hold at 3,000 concurrent connections?
+2. **Open model, oversubscribed 30×**: when arrivals keep coming at a fixed rate regardless of
+   how the system responds — the honest shape of a sale opening — does backpressure keep every
+   answer fast and definitive under *unchanged production queue settings*?
+
+### Setup
+
+- Single api replica (docker compose), Apple M3 / 16 GB, k6 v1.6.1 on the same host — same
+  same-machine caveat as every experiment in this file: generator and SUT share CPU.
+- `RATE_LIMIT_ENABLED=false` (single-IP load generation, per loadtest convention).
+- **`RESERVATION_TTL=15m`** for both runs (default 30s): reserve-and-hold semantics require the
+  hold to outlive the measurement window, otherwise early reservations expire mid-run and
+  returned stock makes `201 > stock` — a churn test, not a sellout test. Real ticketing holds
+  are minutes, not 30s; the dev default is short purely for local convenience. Compose
+  passthrough for `RESERVATION_TTL`/`REQUEST_TIMEOUT` was added for this (same gap-shape R-18
+  fixed for `DB_MAX_*` and R-28 for `RATE_LIMIT_*`).
+- **Pre-minted tokens** (new `TOKENS_FILE` support in hotspot.js + a scratch bulk seeder): users
+  are bulk-inserted with one shared bcrypt hash and handed locally-signed HS256 tokens
+  (30,000 users + tokens in 509 ms). Rationale: 30k in-band register+login calls are ~75 min of
+  bcrypt that would blow both `setupTimeout` and the 15m JWT window, and a real sale's crowd is
+  logged in *before* the gate opens — login cost does not belong in this measurement window.
+  Tokens live in a k6 `SharedArray` (one copy; returning them from `setup()` would be
+  re-serialized into every VU).
+- `VUS` override added to hotspot.js sellout mode: `VUS=POOL` makes the burst genuinely
+  POOL-way concurrent (the historical `min(POOL, 100)` cap multiplexed users over 100
+  connections — fine for outcome-counting, wrong for a "N simultaneous connections" claim).
+
+### Run 1 — sellout, 3,000 simultaneous users, 1,000 tickets (closed model)
+
+Config: `QUEUE_SIZE=4000` (capacity sized to hold the whole burst), `REQUEST_TIMEOUT=45s`
+(projected drain ≈ 20–40 s at W=8 with deep-queue poll cadence; 10s would 408 the honest tail).
+
+| Outcome | Count |
+|---|---|
+| 201 Created | **1,000** (== stock, exactly) |
+| 409 sold out | **2,000** (everyone else) |
+| 408 / 429 / 5xx / status-0 (hung) | **0 / 0 / 0 / 0** |
+
+3,000/3,000 iterations completed in **39.2 s** wall. Buyers: median 6.28 s, p95 12.27 s
+(dominated by queue wait — 3,000 people through a W=8 gate). Everyone (incl. sold-out): median
+19.83 s, p95 36.92 s, max 38.9 s < 45 s timeout — the *last* person in a 3,000-deep queue still
+got a definitive answer. SQL afterwards: `active_reservations` counter = 1,000 = SUM of active
+reservation rows; whole-DB invariant violations = 0.
+
+Observed drain ≈ 76 admissions/s — gated by the deep-queue poll cadence (rank-based adaptive
+interval, ~100 ms near the front), not by DB work. Consistent with W(8) / 0.1 s ≈ 80/s.
+
+### Run 2 — spike, 30,000 arrivals at 400/s over 75 s, 1,000 tickets (open model)
+
+Config: **production queue settings untouched** — `QUEUE_SIZE=1000`, `REQUEST_TIMEOUT=10s`,
+W=8. 30,000 distinct pre-logged-in users, `constant-arrival-rate` (arrivals do not slow down
+when responses do), 2,500 pre-allocated VUs.
+
+| Outcome | Count |
+|---|---|
+| 201 Created | **1,000** (== stock, exactly) |
+| 409 sold out | **29,001** |
+| 408 / 429 / 5xx / status-0 / dropped iterations | **0 / 0 / 0 / 0 / 0** |
+
+30,001 arrivals (400/s × 75 s + rounding), all answered; sustained **389 answered req/s**.
+Buyers: median **1.61 ms**, p95 3.82 ms. Rejected: median 2.0 s, **max 2.13 s** — one
+deep-queue poll cycle: enqueue → first poll misses → 2 s sleep → admitted → definitive 409.
+In-flight (≈ queue depth) peaked at **808**, under the 1,000 cap — hence zero 429 even at 30×
+oversubscription. SQL: counter = rows = 1,000, zero invariant violations; both queue ZSETs
+drained to ZCARD 0 after the run.
+
+Why Run 2's admissions (~400/s) outpace Run 1's (~76/s): in the open model the queue stays
+shallow (~hundreds), so most pollers sit near the front on fast poll intervals; in the closed
+model all 3,000 wait from t=0 and the back of the queue polls at the slow cadence. Same code,
+different queue-depth regime — poll cadence, not DB capacity, is the admission throughput knob
+in both.
+
+### Caveats (honesty notes)
+
+1. Same-host load generation, as always in this file — absolute latencies are optimistic for
+   buyers (no real network), pessimistic under CPU contention; the *counting* claims
+   (201 == stock, zero 5xx, zero hangs) are unaffected.
+2. Run 2's peak depth (808) is ~80% of `QUEUE_SIZE`. At a higher arrival rate (~500–600/s) or
+   slower drain, 429s would appear — by design. "Zero 429 at 400/s" is a measured point, not a
+   promise.
+3. `409` here means the sold-out branch of the conditional UPDATE (plus post-admission
+   diagnosis); with all-distinct users the duplicate/limit 409 branches cannot fire, so the
+   bucket is unambiguous.
+4. Tokens were minted with the server's own `JWT_SECRET` and standard claims (2 h exp) — the
+   auth path exercised per request (HS256 verify + `RequireActive` DB/status check) is the
+   production one; only the *issuance* was offloaded.

@@ -17,15 +17,31 @@
  *       terminate with a clean 409 (no hangs, no 5xx). Used for the Phase 2
  *       oversell=0 / starvation=0 acceptance; verify afterwards in SQL that
  *       ticket_stock counters equal the actual reservation row counts.
+ *   spike — open-model arrival flood: RATE new users/s for SPIKE_DURATION
+ *       (total arrivals = RATE × SPIKE_DURATION), each trying exactly once,
+ *       against unchanged production queue/timeout settings. Most arrivals
+ *       are EXPECTED to get fast clean rejections (429 queue-full / 409 sold
+ *       out / 408 queue-timeout) — the acceptance is 201 == stock exactly,
+ *       zero 5xx, zero hung, and the backpressure staying bounded.
+ *       Requires TOKENS_FILE with ≥ total-arrivals distinct users.
  *
  * Env vars:
  *   BASE_URL        single host or comma-separated replica list
  *   ADMIN_EMAIL     (default: admin@loadtest.test)
  *   ADMIN_PASSWORD  (default: AdminLoad123!)
- *   MODE            churn | sellout            (default: churn)
+ *   MODE            churn | sellout | spike    (default: churn)
  *   POOL            pre-registered users        (default: churn 50, sellout 400)
  *   TOTAL_TICKETS   activity stock              (default: churn 100000, sellout 200)
  *   DURATION        churn hold time             (default: 2m)
+ *   VUS             sellout concurrency override (default: min(POOL, 100));
+ *                   set VUS=POOL for a genuine POOL-way simultaneous burst
+ *   TOKENS_FILE     JSON array of pre-minted access tokens; skips the
+ *                   per-user register+login loop in setup() (mandatory for
+ *                   spike, recommended for sellout POOL ≥ 1000 — 30k bcrypt
+ *                   rounds would blow both setupTimeout and the JWT window)
+ *   RATE            spike arrivals per second   (default: 400)
+ *   SPIKE_DURATION  spike window                (default: 75s)
+ *   PRE_VUS/MAX_VUS spike VU pool               (default: 2500/4500)
  *   ACTIVITY_ID     use this existing activity instead of creating one —
  *                   for runs that pre-populate rows against the activity
  *                   before measuring (e.g. R-16's 15k-active-row regime)
@@ -41,6 +57,7 @@
 import { sleep } from 'k6';
 import http from 'k6/http';
 import { Counter } from 'k6/metrics';
+import { SharedArray } from 'k6/data';
 import exec from 'k6/execution';
 import { baseURL, login, createActivity, register, createReservation, cancelReservation } from './utils.js';
 
@@ -48,6 +65,14 @@ const MODE = __ENV.MODE || 'churn';
 const POOL = Number(__ENV.POOL) || (MODE === 'sellout' ? 400 : 50);
 const TOTAL_TICKETS = Number(__ENV.TOTAL_TICKETS) || (MODE === 'sellout' ? 200 : 100000);
 const DURATION = __ENV.DURATION || '2m';
+
+// Pre-minted tokens must live in a SharedArray (single copy across VUs);
+// returning a 30k-token array from setup() would be re-serialized into every
+// VU's JS runtime and multiply memory by the VU count.
+const TOKENS_FILE = __ENV.TOKENS_FILE || '';
+const sharedTokens = TOKENS_FILE
+  ? new SharedArray('tokens', () => JSON.parse(open(TOKENS_FILE)))
+  : null;
 
 // Terminal outcome of each reserve attempt, labeled by HTTP status. The
 // starvation check is "every attempt lands in exactly one of these buckets
@@ -75,20 +100,39 @@ export const options = {
       ? {
           sellout: {
             executor: 'shared-iterations',
-            vus: Math.min(POOL, 100),
+            // VUS=POOL turns the run into a genuine POOL-way simultaneous
+            // burst (every user in flight at once, parked in the admission
+            // queue); the default keeps the historical 100-VU cap.
+            vus: Number(__ENV.VUS) || Math.min(POOL, 100),
             iterations: POOL,
             maxDuration: '5m',
             exec: 'sellout',
           },
         }
-      : {
-          churn: {
-            executor: 'constant-vus',
-            vus: POOL,
-            duration: DURATION,
-            exec: 'churn',
+      : MODE === 'spike'
+        ? {
+            spike: {
+              // Open model: arrivals keep coming at RATE/s no matter how
+              // slow responses get — the honest shape of a sale-opening
+              // flood. Iterations are dropped (dropped_iterations > 0) only
+              // if MAX_VUS is exhausted; a clean run must show zero drops.
+              executor: 'constant-arrival-rate',
+              rate: Number(__ENV.RATE) || 400,
+              timeUnit: '1s',
+              duration: __ENV.SPIKE_DURATION || '75s',
+              preAllocatedVUs: Number(__ENV.PRE_VUS) || 2500,
+              maxVUs: Number(__ENV.MAX_VUS) || 4500,
+              exec: 'sellout',
+            },
+          }
+        : {
+            churn: {
+              executor: 'constant-vus',
+              vus: POOL,
+              duration: DURATION,
+              exec: 'churn',
+            },
           },
-        },
 };
 
 export function setup() {
@@ -114,20 +158,24 @@ export function setup() {
     throw new Error('TIER_ID is required when ACTIVITY_ID is set');
   }
 
-  const stamp = Date.now();
-  const password = 'TestPass123!';
+  // With TOKENS_FILE the users already exist and are "logged in" — skip the
+  // register+login loop entirely (it is the setup bottleneck at POOL ≥ 1000).
   const tokens = [];
-  for (let i = 0; i < POOL; i++) {
-    const email = `hot-${stamp}-${i}@test.invalid`;
-    const reg = register(email, password);
-    if (reg.status !== 201) {
-      throw new Error(`setup register failed (${reg.status}) for ${email}`);
+  if (!sharedTokens) {
+    const stamp = Date.now();
+    const password = 'TestPass123!';
+    for (let i = 0; i < POOL; i++) {
+      const email = `hot-${stamp}-${i}@test.invalid`;
+      const reg = register(email, password);
+      if (reg.status !== 201) {
+        throw new Error(`setup register failed (${reg.status}) for ${email}`);
+      }
+      const token = login(email, password);
+      if (!token) {
+        throw new Error(`setup login failed for ${email}`);
+      }
+      tokens.push(token);
     }
-    const token = login(email, password);
-    if (!token) {
-      throw new Error(`setup login failed for ${email}`);
-    }
-    tokens.push(token);
   }
 
   return { activityId, tierId, tokens };
@@ -151,9 +199,11 @@ export function churn(data) {
 // ── sellout: reserve-and-hold exactly once per pooled user ───────────────────
 
 export function sellout(data) {
-  // shared-iterations: iterationInTest is a unique 0..POOL-1 index, giving
-  // each pooled user exactly one attempt regardless of which VU runs it.
-  const token = data.tokens[exec.scenario.iterationInTest % data.tokens.length];
+  // iterationInTest is a unique 0..N-1 index in both shared-iterations and
+  // arrival-rate executors, giving each pooled user exactly one attempt
+  // regardless of which VU runs it.
+  const pool = sharedTokens || data.tokens;
+  const token = pool[exec.scenario.iterationInTest % pool.length];
 
   const res = createReservationRaw(data.activityId, data.tierId, token);
   reserveOutcome.add(1, { status: String(res.status) });
@@ -168,6 +218,9 @@ function createReservationRaw(activityId, tierId, token) {
     {
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       tags: { name: 'create_reservation' },
+      // Outlive the server's REQUEST_TIMEOUT so a slow 408 comes back as a
+      // real status instead of racing k6's default 60s into a status-0.
+      timeout: '90s',
     },
   );
 }
