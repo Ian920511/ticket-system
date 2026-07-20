@@ -63,12 +63,22 @@ func sumTiers(tiers []*Tier) (total, confirmed, active, available int) {
 	return
 }
 
-type ActivityRepo struct {
-	db *sql.DB
+// ActivityTierCache is an optional read-through cache for per-activity tier+stock
+// data. A nil cache means reads go straight to Postgres. It is display-only: the
+// sell decision never consults it.
+type ActivityTierCache interface {
+	Load(ctx context.Context, activityIDs []int64, loader func(missIDs []int64) (map[int64][]*Tier, error)) (map[int64][]*Tier, error)
 }
 
-func NewActivityRepo(db *sql.DB) *ActivityRepo {
-	return &ActivityRepo{db: db}
+type ActivityRepo struct {
+	db    *sql.DB
+	cache ActivityTierCache
+}
+
+// NewActivityRepo constructs an ActivityRepo. Pass a nil cache to read tier+stock
+// data directly from Postgres on every request.
+func NewActivityRepo(db *sql.DB, cache ActivityTierCache) *ActivityRepo {
+	return &ActivityRepo{db: db, cache: cache}
 }
 
 // CreateActivity creates a new activity together with its first tier,
@@ -378,6 +388,17 @@ func (r *ActivityRepo) fetchTiersForActivities(ctx context.Context, activityIDs 
 	if len(activityIDs) == 0 {
 		return map[int64][]*Tier{}, nil
 	}
+	if r.cache != nil {
+		return r.cache.Load(ctx, activityIDs, func(missIDs []int64) (map[int64][]*Tier, error) {
+			return r.queryTiersForActivities(ctx, missIDs)
+		})
+	}
+	return r.queryTiersForActivities(ctx, activityIDs)
+}
+
+// queryTiersForActivities is the Postgres read for tier+stock data — the single
+// place the availability formula lives (available = total - confirmed - active).
+func (r *ActivityRepo) queryTiersForActivities(ctx context.Context, activityIDs []int64) (map[int64][]*Tier, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT tt.id, tt.activity_id, tt.name, tt.price_cents, tt.currency,
 		       ts.total_quantity, ts.confirmed_quantity, ts.active_reservations

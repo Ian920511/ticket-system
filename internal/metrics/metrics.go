@@ -87,6 +87,17 @@ var (
 	)
 )
 
+// Stock read-cache metrics
+var (
+	StockCacheTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "stock_cache_total",
+			Help: "Total activity stock read-cache lookups by result (hit, miss, error).",
+		},
+		[]string{"result"},
+	)
+)
+
 // Queue metrics
 var (
 	QueueDepth = prometheus.NewGauge(
@@ -268,6 +279,9 @@ func init() {
 		AuthStatusCacheTotal,
 		AuthRefreshRotationTotal,
 		AuthRefreshRevocationTotal,
+
+		// Stock read-cache
+		StockCacheTotal,
 
 		// Queue
 		QueueDepth,

@@ -37,6 +37,7 @@ import (
 	httpSwagger "github.com/swaggo/http-swagger"
 
 	_ "ticket-system/docs"
+	"ticket-system/internal/cache"
 	"ticket-system/internal/config"
 	httpHandler "ticket-system/internal/http"
 	appmiddleware "ticket-system/internal/http/middleware"
@@ -166,14 +167,6 @@ func main() {
 	// --- Infrastructure ---
 	db := mustConnectDB(cfg, logger)
 
-	// --- Repositories ---
-	reservationRepo := repository.NewReservationRepo(db)
-	activityRepo := repository.NewActivityRepo(db)
-	userRepo := repository.NewUserRepo(db)
-	orderRepo := repository.NewOrderRepo(db)
-	paymentRepo := repository.NewPaymentRepo(db)
-	refreshTokenRepo := repository.NewRefreshTokenRepo(db)
-
 	// --- Redis client ---
 	rdb := newRedisClient(cfg)
 	pingCtx, pingCancel := context.WithTimeout(context.Background(), cfg.RedisDialTimeout+cfg.RedisReadTimeout)
@@ -184,6 +177,21 @@ func main() {
 		os.Exit(1)
 	}
 	defer rdb.Close()
+
+	// --- Repositories ---
+	reservationRepo := repository.NewReservationRepo(db)
+	// Display-only read-through cache for the activity browse/detail endpoints;
+	// nil (disabled) reads tier+stock straight from Postgres. Never used for the
+	// sell decision.
+	var stockCache repository.ActivityTierCache
+	if cfg.StockCacheEnabled {
+		stockCache = cache.NewStockCache(rdb, cfg.StockCacheTTL)
+	}
+	activityRepo := repository.NewActivityRepo(db, stockCache)
+	userRepo := repository.NewUserRepo(db)
+	orderRepo := repository.NewOrderRepo(db)
+	paymentRepo := repository.NewPaymentRepo(db)
+	refreshTokenRepo := repository.NewRefreshTokenRepo(db)
 
 	// --- Queue (metrics → traced decorator stack) ---
 	rawQueue := queue.NewRedisZSetQueue(rdb, cfg.QueueSize, cfg.QueueAdmissionWindow, cfg.QueueWaitLeaseTTL, cfg.QueueProcessingSlotTTL)

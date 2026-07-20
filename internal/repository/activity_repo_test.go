@@ -11,7 +11,7 @@ import (
 )
 
 func newActivityRepo() *repository.ActivityRepo {
-	return repository.NewActivityRepo(testDB)
+	return repository.NewActivityRepo(testDB, nil)
 }
 
 // defaultTier is a convenience TierInput for tests that don't care about

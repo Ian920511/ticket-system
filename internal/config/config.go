@@ -57,6 +57,9 @@ type Config struct {
 
 	AuthStatusCacheTTL time.Duration
 
+	StockCacheEnabled bool
+	StockCacheTTL     time.Duration
+
 	PaymentWebhookSecret string
 
 	RateLimitEnabled             bool
@@ -154,6 +157,9 @@ func Load() Config {
 		RefreshTokenRetention:       getEnvDuration("REFRESH_TOKEN_RETENTION", 720*time.Hour),
 
 		AuthStatusCacheTTL: getEnvDuration("AUTH_STATUS_CACHE_TTL", 30*time.Second),
+
+		StockCacheEnabled: getEnvBool("STOCK_CACHE_ENABLED", true),
+		StockCacheTTL:     getEnvDuration("STOCK_CACHE_TTL", 10*time.Second),
 
 		PaymentWebhookSecret: webhookSecret,
 

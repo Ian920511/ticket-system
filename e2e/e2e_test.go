@@ -145,7 +145,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 	rawQueue := queue.NewRedisZSetQueue(rdb, 100, 8, 6*time.Second, 10*time.Second)
 
 	reservationRepo := repository.NewReservationRepo(testDB)
-	activityRepo := repository.NewActivityRepo(testDB)
+	activityRepo := repository.NewActivityRepo(testDB, nil)
 	userRepo := repository.NewUserRepo(testDB)
 	paymentRepo := repository.NewPaymentRepo(testDB)
 	orderRepo := repository.NewOrderRepo(testDB)
