@@ -4,8 +4,49 @@ A high-concurrency ticket reservation system built to explore correctness, perfo
 
 ---
 
+## 🎯 Start Here — 5-Minute Tour
+
+**The one hard problem this project solves: never oversell a ticket, no matter the concurrency.**
+
+Proven under load: **3,000 users racing for 1,000 tickets → exactly 1,000 succeed, 2,000 get a
+clean "sold out", and zero 5xx / timeouts / hung requests.** Re-run as a 30,000-arrival spike at
+400 req/s with *production* queue settings — same exact-sellout result, still zero overselling.
+After every run, SQL confirms the stock counter equals the actual reservation rows and there are
+zero invariant violations. *(see `docs/experiments.md` → "Sellout at Scale", 2026-07-14)*
+
+**See it for yourself in ~30 seconds:** with the stack running (`docker compose up -d`), run
+`make demo-sellout` — it fires a concurrent reservation burst at a fresh small-stock tier and
+prints the SQL proof that exactly the stock sells and zero overselling occurs.
+
+If you only read three things, read these:
+
+1. **The atomic sell decision.** Availability check and reservation increment happen in a single
+   SQL statement — a conditional `UPDATE ticket_stock SET active_reservations = active_reservations + n
+   WHERE (total_quantity - confirmed_quantity - active_reservations) >= n`. Zero rows affected means
+   sold out, not a system error. → [`internal/repository/reservation_repo.go`](internal/repository/reservation_repo.go)
+
+2. **The database physically cannot oversell — even if the app logic is wrong.** A
+   `CHECK (active_reservations + confirmed_quantity <= total_quantity)` constraint on `ticket_stock`
+   is the hard backstop under the atomic UPDATE. →
+   [`migrations/20260320000001_create_ticket_stock.sql`](migrations/20260320000001_create_ticket_stock.sql)
+
+3. **A real Postgres MVCC race, found and fixed.** The sell check is a single-row counter, not a
+   cross-table `COUNT(*)` — because Postgres's EvalPlanQual re-check of a blocked `UPDATE` re-reads
+   the locked row but *not* a correlated subquery against another table, which could let a stale
+   availability check slip through and oversell. Reproduced deterministically with `pg_sleep`. →
+   [`docs/decisions.md`](docs/decisions.md) (Decision 27); test
+   `TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck` in
+   [`internal/repository/reservation_repo_test.go`](internal/repository/reservation_repo_test.go)
+
+Want more? [Architecture](#system-architecture) · [Run it in 3 steps](#quick-start) ·
+[Testing](#testing). Full engineering narrative lives in `docs/decisions.md` (30 ADRs) and
+`docs/roadmap.md`.
+
+---
+
 ## Table of Contents
 
+- [Start Here — 5-Minute Tour](#-start-here--5-minute-tour)
 - [System Architecture](#system-architecture)
 - [Tech Stack](#tech-stack)
 - [Quick Start](#quick-start)

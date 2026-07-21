@@ -156,7 +156,7 @@ k8s-dev-down:
 # constants inside scripts/backup.sh rather than Makefile/.env vars.
 BACKUP_DIR ?= backups
 
-.PHONY: backup restore-drill
+.PHONY: backup restore-drill demo-sellout
 
 # Dumps the *dev* postgres service (5432, persistent pgdata volume). Read-only
 # against its source (pg_dump never mutates), safe to run anytime.
@@ -168,6 +168,13 @@ backup:
 # in scripts/restore-drill.sh, not configurable via this target.
 restore-drill:
 	BACKUP_DIR="$(BACKUP_DIR)" TEST_DATABASE_URL="$(TEST_DATABASE_URL)" ./scripts/restore-drill.sh
+
+# 30-second no-oversell demo: fires a concurrent reservation burst at a fresh
+# small-stock tier on the running dev stack, then proves in SQL that exactly the
+# stock sold and zero overselling occurred. Needs 'docker compose up -d', curl, jq.
+# Tunable: STOCK, BUYERS, ATTEMPTS (e.g. STOCK=3 BUYERS=4 ATTEMPTS=4 make demo-sellout).
+demo-sellout:
+	./scripts/demo-sellout.sh
 
 # --- Observability / Alerting (R-24): Prometheus rules + Alertmanager + Grafana dashboards ---
 # Pinned to match the versions installed in ci.yml's lint job — bump both together.
