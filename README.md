@@ -39,8 +39,7 @@ If you only read three things, read these:
    [`internal/repository/reservation_repo_test.go`](internal/repository/reservation_repo_test.go)
 
 Want more? [Architecture](#system-architecture) · [Run it in 3 steps](#quick-start) ·
-[Testing](#testing). Full engineering narrative lives in `docs/decisions.md` (30 ADRs) and
-`docs/roadmap.md`.
+[Testing](#testing). Full engineering narrative lives in `docs/decisions.md` (30 ADRs).
 
 ---
 

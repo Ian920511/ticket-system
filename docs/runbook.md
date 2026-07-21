@@ -155,6 +155,13 @@ openssl rand -hex 32
 | `REFRESH_TOKEN_RETENTION` | `720h` | How long expired/used/revoked refresh_tokens rows are kept before being purged |
 | `AUTH_STATUS_CACHE_TTL` | `30s` | TTL for RequireActive/RequireAdmin's in-process user-status+role cache (ban/demotion delay SLO) |
 
+### Stock Read Cache (display-only)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `STOCK_CACHE_ENABLED` | `true` | Redis read-through cache for activity browse/detail tier+stock reads. Display-only: the sell decision never consults it — reservation creation stays on the Postgres conditional UPDATE |
+| `STOCK_CACHE_TTL` | `10s` | Upper bound on displayed-stock staleness; on any Redis error reads degrade to Postgres directly |
+
 ### Logging
 
 | Variable | Default | Options |
