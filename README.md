@@ -81,7 +81,8 @@ Client Request
 │  4. Max Body Size (1 MB)                                │
 │  5. Prometheus Metrics                                  │
 │  6. Structured Logger                                   │
-│  7. RequireAuth → RequireActive → RequireAdmin (route)  │
+│  7. Panic Recoverer (innermost, so 5–6 observe the 500) │
+│  8. RequireAuth → RequireActive → RequireAdmin (route)  │
 └───────────────────┬─────────────────────────────────────┘
                     │
                     ▼
@@ -168,13 +169,13 @@ Background cleanup (every 5s):
 
 | Layer | Technology |
 |-------|-----------|
-| Language | Go 1.24 |
+| Language | Go 1.26 |
 | Database | PostgreSQL 16 (goose migrations) |
 | Cache / Queue | Redis 7 |
 | HTTP Router | chi v5 |
 | Auth | JWT (golang-jwt/jwt/v5), bcrypt |
 | Metrics | Prometheus (client_golang) |
-| Tracing | OpenTelemetry v1.40 → Jaeger |
+| Tracing | OpenTelemetry v1.44 → Jaeger |
 | API Docs | Swagger / swaggo |
 | Load Testing | k6 (Grafana) |
 | Containerization | Docker + Docker Compose |
@@ -187,7 +188,7 @@ Background cleanup (every 5s):
 
 - Docker + Docker Compose
 - `jq` (used by the curl examples below)
-- Go 1.24+ (only needed for seeding demo data and running tests)
+- Go 1.26+ (only needed for seeding demo data and running tests)
 
 ### 1. Create `.env` and set real secrets
 
@@ -565,6 +566,10 @@ Metrics are served on a separate port from the API to prevent scraping from skew
 | `http_request_duration_seconds` | Histogram | Request latency (buckets: 1ms–5s) |
 | `http_requests_in_flight` | Gauge | Current concurrent requests |
 | `http_rate_limited_requests_total` | Counter | Rate-limited rejections by path |
+| `auth_status_cache_total` | Counter | Auth-state cache lookups: `hit`/`miss` |
+| `auth_refresh_rotation_total` | Counter | Refresh token rotations: `rotated`/`reuse_detected`/`banned`/`invalid` |
+| `auth_refresh_revocation_total` | Counter | Refresh token revocations by reason: `ban`/`demotion`/`logout`/`reuse_detected` |
+| `stock_cache_total` | Counter | Activity stock read-cache lookups: `hit`/`miss`/`error` |
 | `queue_depth` | Gauge | Tokens currently waiting in queue |
 | `queue_enqueue_total` | Counter | Enqueue results: `success`/`queue_full`/`closed` |
 | `queue_wait_duration_seconds` | Histogram | Time from enqueue to WaitTurn |
@@ -572,7 +577,11 @@ Metrics are served on a separate port from the API to prevent scraping from skew
 | `reservation_confirm_total` | Counter | Confirm outcomes: success/expired/drift/error |
 | `reservation_cancel_total` | Counter | Cancel outcomes: success/already_confirmed/expired/error |
 | `reservation_expired_total` | Counter | Cumulative expirations from cleanup |
+| `checkout_total` | Counter | Checkout attempts by result |
+| `refund_total` | Counter | Refund initiation attempts by result |
+| `webhook_events_total` | Counter | Payment webhook events: `success`/`replay`/`no_op`/`invalid_signature`/`unknown_event_type`/`error` |
 | `counter_drift_reconcile_total` | Counter | Activity counter corrections by cleanup service |
+| `counter_reconcile_failed_total` | Counter | Counter corrections rejected by the stock CHECK constraint (manual intervention required) |
 | `http_response_size_bytes` | Histogram | HTTP response body size in bytes |
 | `cleanup_expired_per_run` | Histogram | Reservations expired per cleanup tick |
 | `cleanup_tick_duration_seconds` | Histogram | Wall-clock time per cleanup tick |
@@ -684,6 +693,7 @@ This creates: `admin@ticket.test` / `Admin123!` (admin), `user1-3@ticket.test` /
 | `DB_MAX_OPEN_CONNS` | `50` | Max open connections in pool |
 | `DB_MAX_IDLE_CONNS` | `10` | Max idle connections in pool |
 | `DB_CONN_MAX_LIFETIME` | `30m` | Connection max lifetime |
+| `DB_CONN_MAX_IDLE_TIME` | `5m` | How long a connection may sit idle before being closed |
 
 ### Redis
 
@@ -731,20 +741,33 @@ queue-side timeout. See `docs/experiments.md` for measurements.
 | `CLEANUP_BATCH_SIZE` | `100` | Rows processed per cleanup tick |
 | `CLEANUP_RUN_TIMEOUT` | `4s` | Per-tick context timeout for the cleanup loop |
 
+### Stock Read Cache
+
+Redis read-through cache for activity browse/detail tier+stock reads. Display-only:
+the sell decision never consults it (the Postgres conditional UPDATE remains the sole
+authority), so a stale entry can at worst show a slightly optimistic "tickets left"
+number for up to `STOCK_CACHE_TTL`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `STOCK_CACHE_ENABLED` | `true` | Enable the read-through cache for `GET /v1/activities*` stock numbers |
+| `STOCK_CACHE_TTL` | `10s` | Cache entry lifetime (staleness upper bound) |
+
 ### Rate Limiting
 
-Three independent Redis-backed (Lua-script atomic) fixed-window buckets, each with its own key namespace:
+Four independent Redis-backed (Lua-script atomic) fixed-window buckets, each with its own key namespace:
 
 - **`auth`** (per-IP): `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh`.
-- **`default`** (per authenticated user ID): `GET /v1/users/me`, `POST /v1/reservations/{id}/confirm`, `POST /v1/reservations/{id}/checkout`, `DELETE /v1/reservations/{id}`, `POST /v1/orders/{id}/refund`, and the admin-only write routes (`POST /v1/activities`, `PUT /v1/activities/{id}`, `POST /v1/users/{id}/role`, `POST`/`DELETE /v1/users/{id}/ban`).
+- **`public`** (per-IP): the unauthenticated read routes `GET /v1/activities` and `GET /v1/activities/{id}` — IP-keyed because there is no user identity before `RequireAuth`, and namespaced separately so browsing never eats the `auth` bucket's login allowance. Shares `RATE_LIMIT_REQUESTS`/`RATE_LIMIT_WINDOW` with `auth`/`default`.
+- **`default`** (per authenticated user ID): `GET /v1/users/me`, `GET /v1/reservations/{id}`, `GET /v1/orders`, `POST /v1/reservations/{id}/confirm`, `POST /v1/reservations/{id}/checkout`, `DELETE /v1/reservations/{id}`, `POST /v1/orders/{id}/refund`, and the admin-only routes (`POST /v1/activities`, `PUT /v1/activities/{id}`, `GET /v1/admin/users`, `POST /v1/users/{id}/role`, `POST`/`DELETE /v1/users/{id}/ban`).
 - **`reservation`** (per authenticated user ID): `POST /v1/reservations` only — sized more generously than `default` since it's the only route that interacts with the admission queue, and a saturated sale legitimately drives a higher per-user retry rate (limit co-designed with queue capacity).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RATE_LIMIT_ENABLED` | `true` | Enable rate limiting |
-| `RATE_LIMIT_REQUESTS` | `10` | Requests allowed per window, `auth`/`default` buckets |
-| `RATE_LIMIT_WINDOW` | `1m` | Fixed window duration, `auth`/`default` buckets |
-| `RATE_LIMIT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers (`auth` bucket only — user-keyed buckets can't be IP-spoofed) |
+| `RATE_LIMIT_REQUESTS` | `10` | Requests allowed per window, `auth`/`public`/`default` buckets |
+| `RATE_LIMIT_WINDOW` | `1m` | Fixed window duration, `auth`/`public`/`default` buckets |
+| `RATE_LIMIT_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers (IP-keyed `auth`/`public` buckets only — user-keyed buckets can't be IP-spoofed) |
 | `RATE_LIMIT_RESERVATION_REQUESTS` | `90` | Requests allowed per window, `reservation` bucket |
 | `RATE_LIMIT_RESERVATION_WINDOW` | `1m` | Fixed window duration, `reservation` bucket |
 
@@ -753,6 +776,10 @@ Three independent Redis-backed (Lua-script atomic) fixed-window buckets, each wi
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `JWT_EXPIRY` | `15m` | Access token lifetime (short by design, R-26; sessions continue via refresh tokens) |
+| `REFRESH_TOKEN_TTL` | `720h` | How long a refresh token chain stays usable before forcing a full re-login |
+| `REFRESH_TOKEN_CLEANUP_INTERVAL` | `1h` | How often the background sweep deletes rows past their retention window |
+| `REFRESH_TOKEN_RETENTION` | `720h` | How long expired/used/revoked rows are kept after expiry before being purged |
+| `AUTH_STATUS_CACHE_TTL` | `30s` | In-process TTL cache for RequireActive/RequireAdmin's user-status+role check; bans/demotions still revoke refresh tokens immediately |
 
 ### Payment
 
