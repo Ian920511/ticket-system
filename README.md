@@ -1,5 +1,10 @@
 # Ticket Ordering System
 
+[![CI](https://github.com/Ian920511/ticket-system/actions/workflows/ci.yml/badge.svg)](https://github.com/Ian920511/ticket-system/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/Ian920511/ticket-system/actions/workflows/codeql.yml/badge.svg)](https://github.com/Ian920511/ticket-system/actions/workflows/codeql.yml)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A high-concurrency ticket reservation system built to explore correctness, performance, and system stability under extreme load. Built iteratively using a failure-driven approach — starting from a broken naive implementation and evolving toward a production-grade design.
 
 ---
