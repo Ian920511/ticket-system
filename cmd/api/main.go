@@ -243,27 +243,33 @@ func main() {
 	paymentHandler := httpHandler.NewPaymentHandler(paymentProvider, paymentRepo, "mock", logger)
 
 	// --- Rate limiters (R-28) ---
-	// Three buckets, each with its own Redis key namespace: "auth" (per-IP,
-	// pre-login routes), "default" (per-user, the general authenticated
-	// write bucket), and "reservation" (per-user, POST /reservations only —
-	// sized more generously than "default" because it's the only route that
-	// interacts with the admission queue, and the server's own
-	// Retry-After: 1 guidance on 429/408 implies a materially higher
-	// legitimate retry rate than other routes; see roadmap.md R-28). When
-	// disabled, all three stay no-ops so every route below can use the same
-	// unconditional r.With(...) call.
+	// Four buckets, each with its own Redis key namespace: "auth" (per-IP,
+	// pre-login routes), "public" (per-IP, unauthenticated read routes —
+	// user-keyed limiting is meaningless before RequireAuth, and sharing the
+	// auth bucket would let browsing eat the login allowance), "default"
+	// (per-user, the general authenticated bucket), and "reservation"
+	// (per-user, POST /reservations only — sized more generously than
+	// "default" because it's the only route that interacts with the
+	// admission queue, and the server's own Retry-After: 1 guidance on
+	// 429/408 implies a materially higher legitimate retry rate than other
+	// routes; see roadmap.md R-28). When disabled, all four stay no-ops so
+	// every route below can use the same unconditional r.With(...) call.
 	noopMiddleware := func(next http.Handler) http.Handler { return next }
 	authRateLimiter := noopMiddleware
+	publicRateLimiter := noopMiddleware
 	defaultRateLimiter := noopMiddleware
 	reservationRateLimiter := noopMiddleware
 	if cfg.RateLimitEnabled {
 		auth := appmiddleware.NewRedisRateLimiter(rdb, cfg.RateLimitRequests, cfg.RateLimitWindow, cfg.RateLimitTrustProxy)
+		pub := appmiddleware.NewRedisIPRateLimiter(rdb, "public", cfg.RateLimitRequests, cfg.RateLimitWindow, cfg.RateLimitTrustProxy)
 		def := appmiddleware.NewRedisUserRateLimiter(rdb, "default", cfg.RateLimitRequests, cfg.RateLimitWindow)
 		res := appmiddleware.NewRedisUserRateLimiter(rdb, "reservation", cfg.RateLimitReservationRequests, cfg.RateLimitReservationWindow)
 		auth.StartCleanup(ctx, 5*time.Minute)
+		pub.StartCleanup(ctx, 5*time.Minute)
 		def.StartCleanup(ctx, 5*time.Minute)
 		res.StartCleanup(ctx, 5*time.Minute)
 		authRateLimiter = auth.Middleware()
+		publicRateLimiter = pub.Middleware()
 		defaultRateLimiter = def.Middleware()
 		reservationRateLimiter = res.Middleware()
 	}
@@ -312,8 +318,8 @@ func main() {
 		// revokes the single token presented — the same "no amplification"
 		// shape as the authenticated write routes below.
 		r.Post("/logout", authHandler.Logout)
-		r.Get("/activities", activityHandler.ListActivities)
-		r.Get("/activities/{id}", activityHandler.GetActivity)
+		r.With(publicRateLimiter).Get("/activities", activityHandler.ListActivities)
+		r.With(publicRateLimiter).Get("/activities/{id}", activityHandler.GetActivity)
 		// Webhooks come from the payment provider's servers, not a logged-in
 		// user — authenticated via signature, not RequireAuth/RequireActive.
 		r.Post("/payments/webhook", paymentHandler.Webhook)
@@ -326,9 +332,9 @@ func main() {
 			r.With(defaultRateLimiter).Get("/users/me", userHandler.GetMe)
 			r.With(defaultRateLimiter).Post("/reservations/{id}/confirm", reservationHandler.ConfirmReservation)
 			r.With(defaultRateLimiter).Post("/reservations/{id}/checkout", reservationHandler.Checkout)
-			r.Get("/reservations/{id}", reservationHandler.GetReservation)
+			r.With(defaultRateLimiter).Get("/reservations/{id}", reservationHandler.GetReservation)
 			r.With(defaultRateLimiter).Delete("/reservations/{id}", reservationHandler.CancelReservation)
-			r.Get("/orders", orderHandler.GetOrders)
+			r.With(defaultRateLimiter).Get("/orders", orderHandler.GetOrders)
 			r.With(defaultRateLimiter).Post("/orders/{id}/refund", orderHandler.Refund)
 		})
 
@@ -342,7 +348,7 @@ func main() {
 			r.With(defaultRateLimiter).Post("/activities/{id}/tiers", activityHandler.CreateTier)
 			r.With(defaultRateLimiter).Put("/activities/{id}/tiers/{tierId}", activityHandler.UpdateTier)
 			r.With(defaultRateLimiter).Post("/users/{id}/role", userHandler.UpdateUserRole)
-			r.Get("/admin/users", userHandler.ListUsers)
+			r.With(defaultRateLimiter).Get("/admin/users", userHandler.ListUsers)
 			r.With(defaultRateLimiter).Post("/users/{id}/ban", userHandler.BanUser)
 			r.With(defaultRateLimiter).Delete("/users/{id}/ban", userHandler.UnbanUser)
 		})

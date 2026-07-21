@@ -103,7 +103,16 @@ type RedisRateLimiter struct {
 //   - window:     duration of each fixed window
 //   - trustProxy: if true, read client IP from X-Real-IP / X-Forwarded-For first
 func NewRedisRateLimiter(rdb *redis.Client, limit int, window time.Duration, trustProxy bool) *RedisRateLimiter {
-	return newRedisRateLimiter(rdb, "ip", limit, window, ipKeyFunc(trustProxy))
+	return NewRedisIPRateLimiter(rdb, "ip", limit, window, trustProxy)
+}
+
+// NewRedisIPRateLimiter constructs an IP-keyed RedisRateLimiter with its own
+// bucket namespace. Use this for unauthenticated routes that must not share
+// counters with the auth limiter's "ip" bucket — a user-keyed limiter is no
+// alternative there, since without RequireAuth every caller would collapse
+// into one shared "" key.
+func NewRedisIPRateLimiter(rdb *redis.Client, bucket string, limit int, window time.Duration, trustProxy bool) *RedisRateLimiter {
+	return newRedisRateLimiter(rdb, bucket, limit, window, ipKeyFunc(trustProxy))
 }
 
 // NewRedisUserRateLimiter constructs a RedisRateLimiter keyed by the

@@ -17,6 +17,7 @@ import (
 	apphttp "ticket-system/internal/http"
 	httpmw "ticket-system/internal/http/middleware"
 	"ticket-system/internal/metrics"
+	"ticket-system/internal/repository"
 )
 
 // newRLMiddleware creates a RedisRateLimiter backed by miniredis for wiring tests.
@@ -289,4 +290,123 @@ func TestRateLimitWiring_GetMe(t *testing.T) {
 	if code := send(); code != http.StatusTooManyRequests {
 		t.Errorf("expected 429 after limit, got %d", code)
 	}
+}
+
+// newPublicRLMiddleware mirrors newRLMiddleware but builds the IP-keyed
+// "public" bucket used by the unauthenticated read routes.
+func newPublicRLMiddleware(t *testing.T, limit int) func(http.Handler) http.Handler {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { rdb.Close() })
+	return httpmw.NewRedisIPRateLimiter(rdb, "public", limit, time.Minute, false).Middleware()
+}
+
+func TestRateLimitWiring_ListActivities(t *testing.T) {
+	const limit = 3
+	rl := newPublicRLMiddleware(t, limit)
+	handler := apphttp.NewActivityHandler(&mockActivityRepository{}, noopLogger())
+	r := chi.NewRouter()
+	// No authInjectMW: this route is public in main.go, keyed by IP.
+	r.With(rl).Get("/activities", handler.ListActivities)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/activities", nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_GetActivity(t *testing.T) {
+	const limit = 3
+	rl := newPublicRLMiddleware(t, limit)
+	handler := apphttp.NewActivityHandler(&mockActivityRepository{}, noopLogger())
+	r := chi.NewRouter()
+	r.With(rl).Get("/activities/{id}", handler.GetActivity)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/activities/1", nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+// TestRateLimitWiring_PublicBucket_IsolatedPerIP guards the reason "public"
+// is IP-keyed rather than user-keyed: without RequireAuth every caller would
+// share one "" user key, so a second IP must still be admitted after the
+// first IP is exhausted.
+func TestRateLimitWiring_PublicBucket_IsolatedPerIP(t *testing.T) {
+	const limit = 2
+	rl := newPublicRLMiddleware(t, limit)
+	handler := apphttp.NewActivityHandler(&mockActivityRepository{}, noopLogger())
+	r := chi.NewRouter()
+	r.With(rl).Get("/activities", handler.ListActivities)
+
+	send := func(remoteAddr string) int {
+		req := httptest.NewRequest(http.MethodGet, "/activities", nil)
+		req.RemoteAddr = remoteAddr
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		return rr.Code
+	}
+
+	for i := 0; i < limit; i++ {
+		if code := send("1.2.3.4:9000"); code == http.StatusTooManyRequests {
+			t.Fatalf("request %d: got 429 before limit reached", i+1)
+		}
+	}
+	if code := send("1.2.3.4:9000"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for exhausted IP, got %d", code)
+	}
+	if code := send("5.6.7.8:9000"); code == http.StatusTooManyRequests {
+		t.Errorf("different IP got 429: public bucket is not isolated per IP")
+	}
+}
+
+func TestRateLimitWiring_GetReservation(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	// getReservation must be non-nil: the handler dereferences the returned
+	// reservation, and this test only cares about the 429 wiring.
+	svc := &mockReservationService{getReservation: &repository.Reservation{}}
+	handler := apphttp.NewReservationHandler(svc, testRequestTimeout, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Get("/reservations/{id}", handler.GetReservation)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/reservations/"+uuid.New().String(), nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_GetOrders(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewOrderHandler(&mockOrderRepository{}, &mockOrderService{}, testRequestTimeout, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Get("/orders", handler.GetOrders)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/orders", nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
+}
+
+func TestRateLimitWiring_ListUsers(t *testing.T) {
+	const limit = 3
+	rl := newRLMiddleware(t, limit)
+	handler := apphttp.NewUserHandler(&mockUserProfileRepository{}, noopLogger())
+	r := chi.NewRouter()
+	r.Use(authInjectMW)
+	r.With(rl).Get("/admin/users", handler.ListUsers)
+
+	sendN(t, r, limit, func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/admin/users", nil)
+		req.RemoteAddr = "1.2.3.4:9000"
+		return req
+	})
 }
