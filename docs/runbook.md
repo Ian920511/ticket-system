@@ -641,6 +641,27 @@ Cluster migration would need to redesign them. Per-replica DB pool budget when s
 `DB_MAX_OPEN_CONNS ≈ (max_connections − headroom) / N` (see experiments.md "Dual-Replica
 Connection Budget"; N=2 → 45, validated live).
 
+**N is the replica *ceiling*, not the current count.** `DB_MAX_OPEN_CONNS` is per replica, so
+under an autoscaler the binding constraint is `maxReplicas`, not `minReplicas` — and getting this
+backwards fails at the worst possible moment, because an autoscaler only scales up under load.
+The first `sorry, too many clients already` therefore arrives at peak traffic, when the extra
+replicas that caused it are also the ones you most need.
+
+`overlays/prod` overrides the base value for exactly this reason: its HPA allows 4, so it budgets
+`(100 − 10) / 4 = 22` rather than base's `45` (correct only for a fixed pair). Both files carry a
+comment pointing at the other, since the two numbers are meaningless apart. Verify after any
+change to either — kustomize is declarative, so read the built output rather than the source:
+
+```bash
+kubectl kustomize deploy/k8s/overlays/prod | grep -E 'DB_MAX_OPEN_CONNS|maxReplicas'
+# maxReplicas × DB_MAX_OPEN_CONNS + headroom must stay ≤ max_connections
+```
+
+Past a ceiling of 4, raising it further needs either a larger `max_connections` (each Postgres
+connection is a backend process, so this trades RAM and context-switching for concurrency) or a
+transaction pooler such as PgBouncer, which decouples app-side connection count from backend
+capacity entirely. Neither is currently deployed.
+
 ---
 
 ## 8. Monitoring & Observability

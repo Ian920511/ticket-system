@@ -32,9 +32,31 @@ patches:
         path: /spec/template/spec/containers/0/imagePullPolicy
         value: Always
 
-# Real deployments should not run with rate limiting off.
 configMapGenerator:
   - name: ticket-config
     behavior: merge
     literals:
+      # Real deployments should not run with rate limiting off.
       - RATE_LIMIT_ENABLED=true
+      # Derived from hpa.yaml's maxReplicas, NOT from minReplicas: this is a
+      # per-replica cap, so the binding constraint is the largest the
+      # Deployment can ever grow to. (100 - 10 headroom) / 4 = 22.
+      #
+      # base/config.env's 45 is correct for a fixed pair of replicas but wrong
+      # here — at maxReplicas=4 it budgets 180 connections against a
+      # max_connections of 100, so the instant the HPA scaled up Postgres would
+      # start refusing clients, at peak traffic, which is the only time the HPA
+      # ever fires.
+      #
+      # Extends R-18's own per-replica table (N=1→90, N=2→45, N=3→30) by the
+      # same (100 - 10)/N formula. 22 is below the 25 that R-18 measured as too
+      # tight, but that measurement was one replica absorbing all traffic;
+      # four replicas at 22 is 88 connections in aggregate, comfortably above
+      # the 50 that sweep recommended for a single instance. R-18's own closing
+      # note still stands: re-sweep rather than trust the formula, once a real
+      # multi-replica deployment exists to sweep against.
+      #
+      # Raising maxReplicas past 4 needs one of: a larger max_connections, or a
+      # transaction pooler (PgBouncer) so app-side connection count stops being
+      # bounded by backend capacity at all.
+      - DB_MAX_OPEN_CONNS=22

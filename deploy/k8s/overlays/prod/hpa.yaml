@@ -21,6 +21,15 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: ticket-api
+  # maxReplicas is load-bearing beyond autoscaling: DB_MAX_OPEN_CONNS is a
+  # per-replica cap, so the database connection budget is derived from this
+  # number, not from minReplicas. kustomization.yaml sets it to
+  # (max_connections - headroom) / maxReplicas = (100 - 10) / 4 = 22.
+  #
+  # Raising maxReplicas without re-deriving that value overcommits Postgres,
+  # and it fails at the worst moment — the HPA only scales up under load, so
+  # the first "sorry, too many clients already" arrives at peak traffic.
+  # Change both together, or neither.
   minReplicas: 2
   maxReplicas: 4
   metrics:
