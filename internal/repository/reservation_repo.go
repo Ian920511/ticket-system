@@ -193,6 +193,21 @@ func (r *ReservationRepo) CreateReservation(ctx context.Context, activityID int6
 	`, id, activityID, tierID, userID, int64(ttl.Seconds()), quantity)
 
 	if err != nil {
+		// idx_reservations_user_tier_active is what actually enforces "one
+		// active reservation per user per tier". The EXISTS guard above is
+		// check-then-act and concurrent callers all clear it, so this is the
+		// real gate and losing it is an ordinary business rejection, not a
+		// system error — same outcome the guard produces, so the caller sees
+		// one consistent error either way. Matched by constraint name so an
+		// unrelated unique violation still surfaces as an error.
+		// The whole transaction rolls back with it, which is what returns this
+		// caller's already-applied ticket_stock increment.
+		if pqErr, ok := err.(*pq.Error); ok &&
+			pqErr.Code == "23505" && pqErr.Constraint == "idx_reservations_user_tier_active" {
+			span.RecordError(appErr.ErrAlreadyPurchased)
+			span.SetStatus(codes.Error, appErr.ErrAlreadyPurchased.Error())
+			return uuid.Nil, appErr.ErrAlreadyPurchased
+		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return uuid.Nil, err

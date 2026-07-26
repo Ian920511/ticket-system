@@ -232,6 +232,120 @@ func TestCreateReservation_DuplicateActiveReservation(t *testing.T) {
 	}
 }
 
+// TestConcurrentCreateReservation_SameUserSameTier_AtMostOneActive is the
+// concurrent counterpart of TestCreateReservation_DuplicateActiveReservation
+// above, which only covers the sequential case.
+//
+// "One active reservation per user per tier" is checked by a SELECT EXISTS in
+// CreateReservation and then acted on by a separate INSERT. Under concurrency
+// every caller's EXISTS can observe the pre-insert state and pass, so the rule
+// has to be backed by a database constraint — the project's own standing rule
+// (CLAUDE.md: idempotency "using database constraints, not application
+// memory"). The UNIQUE partial index on reservations covered only
+// status='confirmed'; nothing covered status='active'.
+//
+// In production the Redis queue's per-user SETNX serialises one caller's
+// in-flight requests and hides this, but that is an application-layer guard on
+// a different datastore: it disappears the moment anything reaches the
+// repository without going through the queue. Repository tests do exactly
+// that, which is why this gap is visible here and nowhere else.
+func TestConcurrentCreateReservation_SameUserSameTier_AtMostOneActive(t *testing.T) {
+	truncateAll(t)
+
+	const racers = 4
+	// Stock deliberately exceeds the racer count: the point is the per-user
+	// rule, not the stock guard. If stock were the limit, it would mask the
+	// defect by rejecting the extra callers for the wrong reason.
+	activityID, tierID := insertActivity(t, racers*2)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Deterministic, not timing-luck. CreateReservation runs its EXISTS guard
+	// (statement 2) before it touches ticket_stock (statement 5), so holding
+	// the stock row's lock externally parks every caller *after* it has passed
+	// the guard and *before* any of them can commit — which is exactly the
+	// interleaving the guard fails to survive. Racing the callers without this
+	// blocker leaves the window open for well under a millisecond and the
+	// defect hides.
+	blocker, err := testDB.Begin()
+	if err != nil {
+		t.Fatalf("begin blocker tx: %v", err)
+	}
+	var locked int
+	if err := blocker.QueryRow(
+		`SELECT active_reservations FROM ticket_stock WHERE activity_id = $1 AND tier_id = $2 FOR UPDATE`,
+		activityID, tierID,
+	).Scan(&locked); err != nil {
+		t.Fatalf("blocker lock: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, racers)
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = repo.CreateReservation(ctx, activityID, tierID, userID, 30*time.Second, 1)
+		}(i)
+	}
+
+	// Let every caller clear its EXISTS guard and pile up on the stock row.
+	time.Sleep(300 * time.Millisecond)
+	if err := blocker.Rollback(); err != nil {
+		t.Fatalf("blocker rollback: %v", err)
+	}
+	wg.Wait()
+
+	created, rejected := 0, 0
+	var unexpected []error
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			created++
+		case errors.Is(err, appErr.ErrAlreadyPurchased):
+			rejected++
+		default:
+			unexpected = append(unexpected, err)
+		}
+	}
+
+	var activeRows int
+	if err := testDB.QueryRow(
+		`SELECT COUNT(*) FROM reservations WHERE user_id = $1 AND tier_id = $2 AND status = 'active'`,
+		userID, tierID,
+	).Scan(&activeRows); err != nil {
+		t.Fatalf("count active reservations: %v", err)
+	}
+
+	// Assertion 1 — the rule itself, counted from rows.
+	if activeRows > 1 {
+		t.Errorf(`DUPLICATE ACTIVE RESERVATIONS: user holds %d active reservations on tier %d,
+but the rule is one per user per tier. %d of %d concurrent callers were admitted.
+The SELECT EXISTS guard is check-then-act: every caller observed the pre-insert
+state and passed, and no database constraint covers status='active'.`,
+			activeRows, tierID, created, racers)
+	}
+
+	// Assertion 2 — rejections must be the business error, never a raw driver
+	// error. A bare unique-violation surfacing here would reach the client as
+	// a 500 instead of the 409 this condition already has a mapping for.
+	if len(unexpected) > 0 {
+		t.Errorf("expected only ErrAlreadyPurchased rejections, got %d other error(s): %v",
+			len(unexpected), unexpected)
+	}
+
+	// Assertion 3 — losing callers must not leak stock. Each caller increments
+	// active_reservations before inserting, so a rejected insert has to roll
+	// that back with it or the counter drifts above reality (false sold-out).
+	counter := readStockCounter(t, activityID, tierID)
+	real := readRealActive(t, tierID)
+	if counter != real {
+		t.Errorf("stock counter drifted after rejected concurrent inserts: counter=%d, real active=%d",
+			counter, real)
+	}
+}
+
 func TestCreateReservation_BannedUser(t *testing.T) {
 	truncateAll(t)
 	activityID, activityIDTier := insertActivity(t, 10)
