@@ -21,6 +21,7 @@ type Config struct {
 	QueueProcessingSlotTTL time.Duration
 	ReservationTTL         time.Duration
 	PaymentTTL             time.Duration
+	ReservationMaxHold     time.Duration
 	CleanupInterval        time.Duration
 	CleanupBatchSize       int
 	CleanupRunTimeout      time.Duration
@@ -122,6 +123,7 @@ func Load() Config {
 		QueueProcessingSlotTTL: getEnvDuration("QUEUE_PROCESSING_SLOT_TTL", 10*time.Second),
 		ReservationTTL:         getEnvDuration("RESERVATION_TTL", 30*time.Second),
 		PaymentTTL:             getEnvDuration("PAYMENT_TTL", 5*time.Minute),
+		ReservationMaxHold:     getEnvDuration("RESERVATION_MAX_HOLD", 15*time.Minute),
 		CleanupInterval:        getEnvDuration("CLEANUP_INTERVAL", 5*time.Second),
 		CleanupBatchSize:       getEnvInt("CLEANUP_BATCH_SIZE", 100),
 		CleanupRunTimeout:      getEnvDuration("CLEANUP_RUN_TIMEOUT", 4*time.Second),

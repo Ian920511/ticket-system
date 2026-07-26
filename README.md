@@ -784,6 +784,7 @@ Ceiling](#scaling-ceiling--and-why-more-replicas-dont-raise-it).
 |----------|---------|-------------|
 | `RESERVATION_TTL` | `30s` | Time window to confirm a pending reservation |
 | `PAYMENT_TTL` | `5m` | Payment window after checkout — extends the reservation's existing TTL, reusing the same expiry/cleanup machinery |
+| `RESERVATION_MAX_HOLD` | `15m` | Ceiling on a reservation's **total** lifetime from creation, however many times checkout renews the payment window. Repeat calls still succeed and still return the same order; they just stop buying more time. Without a ceiling, calling checkout on a timer holds stock indefinitely without ever paying |
 | `CLEANUP_INTERVAL` | `5s` | How often expired reservations are cleaned up |
 | `CLEANUP_BATCH_SIZE` | `100` | Rows processed per cleanup tick |
 | `CLEANUP_RUN_TIMEOUT` | `4s` | Per-tick context timeout for the cleanup loop |

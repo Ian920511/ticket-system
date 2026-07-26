@@ -45,7 +45,7 @@ func (m *mockReservationRepo) CancelReservation(_ context.Context, _ uuid.UUID, 
 	return m.cancelErr
 }
 
-func (m *mockReservationRepo) Checkout(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ time.Duration, _ *uuid.UUID) (repository.CheckoutResult, error) {
+func (m *mockReservationRepo) Checkout(_ context.Context, _ uuid.UUID, _ uuid.UUID, _, _ time.Duration, _ *uuid.UUID) (repository.CheckoutResult, error) {
 	return m.checkoutResult, m.checkoutErr
 }
 
@@ -113,15 +113,15 @@ func fastRetryPolicy(attempts int) retry.Policy {
 }
 
 func newSvc(q queue.Queue, repo *mockReservationRepo) *ReservationService {
-	return NewReservationService(repo, q, 5*time.Minute, noRetryPolicy, &mockPaymentProvider{}, time.Minute)
+	return NewReservationService(repo, q, 5*time.Minute, noRetryPolicy, &mockPaymentProvider{}, time.Minute, time.Hour)
 }
 
 func newSvcWithPolicy(q queue.Queue, repo *mockReservationRepo, p retry.Policy) *ReservationService {
-	return NewReservationService(repo, q, 5*time.Minute, p, &mockPaymentProvider{}, time.Minute)
+	return NewReservationService(repo, q, 5*time.Minute, p, &mockPaymentProvider{}, time.Minute, time.Hour)
 }
 
 func newSvcWithProvider(q queue.Queue, repo *mockReservationRepo, provider *mockPaymentProvider) *ReservationService {
-	return NewReservationService(repo, q, 5*time.Minute, noRetryPolicy, provider, time.Minute)
+	return NewReservationService(repo, q, 5*time.Minute, noRetryPolicy, provider, time.Minute, time.Hour)
 }
 
 // ── CreateReservation tests ───────────────────────────────────────────────────

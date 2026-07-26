@@ -107,7 +107,10 @@ func insertTier(t testing.TB, activityID int64, totalTickets int) int64 {
 	t.Helper()
 	var tierID int64
 	err := testDB.QueryRow(
-		`INSERT INTO ticket_tiers (activity_id, name, price_cents, currency) VALUES ($1, $2, 0, 'TWD') RETURNING id`,
+		// Non-zero by default: money paths compared against a zero amount pass
+		// trivially, so a free fixture ticket would let an amount defect through
+		// unnoticed. Tests needing a specific figure override it (setPriceCents).
+		`INSERT INTO ticket_tiers (activity_id, name, price_cents, currency) VALUES ($1, $2, 150000, 'TWD') RETURNING id`,
 		activityID, fmt.Sprintf("tier-%d", time.Now().UnixNano()),
 	).Scan(&tierID)
 	if err != nil {
@@ -814,7 +817,7 @@ func TestExpireReservationsBatch_AlsoExpiresOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
-	checkout, err := repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
+	checkout, err := repo.Checkout(ctx, resID, userID, 5*time.Minute, time.Hour, nil)
 	if err != nil {
 		t.Fatalf("Checkout: %v", err)
 	}
@@ -2303,7 +2306,7 @@ func TestCheckout_Basic(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
+	result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, time.Hour, nil)
 	if err != nil {
 		t.Fatalf("Checkout: %v", err)
 	}
@@ -2344,7 +2347,7 @@ func TestCheckout_QuantityGreaterThanOne_AmountMultiplied(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
+	result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, time.Hour, nil)
 	if err != nil {
 		t.Fatalf("Checkout: %v", err)
 	}
@@ -2355,7 +2358,7 @@ func TestCheckout_QuantityGreaterThanOne_AmountMultiplied(t *testing.T) {
 		t.Errorf("expected AmountCents=4000 (1000*4), got %d", result.AmountCents)
 	}
 
-	repeat, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
+	repeat, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, time.Hour, nil)
 	if err != nil {
 		t.Fatalf("repeat Checkout: %v", err)
 	}
@@ -2376,11 +2379,11 @@ func TestCheckout_Idempotent_SingleOrder(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	first, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
+	first, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, time.Hour, nil)
 	if err != nil {
 		t.Fatalf("first Checkout: %v", err)
 	}
-	second, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
+	second, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, time.Hour, nil)
 	if err != nil {
 		t.Fatalf("second Checkout: %v", err)
 	}
@@ -2411,13 +2414,13 @@ func TestCheckout_ExtendsExpiresAt(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	if _, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil); err != nil {
+	if _, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, time.Hour, nil); err != nil {
 		t.Fatalf("first Checkout: %v", err)
 	}
 	var firstExpiry time.Time
 	testDB.QueryRow("SELECT expires_at FROM reservations WHERE id = $1", reservationID).Scan(&firstExpiry)
 
-	if _, err := repo.Checkout(ctx, reservationID, userID, 10*time.Minute, nil); err != nil {
+	if _, err := repo.Checkout(ctx, reservationID, userID, 10*time.Minute, time.Hour, nil); err != nil {
 		t.Fatalf("second Checkout: %v", err)
 	}
 	var secondExpiry time.Time
@@ -2428,12 +2431,96 @@ func TestCheckout_ExtendsExpiresAt(t *testing.T) {
 	}
 }
 
+// TestCheckout_RepeatedCalls_CappedByMaxHold pins the ceiling on how long one
+// reservation can be held. Each checkout used to push expires_at another
+// paymentTTL into the future with nothing bounding the total, so a caller on a
+// timer kept stock indefinitely without ever paying: RESERVATION_TTL never
+// elapsed, the cleanup worker never saw the row, and real buyers saw sold out.
+// No exploit and no privilege were involved — an ordinary account calling a
+// documented endpoint in a loop was enough, which is why this is inventory
+// denial rather than a missing feature.
+//
+// The assertion is on the ceiling, not on a specific expiry value: any correct
+// implementation must stop extending somewhere at or before
+// created_at + maxHold, and how it gets there is its own business.
+func TestCheckout_RepeatedCalls_CappedByMaxHold(t *testing.T) {
+	truncateAll(t)
+	activityID, tierID := insertActivity(t, 10)
+	userID := insertUser(t)
+	repo := newRepo()
+	ctx := context.Background()
+
+	// maxHold comfortably exceeds the reservation TTL (as any sane config must)
+	// but is far below paymentTTL, so every renewal attempt below wants to push
+	// well past the ceiling and must be clamped to it.
+	const (
+		reservationTTL = 30 * time.Second
+		paymentTTL     = 5 * time.Minute
+		maxHold        = 45 * time.Second
+	)
+
+	reservationID, err := repo.CreateReservation(ctx, activityID, tierID, userID, reservationTTL, 1)
+	if err != nil {
+		t.Fatalf("CreateReservation: %v", err)
+	}
+
+	var createdAt time.Time
+	if err := testDB.QueryRow(
+		`SELECT created_at FROM reservations WHERE id = $1`, reservationID,
+	).Scan(&createdAt); err != nil {
+		t.Fatalf("read created_at: %v", err)
+	}
+	ceiling := createdAt.Add(maxHold)
+
+	// A legitimate first checkout must still buy real time, or the cap would
+	// have broken the feature instead of bounding it.
+	if _, err := repo.Checkout(ctx, reservationID, userID, paymentTTL, maxHold, nil); err != nil {
+		t.Fatalf("first Checkout: %v", err)
+	}
+	var afterFirst time.Time
+	testDB.QueryRow(`SELECT expires_at FROM reservations WHERE id = $1`, reservationID).Scan(&afterFirst)
+	if !afterFirst.After(createdAt.Add(reservationTTL)) {
+		t.Errorf("first checkout did not extend the window: expires_at=%v, original=%v",
+			afterFirst, createdAt.Add(reservationTTL))
+	}
+
+	// Now hammer it the way a bot would.
+	for i := 0; i < 20; i++ {
+		if _, err := repo.Checkout(ctx, reservationID, userID, paymentTTL, maxHold, nil); err != nil {
+			t.Fatalf("Checkout #%d: %v", i+2, err)
+		}
+	}
+
+	var finalExpiry time.Time
+	testDB.QueryRow(`SELECT expires_at FROM reservations WHERE id = $1`, reservationID).Scan(&finalExpiry)
+
+	if finalExpiry.After(ceiling) {
+		t.Errorf(`UNBOUNDED HOLD: 21 checkout calls pushed expires_at past the ceiling.
+
+  created_at            : %v
+  ceiling (created+%v)  : %v
+  expires_at after 21x  : %v   (over by %v)
+
+  Nothing releases this reservation: the cleanup worker only reclaims rows whose
+  expires_at has passed, and each call moves that further away. The stock stays
+  held for as long as the caller keeps calling.`,
+			createdAt.Format(time.RFC3339Nano), maxHold, ceiling.Format(time.RFC3339Nano),
+			finalExpiry.Format(time.RFC3339Nano), finalExpiry.Sub(ceiling))
+	}
+
+	// The window must not have been clawed back either — capping means "stops
+	// growing", not "gets shorter".
+	if finalExpiry.Before(afterFirst) {
+		t.Errorf("checkout moved expires_at backwards: %v -> %v", afterFirst, finalExpiry)
+	}
+}
+
 func TestCheckout_NotFound(t *testing.T) {
 	truncateAll(t)
 	userID := insertUser(t)
 	repo := newRepo()
 
-	_, err := repo.Checkout(context.Background(), uuid.New(), userID, 5*time.Minute, nil)
+	_, err := repo.Checkout(context.Background(), uuid.New(), userID, 5*time.Minute, time.Hour, nil)
 	if !errors.Is(err, appErr.ErrReservationNotFound) {
 		t.Errorf("expected ErrReservationNotFound, got %v", err)
 	}
@@ -2452,7 +2539,7 @@ func TestCheckout_WrongUser(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, other, 5*time.Minute, nil)
+	_, err = repo.Checkout(ctx, resID, other, 5*time.Minute, time.Hour, nil)
 	if !errors.Is(err, appErr.ErrForbidden) {
 		t.Errorf("expected ErrForbidden, got %v", err)
 	}
@@ -2474,7 +2561,7 @@ func TestCheckout_BannedUser(t *testing.T) {
 		t.Fatalf("ban user: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, time.Hour, nil)
 	if !errors.Is(err, appErr.ErrUserBanned) {
 		t.Errorf("expected ErrUserBanned, got %v", err)
 	}
@@ -2495,7 +2582,7 @@ func TestCheckout_AlreadyConfirmed(t *testing.T) {
 		t.Fatalf("ConfirmReservation: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, time.Hour, nil)
 	if !errors.Is(err, appErr.ErrReservationAlreadyConfirmed) {
 		t.Errorf("expected ErrReservationAlreadyConfirmed, got %v", err)
 	}
@@ -2513,7 +2600,7 @@ func TestCheckout_Expired(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, time.Hour, nil)
 	if !errors.Is(err, appErr.ErrReservationExpired) {
 		t.Errorf("expected ErrReservationExpired, got %v", err)
 	}
@@ -2534,7 +2621,7 @@ func TestCheckout_Cancelled(t *testing.T) {
 		t.Fatalf("CancelReservation: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, nil)
+	_, err = repo.Checkout(ctx, resID, userID, 5*time.Minute, time.Hour, nil)
 	if !errors.Is(err, appErr.ErrReservationCancelled) {
 		t.Errorf("expected ErrReservationCancelled, got %v", err)
 	}
@@ -2568,7 +2655,7 @@ func TestConcurrentCheckout_SameReservation(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, nil)
+			result, err := repo.Checkout(ctx, reservationID, userID, 5*time.Minute, time.Hour, nil)
 			mu.Lock()
 			results = append(results, result)
 			errs = append(errs, err)
@@ -2615,7 +2702,7 @@ func TestCheckout_IdempotencyKey_Stored(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateReservation: %v", err)
 	}
-	if _, err := repo.Checkout(ctx, noKeyRes, userID, 5*time.Minute, nil); err != nil {
+	if _, err := repo.Checkout(ctx, noKeyRes, userID, 5*time.Minute, time.Hour, nil); err != nil {
 		t.Fatalf("Checkout with nil idempotencyKey: %v", err)
 	}
 	var nullKey sql.NullString
@@ -2633,11 +2720,11 @@ func TestCheckout_IdempotencyKey_Stored(t *testing.T) {
 		t.Fatalf("CreateReservation: %v", err)
 	}
 	key := uuid.New()
-	if _, err := repo.Checkout(ctx, keyedRes, userID, 5*time.Minute, &key); err != nil {
+	if _, err := repo.Checkout(ctx, keyedRes, userID, 5*time.Minute, time.Hour, &key); err != nil {
 		t.Fatalf("Checkout with idempotencyKey: %v", err)
 	}
 	otherKey := uuid.New()
-	if _, err := repo.Checkout(ctx, keyedRes, userID, 5*time.Minute, &otherKey); err != nil {
+	if _, err := repo.Checkout(ctx, keyedRes, userID, 5*time.Minute, time.Hour, &otherKey); err != nil {
 		t.Fatalf("repeat Checkout: %v", err)
 	}
 	var storedKey uuid.UUID
@@ -2671,11 +2758,11 @@ func TestCheckout_IdempotencyKeyConflict(t *testing.T) {
 	}
 
 	sharedKey := uuid.New()
-	if _, err := repo.Checkout(ctx, firstRes, userID, 5*time.Minute, &sharedKey); err != nil {
+	if _, err := repo.Checkout(ctx, firstRes, userID, 5*time.Minute, time.Hour, &sharedKey); err != nil {
 		t.Fatalf("first Checkout: %v", err)
 	}
 
-	_, err = repo.Checkout(ctx, secondRes, userID, 5*time.Minute, &sharedKey)
+	_, err = repo.Checkout(ctx, secondRes, userID, 5*time.Minute, time.Hour, &sharedKey)
 	if !errors.Is(err, appErr.ErrIdempotencyKeyConflict) {
 		t.Errorf("expected ErrIdempotencyKeyConflict, got %v", err)
 	}

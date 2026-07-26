@@ -159,6 +159,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 		fastRetryPolicy(),
 		paymentProvider,
 		time.Minute,
+		time.Hour, // reservation max hold — generous, so e2e exercises the normal path
 	)
 	orderSvc := service.NewOrderService(orderRepo, paymentProvider)
 

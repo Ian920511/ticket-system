@@ -206,6 +206,7 @@ func main() {
 		retry.Default(),
 		paymentProvider,
 		cfg.PaymentTTL,
+		cfg.ReservationMaxHold,
 	)
 	orderService := service.NewOrderService(orderRepo, paymentProvider)
 

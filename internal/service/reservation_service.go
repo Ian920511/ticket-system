@@ -28,7 +28,7 @@ type reservationRepository interface {
 	ConfirmReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
 	GetReservationByID(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) (*repository.Reservation, error)
 	CancelReservation(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID) error
-	Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL time.Duration, idempotencyKey *uuid.UUID) (repository.CheckoutResult, error)
+	Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL, maxHold time.Duration, idempotencyKey *uuid.UUID) (repository.CheckoutResult, error)
 }
 
 // paymentProvider is the subset of payment.Provider used by ReservationService.
@@ -43,6 +43,7 @@ type ReservationService struct {
 	retryPolicy     retry.Policy
 	paymentProvider paymentProvider
 	paymentTTL      time.Duration
+	maxHold         time.Duration
 }
 
 func NewReservationService(
@@ -52,6 +53,7 @@ func NewReservationService(
 	retryPolicy retry.Policy,
 	paymentProvider paymentProvider,
 	paymentTTL time.Duration,
+	maxHold time.Duration,
 ) *ReservationService {
 	return &ReservationService{
 		reservationRepo: reservationRepo,
@@ -60,6 +62,7 @@ func NewReservationService(
 		retryPolicy:     retryPolicy,
 		paymentProvider: paymentProvider,
 		paymentTTL:      paymentTTL,
+		maxHold:         maxHold,
 	}
 }
 
@@ -238,7 +241,7 @@ func (s *ReservationService) Checkout(
 	)
 	defer span.End()
 
-	result, err := s.reservationRepo.Checkout(ctx, reservationID, userID, s.paymentTTL, idempotencyKey)
+	result, err := s.reservationRepo.Checkout(ctx, reservationID, userID, s.paymentTTL, s.maxHold, idempotencyKey)
 	if err != nil {
 		switch {
 		case errors.Is(err, appErr.ErrReservationExpired):

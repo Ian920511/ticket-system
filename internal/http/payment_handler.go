@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	appErr "ticket-system/internal/errors"
 	appmetrics "ticket-system/internal/metrics"
 	"ticket-system/internal/payment"
 	"ticket-system/internal/repository"
@@ -110,6 +111,20 @@ func (h *PaymentHandler) Webhook(w http.ResponseWriter, r *http.Request) {
 		PaymentStatus:     status,
 	})
 	if err != nil {
+		// Fail closed on money. A signature proves the event's origin, not that
+		// its amount agrees with what was ordered, so a mismatch is rejected
+		// rather than acked: 4xx surfaces it as a failed delivery on the
+		// provider's side instead of leaving the discrepancy visible only in our
+		// logs. The cost is an order the provider considers settled sitting
+		// unpaid here until someone looks — which is the intended outcome, not a
+		// side effect.
+		if errors.Is(err, appErr.ErrPaymentAmountMismatch) {
+			appmetrics.WebhookEventsTotal.WithLabelValues("amount_mismatch").Inc()
+			h.logger.ErrorContext(r.Context(), "webhook amount does not match order — rejected, no state change",
+				"order_id", event.OrderID, "event_amount_cents", event.AmountCents, "error", err)
+			writeError(w, "amount does not match order", http.StatusBadRequest)
+			return
+		}
 		appmetrics.WebhookEventsTotal.WithLabelValues("error").Inc()
 		h.logger.ErrorContext(r.Context(), "record webhook event failed", "order_id", event.OrderID, "error", err)
 		writeError(w, "internal error", http.StatusInternalServerError)

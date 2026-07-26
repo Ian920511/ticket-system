@@ -684,7 +684,12 @@ type CheckoutResult struct {
 // snapshotting the tier's current price. It does not transition
 // reservations.status: the reservation stays 'active' throughout the payment
 // window, exactly like before checkout existed.
-func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL time.Duration, idempotencyKey *uuid.UUID) (CheckoutResult, error) {
+//
+// maxHold bounds how long one reservation may be held in total, counted from
+// created_at, regardless of how many times checkout is called. Repeat calls
+// still succeed and still return the same order — they just stop buying more
+// time once the ceiling is reached.
+func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID, userID uuid.UUID, paymentTTL, maxHold time.Duration, idempotencyKey *uuid.UUID) (CheckoutResult, error) {
 	ctx, span := repoTracer.Start(ctx, "ReservationRepo.Checkout",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
@@ -729,16 +734,37 @@ func (r *ReservationRepo) Checkout(ctx context.Context, reservationID uuid.UUID,
 	// without it, a client could hammer checkout to resurrect a reservation
 	// whose TTL already lapsed but hasn't yet been swept by the cleanup
 	// worker, defeating expiry entirely.
+	//
+	// maxHold caps the *total* lifetime of a reservation, measured from
+	// created_at. Without it each call simply pushed expires_at another
+	// paymentTTL into the future with no ceiling, so calling checkout on a
+	// timer held the stock forever: RESERVATION_TTL never elapsed, the cleanup
+	// worker never saw the row, and the tickets were never released. That needs
+	// no exploit and no privilege — just an ordinary account calling a
+	// documented endpoint on a loop — which is why it is treated as an
+	// inventory-denial hole rather than a missing product feature.
+	//
+	// LEAST applies the ceiling; GREATEST makes the statement safe on its own
+	// terms rather than relying on maxHold being configured larger than
+	// RESERVATION_TTL: once the ceiling is reached (or already passed) the
+	// window simply stops growing instead of being pulled backwards, so the
+	// reservation still expires on its own schedule and no caller ever has time
+	// taken away from them.
 	var activityID, tierID, quantity int64
 	err = tx.QueryRowContext(ctx, `
 		UPDATE reservations
-		SET expires_at = now() + ($3 * interval '1 second')
+		SET expires_at = GREATEST(
+			expires_at,
+			LEAST(now() + ($3 * interval '1 second'),
+			      created_at + ($4 * interval '1 second'))
+		)
 		WHERE id = $1
 		  AND user_id = $2
 		  AND status = 'active'
 		  AND expires_at > now()
 		RETURNING activity_id, tier_id, quantity
-	`, reservationID, userID, int64(paymentTTL.Seconds())).Scan(&activityID, &tierID, &quantity)
+	`, reservationID, userID, int64(paymentTTL.Seconds()), int64(maxHold.Seconds()),
+	).Scan(&activityID, &tierID, &quantity)
 
 	if err != nil {
 		if err == sql.ErrNoRows {

@@ -58,6 +58,22 @@ func TestWebhook_Success(t *testing.T) {
 	}
 }
 
+// TestWebhook_AmountMismatch_Rejected pins the status code, because it is the
+// whole point of the check: a 200 would tell the provider the event was
+// accepted and leave the money discrepancy visible only in our own logs.
+// 400 makes it a failed delivery on their side too.
+func TestWebhook_AmountMismatch_Rejected(t *testing.T) {
+	provider := &mockPaymentProviderVerifier{event: payment.Event{
+		Type: payment.EventTypePaymentSucceeded, PaymentID: "pi_1", OrderID: 1, AmountCents: 99,
+	}}
+	repo := &mockPaymentRepository{err: appErr.ErrPaymentAmountMismatch}
+
+	rr := postWebhook(t, `{}`, provider, repo)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for an amount that does not match the order, got %d", rr.Code)
+	}
+}
+
 func TestWebhook_InvalidSignature(t *testing.T) {
 	provider := &mockPaymentProviderVerifier{err: errors.New("invalid signature")}
 	rr := postWebhook(t, `{}`, provider, &mockPaymentRepository{})

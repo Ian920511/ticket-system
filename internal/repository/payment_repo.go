@@ -99,6 +99,51 @@ func (r *PaymentRepo) RecordWebhookEvent(ctx context.Context, event WebhookEvent
 	}
 	defer tx.Rollback()
 
+	// Amount check, before any write. Without it the only thing standing behind
+	// the money path is the HMAC: a correctly-signed event claiming any figure
+	// at all would confirm the reservation and move the stock, because
+	// event.AmountCents was recorded verbatim and never compared with anything.
+	// A signature proves origin, not that the payload agrees with what was
+	// actually ordered.
+	//
+	// Reading orders.amount_cents separately is check-then-act, which is safe
+	// here specifically because that column is immutable once the order exists:
+	// Checkout snapshots it on insert and its ON CONFLICT branch preserves it
+	// verbatim on every repeat, so there is no writer to race. (Contrast
+	// ReconcileCounters, where the value read *was* concurrently mutable — see
+	// docs/decisions.md Decision 27's addendum.)
+	//
+	// Applied to every event type, including refunds: this system only supports
+	// full refunds — recordRefundedPayment releases the whole quantity — so a
+	// partial-refund amount is something it cannot represent, and accepting one
+	// silently would be worse than refusing it. Partial refunds would need
+	// explicit support before this check could be relaxed.
+	var orderAmount int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT amount_cents FROM orders WHERE id = $1`, event.OrderID,
+	).Scan(&orderAmount)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			// Unknown order. Previously this surfaced further down as a foreign
+			// key violation; naming it here changes the message, not the
+			// outcome, and it stays a system error rather than a business one.
+			err = fmt.Errorf("%w: order %d", appErr.ErrOrderNotFound, event.OrderID)
+		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return false, false, err
+	}
+	if orderAmount != event.AmountCents {
+		err := fmt.Errorf("%w: order %d is %d, event carries %d",
+			appErr.ErrPaymentAmountMismatch, event.OrderID, orderAmount, event.AmountCents)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		// Returning before the INSERT (and rolling back regardless) leaves
+		// provider_payment_id unclaimed, so the provider's corrected redelivery
+		// of this same payment is still a first delivery rather than a replay.
+		return false, false, err
+	}
+
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO payments (order_id, provider, provider_payment_id, amount_cents, status)
 		VALUES ($1, $2, $3, $4, $5)

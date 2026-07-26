@@ -1281,6 +1281,48 @@ pattern (`diagnoseReservationForCaller`, the `ON CONFLICT`-based idempotent upse
 sequencing) that R-11/R-12/R-13 are expected to build on for their own payment-adjacent schema and service
 changes.
 
+### Addendum (2026-07-26): the unbounded renewal was an inventory-denial hole, not future work
+
+This decision noted that a client "can indefinitely renew the payment window" and filed bounding it as
+future work — reasoning that a legitimate repeat call must succeed, so the renewal itself is inherent to
+idempotency. The first half is right; the conclusion was wrong, because it weighed the note as product
+completeness rather than as an attack.
+
+What it actually enables: an ordinary account, no exploit and no privilege, calling a documented endpoint on
+a four-minute timer. `expires_at` is pushed forward faster than it elapses, so `RESERVATION_TTL` never fires,
+`ExpireReservationsBatch` never sees the row, and the tickets are never released. N accounts hold
+N × `max_tickets_per_user` seats permanently while paying nothing, and real buyers see sold out. In a domain
+whose default adversary is a bot, that is the whole inventory-denial attack, available for free. Rate
+limiting does not close it either — the `default` bucket is 10 requests/minute per user, and this needs one
+every four.
+
+The fix keeps the idempotency property intact. Repeat checkouts still succeed and still return the same
+order; they simply stop buying time:
+
+```sql
+SET expires_at = GREATEST(
+    expires_at,
+    LEAST(now() + paymentTTL, created_at + maxHold)
+)
+```
+
+`LEAST` imposes the ceiling on total lifetime measured from `created_at`, so it cannot be reset by calling
+again. `GREATEST` makes the statement correct on its own terms rather than depending on `RESERVATION_MAX_HOLD`
+being configured above `RESERVATION_TTL`: once the ceiling is reached or passed, the window stops growing
+instead of being pulled backwards, so no caller ever has time taken away and the reservation still expires on
+its own schedule. No new error and no new state — the caller cannot distinguish a capped call from an
+uncapped one, which is deliberate: someone re-fetching their payment intent is doing nothing wrong.
+
+An absolute deadline was chosen over a renewal counter because `reservations.created_at` already exists, so
+it needs no migration, and because a counter measures the wrong thing — three renewals that each buy the full
+window are worse than ten that do not.
+
+`RESERVATION_MAX_HOLD` defaults to 15 minutes: roughly three renewals, enough for a redirect to a payment
+page, 3-D Secure, and one retry, while being far short of what makes holding inventory a viable tactic.
+Verified by `TestCheckout_RepeatedCalls_CappedByMaxHold`, which asserts the ceiling rather than a specific
+expiry — any correct implementation must stop somewhere at or before it — and was canary-checked by raising
+the ceiling out of reach and confirming the assertion fires.
+
 ---
 
 ## Decision 23: Payment Webhook Idempotency via DB Constraint, Order-Only State Transitions
@@ -1370,6 +1412,49 @@ consumer of the `internal/payment` port introduced in Decision 22. `MockProvider
 stub to a real, tested HMAC implementation. Every order-status transition in the system now flows through
 one of two idempotent, DB-constraint-backed paths (the R-10 checkout upsert, or this webhook's
 insert-then-conditional-update) — R-12 and R-13 build directly on both.
+
+### Addendum (2026-07-26): the signature was doing work it cannot do
+
+This decision made the webhook idempotent and gave it real HMAC verification, and then treated the verified
+payload as true. `event.AmountCents` went into the `payments` row verbatim and was never compared with
+anything, so an event that verified would confirm the reservation and move the stock **whatever figure it
+carried**. A signature attests to origin; it says nothing about whether the payload agrees with what was
+ordered. Underpaying by one cent was accepted, and `TestRecordWebhookEvent_AmountMismatch_Rejected` now says
+so out loud.
+
+The realistic exposure is not an outside attacker — they would need the secret, and holding it already lets
+them mark any order paid. It is the ordinary failures a money integration is supposed to survive: a provider
+bug, a sandbox key reaching production, an order re-priced between checkout and callback. Fail-open on all
+of them was the wrong default.
+
+`RecordWebhookEvent` now reads `orders.amount_cents` and rejects any event that disagrees, before it writes
+anything. Three properties made that cheap:
+
+- **The comparison is safe as check-then-act.** `amount_cents` is immutable once the order exists — checkout
+  snapshots it on insert and its `ON CONFLICT` branch preserves it verbatim on every repeat — so there is no
+  writer to race. That is the distinction worth carrying forward from Decision 27's addendum: the pattern is
+  not banned, it is unsafe only when the value read is concurrently mutable.
+- **Rejecting before the INSERT keeps the retry path open.** Idempotency is keyed on `provider_payment_id`,
+  and that row is claimed before the transition runs; had a rejected event kept its row, the provider's
+  corrected redelivery of the same payment would read as a replay and be skipped forever, converting a
+  validation failure into a permanently stuck order.
+  `TestRecordWebhookEvent_AmountMismatch_DoesNotConsumeIdempotencySlot` guards exactly that.
+- **It applies to refunds too.** This system only performs full refunds — `recordRefundedPayment` releases
+  the whole quantity — so a partial-refund amount is a state it cannot represent, and accepting one silently
+  would be worse than refusing it. Relaxing this check is a prerequisite for partial-refund support, not an
+  oversight.
+
+The HTTP layer answers **400**, not 200. Acking would tell the provider the event was accepted and leave the
+discrepancy visible only in our own logs; a 4xx makes it a failed delivery on their side too. The cost is
+explicit and accepted: an order the provider considers settled sits unpaid here until a human looks at it.
+For a money discrepancy that is the intended outcome. `webhook_events_total{result="amount_mismatch"}` is
+the signal — non-zero means reconciliation has diverged and someone must reconcile it by hand.
+
+**Surfaced by the change, and worth recording**: thirteen existing tests had been sending
+`AmountCents: 150000` against orders whose actual amount was `0`, because `insertTier` priced fixture
+tickets at zero and nothing ever compared the two. They passed for the same reason the defect survived. The
+fixtures now carry a real price and the helpers return the order's actual amount, so a webhook amount in a
+test is derived from the order rather than from a literal that happened to match nothing.
 
 ---
 

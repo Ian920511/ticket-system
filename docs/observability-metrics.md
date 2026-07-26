@@ -142,6 +142,7 @@ curl -s http://localhost:9090/metrics | grep 'webhook_events_total'
 ```
 
 ```
+webhook_events_total{result="amount_mismatch"} 0
 webhook_events_total{result="error"} 0
 webhook_events_total{result="invalid_signature"} 0
 webhook_events_total{result="no_op"} 0
@@ -186,6 +187,7 @@ curl -s http://localhost:9090/metrics | grep 'cleanup_tick_total'
 | `webhook_events_total{result="no_op"}` | 事件已記錄但訂單未轉移（前置狀態不符，如亂序事件） |
 | `webhook_events_total{result="invalid_signature"}` | 簽章驗證失敗（400） |
 | `webhook_events_total{result="unknown_event_type"}` | 未知事件類型，已確認收到（200 no-op） |
+| `webhook_events_total{result="amount_mismatch"}` | 事件金額與 `orders.amount_cents` 不符，**已拒絕且未轉態**（400）。非零即代表金流對帳出現落差：對方可能已收款而我方訂單仍停在 `pending_payment`，需人工調查。刻意 fail closed，見 `payment_repo.go` 的金額檢查註解 |
 | `cleanup_expired_per_run` | 每次 cleanup tick 的過期數量分布 |
 | `cleanup_tick_duration_seconds` | 每次 cleanup tick 的實際耗時（histogram） |
 | `cleanup_tick_total{result="ok"}` | cleanup tick 正常完成次數 |
