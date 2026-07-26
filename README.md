@@ -23,6 +23,11 @@ zero invariant violations. *(see `docs/experiments.md` → "Sellout at Scale", 2
 `make demo-sellout` — it fires a concurrent reservation burst at a fresh small-stock tier and
 prints the SQL proof that exactly the stock sells and zero overselling occurs.
 
+**And the limit of that claim:** sell throughput is capped by a *global* admission window
+(`W = 8`), so adding replicas does not raise it — ~480 reservations/s is the ceiling, by design,
+because every reservation for a tier contends for one row. → [Scaling
+Ceiling](#scaling-ceiling--and-why-more-replicas-dont-raise-it)
+
 If you only read three things, read these:
 
 1. **The atomic sell decision.** Availability check and reservation increment happen in a single
@@ -162,6 +167,46 @@ Background cleanup (every 5s):
   counter mismatch detected    ──► ReconcileCounters() auto-heals active_reservations
                                    counter_drift_reconcile_total metric incremented
 ```
+
+### Scaling Ceiling — and why more replicas don't raise it
+
+The obvious follow-up to "3,000 users, zero oversell" is "so run it for 300,000." The honest
+answer is that **adding replicas does not increase sell throughput at all**, and it is worth
+being precise about why.
+
+Every reservation for a ticket tier contends for one `ticket_stock` row. Past the point where
+that row lock saturates, more concurrency stops becoming throughput and starts becoming lock
+waits, exhausted pool connections, and timeouts. So the queue admits only
+`QUEUE_ADMISSION_WINDOW` (**W**, default 8) reservation transactions at a time — and because the
+admission ZSETs live in shared Redis, **W is global, not per replica**. Two pods and forty pods
+both run at most 8 concurrent reservations.
+
+```
+throughput  ≈  W ÷ time-per-transaction
+            ≈  8 ÷ 11ms  ≈  727/s theoretical,  ~480/s measured
+```
+
+That cap is deliberate — it is what turns "ten thousand callers pile onto a row lock and all time
+out" into "eight are working, the rest hold a fair FIFO position," which is why saturation
+produces clean 409s instead of 5xx. The HPA in `overlays/prod` cannot help either: the bottleneck
+is a lock, so CPU never reaches its scale-up target.
+
+The genuine design gap is not the cap but its **granularity**. `Queue.Enqueue(ctx, userID)` has no
+activity or tier dimension, so ten activities owning ten independent `ticket_stock` rows — rows
+that never contend and could sell fully in parallel — still share one W and one FIFO. One
+ten-thousand-person concert stalls sales for every unrelated event on the platform.
+
+Where it would go next, in order:
+
+| Step | Buys | Costs |
+|---|---|---|
+| Key the queue per tier (`ticket:queue:v2:{tier}:z`) | Removes cross-activity blocking; W becomes a per-tier budget | Nothing structural — the ceiling for one hot tier is unchanged |
+| Shard a tier's stock across N rows, hash requests to a bucket, borrow across buckets on exhaustion | Removes the single hot row, the actual ceiling | "Tickets remaining" is no longer one query; needs periodic rebalancing |
+| Front the database with PgBouncer | Decouples app connection count from backend capacity | One more component in the critical path |
+
+Also worth stating plainly: every queue operation targets a single Redis key, so Redis Cluster
+cannot shard this workload, and Redis is a hard dependency — if it is down, `Enqueue` fails and
+reservations stop. Full reasoning in `docs/decisions.md` (Decision 26, 2026-07-26 addendum).
 
 ---
 
@@ -729,7 +774,9 @@ combined. Tune these to control how aggressively traffic is shaped.
 **Effect of `QUEUE_ADMISSION_WINDOW`:** higher admits more concurrent reservations (better
 throughput, more DB hot-row contention); `1` degenerates to strict one-at-a-time admission.
 How long a caller keeps waiting is bounded by the request budget (`REQUEST_TIMEOUT`), not by a
-queue-side timeout. See `docs/experiments.md` for measurements.
+queue-side timeout. See `docs/experiments.md` for measurements. Because this cap is global rather
+than per replica, it — not instance count — is what bounds sell throughput; see [Scaling
+Ceiling](#scaling-ceiling--and-why-more-replicas-dont-raise-it).
 
 ### Reservation
 

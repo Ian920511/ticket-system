@@ -1787,6 +1787,53 @@ goleak setup moved to `main_test.go`; `QUEUE_TIMEOUT` and `QUEUE_ZSET_ENABLED` c
 unchanged `queue.Queue` seam. `ErrQueueFull` semantics survive retirement — both implementations
 capped `waiting+processing` at `QUEUE_SIZE`.
 
+### Addendum (2026-07-26): W is a global cap, so replicas do not add sell throughput
+
+This decision established that the ZSET queue is safe across instances. It did not state what the
+admission window costs, and the omission matters: **`QUEUE_ADMISSION_WINDOW` (W, default 8) bounds
+concurrent reservation transactions for the entire system, not per replica.** All instances share
+one Redis and one pair of ZSETs, and admission requires both `rank < W` (FIFO fairness) and
+`ZCARD(processing) < W` (the hard concurrency cap). Two pods and forty pods both run at most 8
+reservation transactions at any instant. `deploy/k8s/base/config.env` says as much — "GLOBAL cap
+shared across all replicas … deliberately left unscaled" — but nothing in the architecture
+documentation did, which left the project implicitly claiming a scalability it does not have.
+
+**Why the cap is right.** Every reservation for a tier contends for one `ticket_stock` row. Past
+the point where the row lock saturates, additional concurrency stops converting into throughput
+and starts converting into lock waits, exhausted pool connections, and request timeouts. W is a
+bulkhead: it turns "ten thousand callers pile onto a row lock and all time out" into "eight are
+working, the rest hold a fair position in a queue with a known rank." That is the correct trade
+for a single hot sale, and it is why the sellout runs show clean 409s instead of 5xx.
+
+**What the cap costs.** Throughput ≈ W ÷ time-per-admitted-transaction. At the measured ~11ms per
+create (experiments.md, "Single-Activity Hot Row"), that is `8 / 0.011 ≈ 727/s` in theory and
+~480/s observed. Adding replicas moves neither number. Horizontal scaling buys availability and
+read capacity here, not sell rate — raising W (and the database's ability to absorb it) is the
+only lever, and the HPA in `overlays/prod` cannot help because the bottleneck is a lock, not CPU,
+so utilisation never reaches its target.
+
+**The real gap is not the cap, it is its granularity.** `Queue.Enqueue(ctx, userID)` has no
+activity or tier dimension, and neither does the per-user `SETNX` dedup key. Ten activities own
+ten independent `ticket_stock` rows that never contend with each other and could sell fully in
+parallel — but they share one W and one FIFO. A single ten-thousand-person concert therefore
+stalls sales for every unrelated event on the platform (cross-activity head-of-line blocking),
+and a user queued for activity A is refused with 409 when trying to buy for activity B.
+
+**Deliberately not fixed here**, because the shape of the fix depends on scale that this project
+has not needed: key the queue per tier (`ticket:queue:v2:{tier}:z`) so W becomes a per-tier
+budget, which removes the cross-activity coupling but does not raise the ceiling for one hot tier.
+Raising *that* ceiling means removing the single hot row — sharding a tier's stock across N rows
+with requests hashed to a bucket and cross-bucket borrowing on exhaustion — at the cost of
+"tickets remaining" no longer being one query and needing periodic rebalancing. Both are recorded
+as the honest answer to "how would this serve ten times the load", which is a better answer than
+implying the current design already does.
+
+One further ceiling, stated so it is not discovered by surprise: every queue operation targets a
+single Redis key, so Redis Cluster cannot shard this workload, and Redis is a hard dependency —
+when it is unavailable `Enqueue` fails outright and reservations stop, while the rate limiter
+simultaneously degrades to a per-instance in-memory fallback whose effective limit becomes N times
+the configured one.
+
 ---
 
 ## Decision 27: Switch Availability Check from Correlated COUNT(*) to Row-Local Counter (EvalPlanQual Stale-Snapshot Race)
