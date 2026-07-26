@@ -408,6 +408,65 @@ goose -dir migrations postgres "$DATABASE_URL" down
 goose -dir migrations postgres "$DATABASE_URL" down-to 20260205170922
 ```
 
+### A Failed `NO TRANSACTION` Migration Looks Successful to goose
+
+**Observed on this project, 2026-07-26.** Migrations that build indexes concurrently carry
+`-- +goose NO TRANSACTION` (required — `CREATE INDEX CONCURRENTLY` cannot run inside a
+transaction). Without a transaction, goose's version bookkeeping cannot be rolled back with the
+migration, so when the SQL fails you get **both** of these:
+
+- the statement errors and the index is left behind as **invalid** (`pg_index.indisvalid = f`) —
+  the planner ignores it, it does **not** enforce a unique constraint, but it still costs write
+  overhead on every insert;
+- the row in `goose_db_version` is nonetheless marked **`is_applied = t`**, so `goose up` skips
+  the migration forever. The gap never self-heals and nothing reports it.
+
+The failure that surfaced this: `CREATE UNIQUE INDEX CONCURRENTLY` on
+`reservations (user_id, tier_id) WHERE status = 'active'` failed with `23505` because rows
+violating the new constraint already existed. `goose up` exited non-zero, yet a later
+`goose status` showed the migration applied and a subsequent run was a no-op.
+
+**Detection** — an invalid index is the reliable signal, since the version table lies:
+
+```bash
+psql "$DATABASE_URL" -c "
+  SELECT c.relname AS index_name, i.indisvalid
+    FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+   WHERE NOT i.indisvalid;"
+```
+
+Any row returned means a concurrent index build failed part-way. Treat it as an unapplied
+migration regardless of what `goose status` says.
+
+**Recovery**
+
+```bash
+# 1. Remove the invalid index (it enforces nothing and only costs writes).
+psql "$DATABASE_URL" -c "DROP INDEX CONCURRENTLY IF EXISTS <index_name>;"
+
+# 2. Fix whatever made the build fail. For a UNIQUE index that is pre-existing
+#    duplicates — find them before retrying:
+psql "$DATABASE_URL" -c "
+  SELECT user_id, tier_id, count(*) FROM reservations
+   WHERE status = 'active' GROUP BY 1, 2 HAVING count(*) > 1;"
+
+# 3. Un-record the falsely-applied version so goose will retry it.
+psql "$DATABASE_URL" -c "
+  DELETE FROM goose_db_version WHERE version_id = <version_id>;"
+
+# 4. Re-apply and confirm the index came back valid.
+goose -dir migrations postgres "$DATABASE_URL" up
+```
+
+On the disposable test database (tmpfs, port 5433) skip all of the above and just recreate the
+container — `docker compose rm -sf postgres-test && docker compose up -d postgres-test`, then
+`make migrate-test`. That also re-verifies the migration against a clean schema.
+
+**Prevention.** Any migration adding a UNIQUE index to a table that already has rows must state
+its duplicate-check query in a comment, and that query must be run against production *before*
+deploying. Every `NO TRANSACTION` migration in `migrations/` shares this exposure:
+`20260710084116`, `20260712192318`, `20260712192321`, `20260726113109`, `20260726114805`.
+
 ### Expand→Contract Migrations — Old-Version Writer Check
 
 Multi-step migrations follow the expand → migrate → contract naming convention
