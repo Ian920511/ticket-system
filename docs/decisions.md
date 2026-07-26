@@ -1897,6 +1897,97 @@ replaced by `_DriftedCounterTooHigh_UndersellsNotOversells` to assert the direct
 still guarantees. R-16, originally scoped as Phase 2 work after R-14, landed in the same session once R-14's
 own manual verification surfaced the concrete race it was meant to prevent.
 
+### Addendum (2026-07-26): the same defect survived in `ReconcileCounters`, and oversold
+
+This decision was written up as a fix to `CreateReservation`. It should have been written up as a **rule**.
+`ReservationRepo.ReconcileCounters` — same table, same invariant, same cross-table-subquery-plus-target-row
+shape — was never audited against it and carried the identical defect for four months.
+
+**The statement.** The repair leg of the self-healing path read:
+
+```sql
+UPDATE ticket_stock ts
+SET active_reservations = sub.actual_count
+FROM (SELECT COALESCE(SUM(quantity),0) AS actual_count
+        FROM reservations WHERE tier_id = $1 AND status = 'active') sub
+WHERE ts.tier_id = $1 AND ts.active_reservations != sub.actual_count
+```
+
+Blocked on a concurrent `CreateReservation`'s row lock, EvalPlanQual re-reads the `ticket_stock` row but not
+`reservations`, so the committed reservation stays invisible and a pre-create SUM is written back. The
+counter lands *below* reality, which inflates `total - confirmed - active` and oversells. This is the
+mirror of the case this decision originally fixed: there the stale read let the counter grow too large and
+the CHECK constraint caught it; here it shrinks, and nothing catches it.
+
+**Proven, not argued.** `TestReconcileCounters_ConcurrentBlockedUpdate_NoStaleRowCount` reproduces it
+deterministically with the same blocked-transaction/`pg_sleep` technique this decision introduced. Seeded
+with fixable drift (counter=1, real=0) on a 2-ticket tier: the blocker commits (counter=2, real=1), the
+blocked repair writes back 0, two further callers are then both admitted, and the tier ends at **3 real
+active reservations against `total_quantity = 2`**. `ReconcileCounters` returns `err=nil, failed=[]`
+throughout. Reverting only the UPDATE reproduces the failure on demand; the test was canary-checked against
+the old statement before being accepted as green.
+
+**Why nothing caught it for four months.** Three separate guards were all structurally blind:
+
+- **`chk_ts_active_plus_confirmed_le_total` bounds the counter from above only.** A counter written *too
+  small* satisfies it trivially. The "the database physically cannot oversell" property this project claims
+  holds against an inflated counter, not a deflated one.
+- **The `!=` guard was an accomplice, not a safeguard.** Its stated purpose was "a tier that converged in
+  between is a harmless no-op" — but the concurrent create is precisely what makes `2 != 0` true, so the
+  guard fired exactly when it was most dangerous and stayed quiet when nothing was at stake.
+- **Every `OVERSELL` assertion in `reservation_repo_test.go` was counter-based** (`active + confirmed >
+  total`, read from `ticket_stock`). A defect that corrupts the counter reads clean through all of them:
+  post-incident the counter says `2 + 0 <= 2` while three tickets are sold. The new test is the first in the
+  suite to assert against **counted reservation rows** instead.
+
+**The fix: compare-and-swap, not recomputation.** The detection query now reads the counter and the real sum
+in one statement (one snapshot, so the pair is consistent) and the repair writes that value back only while
+the counter still holds what it was paired with:
+
+```sql
+UPDATE ticket_stock SET active_reservations = $3
+ WHERE activity_id = $1 AND tier_id = $2 AND active_reservations = $4
+```
+
+Every column in the `WHERE` belongs to the target row, so EvalPlanQual's re-check is evaluated against
+current reality and a stale observation loses the CAS (0 rows) instead of being forced. A losing CAS is
+dropped, not retried in-loop; the next cleanup tick re-observes. This trades one wasted tick under
+contention for the guarantee that the counter is never pushed below reality — and a temporarily high
+counter undersells, which is the safe direction.
+
+`SELECT ... FOR UPDATE` on the stock row before computing the sum would also be correct and would converge
+in a single tick, but it takes a lock on the hottest row in the system from a background job, and this
+codebase's whole idiom for stock mutation is the lock-free conditional UPDATE where zero rows means "the
+precondition no longer holds." CAS keeps the repair path consistent with that idiom.
+
+Two things were fixed alongside. The `WHERE` now addresses `ticket_stock` by its full composite primary key
+`(activity_id, tier_id)` rather than the non-leading `tier_id` alone, and the removal of the per-tier
+subquery eliminates one sequential scan of `reservations` per drifted tier outright. The detection query's
+own aggregate is now backed by `idx_reservations_active_by_tier`, a partial index on
+`reservations (activity_id, tier_id) WHERE status = 'active'` — without it the self-healing path would
+exceed its own `CLEANUP_RUN_TIMEOUT` once the table grows, and drift would stop ever being repaired.
+
+**The generalized rule, stated so it can be applied rather than rediscovered:** any UPDATE that can be
+blocked by a concurrent writer must derive both its `SET` value and its `WHERE` predicate from the target
+row's own columns. When a value genuinely has to come from another table, read it and the target row's
+current value in the same statement, then write it back under a compare-and-swap on that value.
+
+Every writer of `ticket_stock` was audited against that rule at the time of this addendum:
+
+| Writer | Shape | Verdict |
+|---|---|---|
+| `CreateReservation` | `active_reservations + $n`, guard `total - confirmed - active >= $n` | relative, row-local — safe (this decision's original fix) |
+| `confirmTicketStock` | `confirmed + $n / active - $n`, row-local guards | relative, row-local — safe |
+| `releaseConfirmedTicketStock` | `confirmed - $n`, guard `confirmed >= $n` | relative, row-local — safe |
+| `CancelReservation`, `ExpireReservationsBatch` | `active - $n`, guard `active >= $n` | relative, row-local — safe |
+| `ActivityRepo.UpdateTier` | `total_quantity = $n` (absolute) | absolute, but `$n` is an admin request parameter, not a read of another table; the CHECK rejects capacity shrinks that would break the invariant (`23514` → `ErrTierCapacityViolation`). No stale-read surface. |
+| `ReconcileCounters` | `active_reservations = $n` (absolute) | **the one true cross-table overwrite** — now CAS-guarded |
+
+The two data-modifying-CTE updates in `ExpireReservationsBatch` were checked too and are unaffected: the
+reservations leg only touches rows the same statement already locked via `FOR UPDATE SKIP LOCKED`, and the
+orders leg writes a literal (`'expired'`) under a row-local `status = 'pending_payment'` guard, so neither
+derives a written value from a stale read of another table.
+
 ---
 
 ## Decision 28: In-Process TTL Cache for RequireActive's User-Status Check

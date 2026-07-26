@@ -1793,6 +1793,225 @@ func TestReconcileCounters_ConcurrentWithCreateReservation(t *testing.T) {
 	}
 }
 
+// readStockCounter returns ticket_stock.active_reservations for one tier.
+func readStockCounter(t testing.TB, activityID, tierID int64) int {
+	t.Helper()
+	var n int
+	if err := testDB.QueryRow(
+		`SELECT active_reservations FROM ticket_stock WHERE activity_id = $1 AND tier_id = $2`,
+		activityID, tierID,
+	).Scan(&n); err != nil {
+		t.Fatalf("read active_reservations: %v", err)
+	}
+	return n
+}
+
+// readRealActive returns the true number of ticket units held by 'active'
+// reservation rows for one tier — the ground truth active_reservations is
+// supposed to mirror. Deliberately reads rows, not the counter.
+func readRealActive(t testing.TB, tierID int64) int {
+	t.Helper()
+	var n int
+	if err := testDB.QueryRow(
+		`SELECT COALESCE(SUM(quantity), 0) FROM reservations WHERE tier_id = $1 AND status = 'active'`,
+		tierID,
+	).Scan(&n); err != nil {
+		t.Fatalf("read real active reservations: %v", err)
+	}
+	return n
+}
+
+// TestReconcileCounters_ConcurrentBlockedUpdate_NoStaleRowCount is the
+// self-healing path's counterpart to TestCreateReservation_ConcurrentBlocked
+// Update_NoStaleAvailabilityCheck. ReconcileCounters' repair statement is an
+// UPDATE on ticket_stock whose new value comes from a subquery over a
+// *different* table (reservations). PostgreSQL's READ COMMITTED rule for an
+// UPDATE that had to wait on a concurrent writer's row lock is explicit about
+// what that costs:
+//
+//	"it can see the effects of concurrent updating commands on the same rows
+//	 it is trying to update, but it does not see effects of those commands on
+//	 other rows in the database."
+//
+// ticket_stock is "the same rows" — the concurrent create's increment IS
+// re-read. reservations is "other rows" — the concurrent create's new
+// reservation row is NOT. So the repair writes back a SUM taken before the
+// create committed, pushing the counter *below* reality, which inflates
+// availability and lets the tier oversell. Same defect class as Decision 27;
+// that fix corrected CreateReservation but not this statement.
+//
+// The assertions below count real reservation rows instead of reading
+// ticket_stock, on purpose: every other OVERSELL assertion in this file is
+// counter-based (active+confirmed > total), and this bug corrupts the counter
+// itself, so a counter-based check reads perfectly clean while tickets are
+// being oversold. chk_ts_active_plus_confirmed_le_total is blind for the same
+// reason — it only bounds the counter from above.
+func TestReconcileCounters_ConcurrentBlockedUpdate_NoStaleRowCount(t *testing.T) {
+	truncateAll(t)
+
+	activityID, tierID := insertActivity(t, 2) // total_quantity=2
+	blockerUser := insertUser(t)
+	victimA := insertUser(t)
+	victimB := insertUser(t)
+
+	// Seed fixable drift: the counter claims 1 active reservation while no
+	// reservation row exists. This is the precondition production is actually
+	// in when ReconcileCounters runs — CleanupService only calls it after
+	// ExpireReservationsBatch returned ErrActiveReservationsDrift.
+	if _, err := testDB.Exec(
+		`UPDATE ticket_stock SET active_reservations = 1 WHERE activity_id = $1 AND tier_id = $2`,
+		activityID, tierID,
+	); err != nil {
+		t.Fatalf("seed drift: %v", err)
+	}
+
+	// Blocker: CreateReservation's exact conditional UPDATE, run directly so
+	// the test controls when it commits. Executed synchronously, so the row
+	// lock is held before ReconcileCounters is called below — the blocking is
+	// guaranteed, not dependent on goroutine scheduling.
+	tx, err := testDB.Begin()
+	if err != nil {
+		t.Fatalf("begin blocker tx: %v", err)
+	}
+	var blockerActive int
+	err = tx.QueryRow(`
+		UPDATE ticket_stock
+		SET active_reservations = active_reservations + 1
+		WHERE activity_id = $1 AND tier_id = $2
+		  AND (total_quantity - confirmed_quantity - active_reservations) >= 1
+		RETURNING active_reservations
+	`, activityID, tierID).Scan(&blockerActive)
+	if err != nil {
+		t.Fatalf("blocker update: %v", err)
+	}
+
+	blockerDone := make(chan struct{})
+	go func() {
+		defer close(blockerDone)
+		if _, err := tx.Exec(`SELECT pg_sleep(1)`); err != nil {
+			t.Errorf("blocker sleep: %v", err)
+			return
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at, quantity)
+			 VALUES ($1, $2, $3, $4, 'active', now() + interval '5 minutes', 1)`,
+			uuid.New(), activityID, tierID, blockerUser,
+		); err != nil {
+			t.Errorf("blocker insert: %v", err)
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			t.Errorf("blocker commit: %v", err)
+		}
+	}()
+
+	// The row lock was taken synchronously above; this just lets the
+	// background goroutine reach its pg_sleep.
+	time.Sleep(100 * time.Millisecond)
+
+	repo := newRepo()
+	ctx := context.Background()
+
+	// Victim: the real self-healing call. Its detection SELECT is not blocked
+	// by the row lock and sees committed state (counter=1, real=0) → drift
+	// detected → tier picked. Its repair UPDATE then blocks on the row lock.
+	_, failed, err := repo.ReconcileCounters(ctx)
+
+	<-blockerDone
+
+	// No error and nothing quarantined either way: under contention the
+	// repair declines silently, and with the old cross-table shape it wrote
+	// the stale value just as silently. Neither path signals anything, which
+	// is why the assertions below have to inspect state directly.
+	if err != nil {
+		t.Fatalf("ReconcileCounters: %v", err)
+	}
+	if len(failed) != 0 {
+		t.Fatalf("ReconcileCounters reported failed tiers: %v", failed)
+	}
+
+	counterAfterReconcile := readStockCounter(t, activityID, tierID)
+	realAfterReconcile := readRealActive(t, tierID)
+
+	// Assertion 1 — direction, not equality. Under contention the correct
+	// behaviour is to decline (leaving the counter temporarily high), not to
+	// force convergence, so counter == real is NOT required here. What is
+	// required is that the counter is never pushed *below* reality: that is
+	// the direction that inflates availability and oversells. Too high only
+	// undersells, and the quiescent reconcile at the end of this test proves
+	// it still converges.
+	if counterAfterReconcile < realAfterReconcile {
+		t.Errorf("STALE WRITE: ReconcileCounters left the counter (%d) BELOW real active"+
+			" reservations (%d) — a cross-table SUM taken before the concurrent create"+
+			" committed was written back, inflating availability",
+			counterAfterReconcile, realAfterReconcile)
+	}
+
+	// Assertion 2 — the consequence. Only one real slot is left (total=2, one
+	// real active reservation from the blocker), so these two callers must
+	// not both succeed. The exact split is deliberately not asserted: with a
+	// temporarily-high counter both are correctly refused, which is safe.
+	created, soldOut := 0, 0
+	for _, u := range []uuid.UUID{victimA, victimB} {
+		_, err := repo.CreateReservation(ctx, activityID, tierID, u, 30*time.Second, 1)
+		switch {
+		case err == nil:
+			created++
+		case errors.Is(err, appErr.ErrSoldOut):
+			soldOut++
+		default:
+			t.Fatalf("unexpected CreateReservation error: %v", err)
+		}
+	}
+
+	counterFinal := readStockCounter(t, activityID, tierID)
+	realFinal := readRealActive(t, tierID)
+
+	var confirmed, total int
+	if err := testDB.QueryRow(
+		`SELECT confirmed_quantity, total_quantity FROM ticket_stock WHERE activity_id = $1 AND tier_id = $2`,
+		activityID, tierID,
+	).Scan(&confirmed, &total); err != nil {
+		t.Fatalf("read stock: %v", err)
+	}
+
+	// Assertion 2 proper — the hard invariant, counted from rows rather than
+	// from the counter. Every other OVERSELL assertion in this file reads
+	// ticket_stock, which this defect corrupts, so they all read clean here.
+	if realFinal+confirmed > total {
+		t.Fatalf(`OVERSELL PROVEN — ReconcileCounters wrote the counter below reality, and tickets
+were then sold against capacity that no longer existed.
+
+  timeline (ticket_stock.active_reservations  vs  real 'active' reservation rows)
+    seed                   : counter=1  real=0   (pre-existing fixable drift)
+    blocker committed      : counter=2  real=1
+    after ReconcileCounters: counter=%d  real=%d   <-- stale cross-table SUM written back
+    after 2 more creates   : counter=%d  real=%d   (%d created, %d sold out)
+
+  total_quantity=%d  confirmed_quantity=%d  real_active=%d  => OVERSOLD BY %d
+  ReconcileCounters returned err=<nil>, failed=[] — no error, no metric, no CHECK fired.
+  Counter-based view (what every other assertion in this file checks) reads clean:
+    counter=%d + confirmed=%d <= total=%d`,
+			counterAfterReconcile, realAfterReconcile,
+			counterFinal, realFinal, created, soldOut,
+			total, confirmed, realFinal, realFinal+confirmed-total,
+			counterFinal, confirmed, total)
+	}
+
+	// Assertion 3 — declining under contention must not mean never repairing.
+	// Nothing is racing any more, so a second pass has to converge the counter
+	// onto reality; otherwise the CAS guard would have traded one bug for a
+	// permanently wedged self-healing path.
+	if _, failed, err := repo.ReconcileCounters(ctx); err != nil {
+		t.Fatalf("quiescent ReconcileCounters: %v", err)
+	} else if len(failed) != 0 {
+		t.Fatalf("quiescent ReconcileCounters reported failed tiers: %v", failed)
+	}
+	if counter, real := readStockCounter(t, activityID, tierID), readRealActive(t, tierID); counter != real {
+		t.Errorf("self-healing did not converge once quiesced: counter=%d, real active=%d", counter, real)
+	}
+}
+
 // ── CancelReservation ─────────────────────────────────────────────────────────
 
 func TestCancelReservation_Basic(t *testing.T) {

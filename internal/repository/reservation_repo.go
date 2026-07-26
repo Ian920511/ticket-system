@@ -831,15 +831,48 @@ func diagnoseReservationForCaller(
 	return status, nil
 }
 
+// driftedTier is one (activity, tier) whose counter disagreed with reality,
+// together with the two numbers that disagreement was derived from. Both are
+// read by the same statement — and therefore the same snapshot — so they are
+// a consistent pair; the repair below relies on that pairing.
+type driftedTier struct {
+	ActivityID int64
+	TierID     int64
+	Counter    int64 // ticket_stock.active_reservations as observed
+	Actual     int64 // SUM(quantity) of active reservations as observed
+}
+
 // ReconcileCounters corrects active_reservations for any tier where the
 // counter has drifted from the actual sum of active reservation quantities.
-// Each tier is corrected by its own statement: tier_id alone uniquely
-// identifies a ticket_stock row (it's a foreign key to ticket_tiers.id, a
-// global serial PK), so a per-tier UPDATE failing its CHECK constraint
-// (reality itself breaks the invariant — possible only for rows injected
-// outside the app) only quarantines that one tier, never a whole activity's
-// other tiers (observed live pre-tiers, at the activity granularity; see
-// docs/runbook.md section 17).
+//
+// The repair is a compare-and-swap, not a recomputation: the detection query
+// reads the counter and the real sum together (one statement, one snapshot),
+// and the UPDATE below writes the new value only while the counter still
+// holds the value that sum was paired with. Its WHERE clause therefore
+// references nothing but the target row's own columns.
+//
+// That restriction is the whole point, and it is the same rule Decision 27
+// established for CreateReservation. An UPDATE that has to wait on a
+// concurrent writer's row lock is re-checked by PostgreSQL's EvalPlanQual
+// against a *freshly re-read target row* but against the *original snapshot*
+// for every other table. A cross-table subquery here (the previous shape)
+// therefore wrote back a SUM taken before the concurrent reservation
+// committed, pushing the counter below reality — which inflates availability
+// and oversells. chk_ts_active_plus_confirmed_le_total cannot catch that: it
+// only bounds the counter from above. See
+// TestReconcileCounters_ConcurrentBlockedUpdate_NoStaleRowCount.
+//
+// A losing CAS (0 rows) means a concurrent writer moved the counter, so this
+// observation is stale and is dropped rather than forced; the next cleanup
+// tick re-observes and retries. Leaving the counter temporarily too high
+// undersells, never oversells.
+//
+// Each tier is corrected by its own statement, so a per-tier UPDATE failing
+// its CHECK constraint (reality itself breaks the invariant — possible only
+// for rows injected outside the app) only quarantines that one tier, never a
+// whole activity's other tiers (observed live pre-tiers, at the activity
+// granularity; see docs/runbook.md section 17).
+//
 // Returns the number of tiers corrected and the IDs of tiers whose
 // correction the CHECK constraint rejected — those need manual investigation,
 // not retries.
@@ -850,13 +883,20 @@ func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, []int64
 	)
 	defer span.End()
 
+	// activity_id joins as well as tier_id so this matches
+	// idx_reservations_active_by_tier, and so the repair below can address
+	// ticket_stock by its full composite primary key.
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT ts.tier_id
+		SELECT ts.activity_id, ts.tier_id, ts.active_reservations,
+		       COALESCE(SUM(r.quantity), 0) AS actual
 		FROM ticket_stock ts
-		LEFT JOIN reservations r ON r.tier_id = ts.tier_id AND r.status = 'active'
-		GROUP BY ts.tier_id, ts.active_reservations
+		LEFT JOIN reservations r
+		       ON r.activity_id = ts.activity_id
+		      AND r.tier_id     = ts.tier_id
+		      AND r.status      = 'active'
+		GROUP BY ts.activity_id, ts.tier_id, ts.active_reservations
 		HAVING ts.active_reservations != COALESCE(SUM(r.quantity), 0)
-		ORDER BY ts.tier_id
+		ORDER BY ts.activity_id, ts.tier_id
 	`)
 	if err != nil {
 		span.RecordError(err)
@@ -865,15 +905,15 @@ func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, []int64
 	}
 	defer rows.Close()
 
-	var drifted []int64
+	var drifted []driftedTier
 	for rows.Next() {
-		var tierID int64
-		if err := rows.Scan(&tierID); err != nil {
+		var d driftedTier
+		if err := rows.Scan(&d.ActivityID, &d.TierID, &d.Counter, &d.Actual); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			return 0, nil, err
 		}
-		drifted = append(drifted, tierID)
+		drifted = append(drifted, d)
 	}
 	if err := rows.Err(); err != nil {
 		span.RecordError(err)
@@ -883,24 +923,20 @@ func (r *ReservationRepo) ReconcileCounters(ctx context.Context) (int64, []int64
 
 	var fixed int64
 	var failed []int64
-	for _, tierID := range drifted {
-		// The sum is re-derived inside the UPDATE (not reused from the
-		// SELECT above) and the != guard is kept, so a tier that converged
-		// in between is a harmless no-op.
+	for _, d := range drifted {
+		// Compare-and-swap. Every column in the WHERE clause belongs to the
+		// target row itself, so EvalPlanQual's re-check after a lock wait is
+		// evaluated against current reality and correctly declines a stale
+		// observation instead of writing it.
 		res, err := r.db.ExecContext(ctx, `
-			UPDATE ticket_stock ts
-			SET active_reservations = sub.actual_count
-			FROM (
-				SELECT COALESCE(SUM(quantity), 0) AS actual_count
-				FROM reservations
-				WHERE tier_id = $1 AND status = 'active'
-			) sub
-			WHERE ts.tier_id = $1
-			  AND ts.active_reservations != sub.actual_count
-		`, tierID)
+			UPDATE ticket_stock
+			SET active_reservations = $3
+			WHERE activity_id = $1 AND tier_id = $2
+			  AND active_reservations = $4
+		`, d.ActivityID, d.TierID, d.Actual, d.Counter)
 		if err != nil {
 			if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "23514" { // check_violation
-				failed = append(failed, tierID)
+				failed = append(failed, d.TierID)
 				continue
 			}
 			span.RecordError(err)
