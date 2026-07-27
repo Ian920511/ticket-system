@@ -509,18 +509,36 @@ func TestE2E_CheckoutHappyPath(t *testing.T) {
 		t.Error("expected non-empty payment intent info")
 	}
 
-	// Idempotency: a repeat checkout on the same reservation returns the same order.
+	// Idempotency: a repeat checkout on the same reservation returns the same
+	// order *and* the same payment intent.
+	//
+	// The intent half is the one that matters and the one this test used to
+	// omit: it decoded order_id alone, so it asserted the half that was already
+	// guaranteed by orders.reservation_id being UNIQUE and stayed silent on the
+	// half that was not. The provider call ran unconditionally after the
+	// transaction and minted a fresh intent each time, leaving one order with
+	// two payable handles and a user who could be charged twice.
+	//
+	// This is also the only test that exercises the whole chain against the
+	// real MockProvider — HTTP, service (which derives the idempotency key from
+	// the order), provider (which honours it). The unit tests either side cover
+	// one half each and would both pass with the two ends unwired.
 	repeatResp := srv.post(t, "/v1/reservations/"+reservationID+"/checkout", "", userToken)
 	if repeatResp.StatusCode != http.StatusCreated {
 		repeatResp.Body.Close()
 		t.Fatalf("repeat checkout: expected 201, got %d", repeatResp.StatusCode)
 	}
 	var second struct {
-		OrderID int64 `json:"order_id"`
+		OrderID         int64  `json:"order_id"`
+		PaymentIntentID string `json:"payment_intent_id"`
 	}
 	decodeBody(t, repeatResp, &second)
 	if second.OrderID != first.OrderID {
 		t.Errorf("expected idempotent repeat checkout to return order_id %d, got %d", first.OrderID, second.OrderID)
+	}
+	if second.PaymentIntentID != first.PaymentIntentID {
+		t.Errorf("repeat checkout minted a second payment intent (%q then %q) — one order is now payable twice",
+			first.PaymentIntentID, second.PaymentIntentID)
 	}
 }
 
