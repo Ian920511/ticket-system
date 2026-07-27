@@ -24,6 +24,24 @@ jobs:
       - name: Generate Postgres TLS cert
         run: make db-certs
 
+      # Fails before anything starts, because the symptom otherwise is three
+      # layers away from the cause. docker-compose.yml deliberately gives
+      # POSTGRES_PASSWORD no default, so a missing secret surfaces as
+      # "container ticket-postgres exited (1)" with the api container failing
+      # as a dependency — which is what the first ever scheduled run of this
+      # workflow reported, and it took reading the compose file to explain.
+      # Prints names only, never values.
+      - name: Verify required secrets
+        run: |
+          missing=0
+          for v in POSTGRES_PASSWORD JWT_SECRET PAYMENT_WEBHOOK_SECRET ADMIN_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error::$v is empty — set the corresponding LOADTEST_* repository secret"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+
       - name: Start services
         run: docker compose up -d api postgres redis
 
