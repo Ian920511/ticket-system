@@ -77,6 +77,10 @@ spec:
               port: http
             initialDelaySeconds: 5
             periodSeconds: 5
+            # Paired with READYZ_TIMEOUT in config.env, which must stay below
+            # this: the handler then answers a specific 503 ("database not
+            # ready") within its own budget instead of being cut off here,
+            # which only says the probe timed out. Change both together.
             timeoutSeconds: 3
             failureThreshold: 3
           # /readyz has no shutdown-awareness — it stays 200 (DB/Redis permitting)

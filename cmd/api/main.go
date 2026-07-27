@@ -237,7 +237,7 @@ func main() {
 	// --- HTTP Handlers ---
 	reservationHandler := httpHandler.NewReservationHandler(reservationService, cfg.RequestTimeout, logger)
 	activityHandler := httpHandler.NewActivityHandler(activityRepo, logger)
-	healthHandler := httpHandler.NewHealthHandler(db, &redisPingAdapter{rdb})
+	healthHandler := httpHandler.NewHealthHandler(db, &redisPingAdapter{rdb}, cfg.ReadyzTimeout)
 	authHandler := httpHandler.NewAuthHandler(userRepo, refreshTokenRepo, cfg.JWTSecret, cfg.JWTExpiry, cfg.RefreshTokenTTL, logger)
 	userHandler := httpHandler.NewUserHandler(userRepo, logger)
 	orderHandler := httpHandler.NewOrderHandler(orderRepo, orderService, cfg.RequestTimeout, logger)
@@ -356,12 +356,18 @@ func main() {
 	})
 
 	// --- API Server ---
+	// ReadHeaderTimeout is separate from ReadTimeout on purpose: ReadTimeout
+	// covers headers *and* body, so it has to be generous enough for a slow
+	// upload, which makes it useless as a bound on a client that dribbles
+	// headers and never finishes them. Without its own header deadline each
+	// such connection occupies a server goroutine for the full ReadTimeout.
 	srv := &http.Server{
-		Addr:         cfg.ServerAddr,
-		Handler:      r,
-		ReadTimeout:  cfg.ReadTimeout,
-		WriteTimeout: cfg.WriteTimeout,
-		IdleTimeout:  cfg.IdleTimeout,
+		Addr:              cfg.ServerAddr,
+		Handler:           r,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
 	}
 
 	go func() {
@@ -384,11 +390,12 @@ func main() {
 	metricsMux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	metricsMux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	metricsSrv := &http.Server{
-		Addr:         cfg.MetricsAddr,
-		Handler:      metricsMux,
-		ReadTimeout:  cfg.ReadTimeout,
-		WriteTimeout: cfg.WriteTimeout,
-		IdleTimeout:  cfg.IdleTimeout,
+		Addr:              cfg.MetricsAddr,
+		Handler:           metricsMux,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
 	}
 
 	go func() {

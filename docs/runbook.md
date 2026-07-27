@@ -112,9 +112,11 @@ openssl rand -hex 32
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SERVER_ADDR` | `:8080` | Listen address |
-| `SERVER_READ_TIMEOUT` | `30s` | HTTP read timeout |
+| `SERVER_READ_HEADER_TIMEOUT` | `5s` | Header-read deadline; bounds slow-header connections that `SERVER_READ_TIMEOUT` is too generous to catch |
+| `SERVER_READ_TIMEOUT` | `30s` | HTTP read timeout (headers + body) |
 | `SERVER_WRITE_TIMEOUT` | `60s` | HTTP write timeout |
 | `SERVER_IDLE_TIMEOUT` | `120s` | HTTP idle timeout |
+| `READYZ_TIMEOUT` | `2s` | Whole-check budget for `/readyz`; must stay below the readiness probe's `timeoutSeconds` |
 | `MAX_BODY_BYTES` | `1048576` (1 MB) | Max request body size |
 | `SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown window |
 

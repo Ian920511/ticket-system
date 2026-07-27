@@ -706,10 +706,12 @@ All configuration is via environment variables. Required variables must be set; 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SERVER_ADDR` | `:8080` | API listen address |
-| `SERVER_READ_TIMEOUT` | `30s` | HTTP read timeout |
+| `SERVER_READ_HEADER_TIMEOUT` | `5s` | Deadline for reading request headers. Separate from `SERVER_READ_TIMEOUT`, which also covers the body and so must stay generous enough for a slow upload — that makes it useless as a bound on a client that dribbles headers and never finishes them |
+| `SERVER_READ_TIMEOUT` | `30s` | HTTP read timeout (headers + body) |
 | `SERVER_WRITE_TIMEOUT` | `60s` | HTTP write timeout |
 | `SERVER_IDLE_TIMEOUT` | `120s` | HTTP idle timeout |
-| `REQUEST_TIMEOUT` | `10s` | Per-request work budget for create/confirm reservation; exceeded → 408 (`0` disables) |
+| `REQUEST_TIMEOUT` | `10s` | Per-request work budget for every reservation route (create/confirm/checkout/get/cancel) and order refund; exceeded → 408 (`0` disables) |
+| `READYZ_TIMEOUT` | `2s` | Bounds the whole `/readyz` check. Keep below the readiness probe's `timeoutSeconds` so a hung dependency yields a specific 503 rather than an ambiguous probe timeout (`0` disables) |
 | `MAX_BODY_BYTES` | `1048576` | Max request body size (bytes) |
 | `SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown wait |
 

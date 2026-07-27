@@ -43,7 +43,9 @@ type mockReservationService struct {
 	confirmFn      func(ctx context.Context) error // optional ctx-aware override
 	getReservation *repository.Reservation
 	getErr         error
+	getFn          func(ctx context.Context) (*repository.Reservation, error) // optional ctx-aware override
 	cancelErr      error
+	cancelFn       func(ctx context.Context) error // optional ctx-aware override
 	checkoutResult repository.CheckoutResult
 	checkoutIntent payment.PaymentIntent
 	checkoutErr    error
@@ -64,11 +66,17 @@ func (m *mockReservationService) ConfirmReservation(ctx context.Context, _ uuid.
 	return m.confirmErr
 }
 
-func (m *mockReservationService) GetReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) (*repository.Reservation, error) {
+func (m *mockReservationService) GetReservation(ctx context.Context, _ uuid.UUID, _ uuid.UUID) (*repository.Reservation, error) {
+	if m.getFn != nil {
+		return m.getFn(ctx)
+	}
 	return m.getReservation, m.getErr
 }
 
-func (m *mockReservationService) CancelReservation(_ context.Context, _ uuid.UUID, _ uuid.UUID) error {
+func (m *mockReservationService) CancelReservation(ctx context.Context, _ uuid.UUID, _ uuid.UUID) error {
+	if m.cancelFn != nil {
+		return m.cancelFn(ctx)
+	}
 	return m.cancelErr
 }
 
@@ -666,6 +674,73 @@ func TestCancelReservation_InternalError(t *testing.T) {
 	rr := deleteReservation(t, uuid.New().String(), svc)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", rr.Code)
+	}
+}
+
+// serveWithin runs the router and fails the test if the handler has not
+// returned within budget.
+//
+// The obvious shape — call ServeHTTP directly, then assert on elapsed time —
+// cannot report anything when the deadline is missing: the stub below waits on
+// ctx.Done(), so a handler that never sets a deadline never returns and the
+// assertion after it never runs. The test hangs until the package-wide timeout
+// panics, which is a failure, but one that says nothing about why. Handing the
+// call to a goroutine keeps the diagnosis in the test that owns it.
+//
+// The recorder is only read after done closes, so the timeout path never races
+// the still-running handler.
+func serveWithin(t *testing.T, budget time.Duration, r http.Handler, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.ServeHTTP(rr, req)
+	}()
+	select {
+	case <-done:
+		return rr
+	case <-time.After(budget):
+		t.Fatalf("handler still running after %v — request timeout not enforced", budget)
+		return nil
+	}
+}
+
+// TestCancelReservation_RequestTimeout matters more than the read paths:
+// cancel writes ticket_stock. Without a request budget the only bound is the
+// server's WriteTimeout, long enough for a stalled transaction to keep holding
+// a pool connection and the stock row's lock after the caller has given up.
+func TestCancelReservation_RequestTimeout(t *testing.T) {
+	svc := &mockReservationService{cancelFn: func(ctx context.Context) error {
+		<-ctx.Done() // returns only once the handler's deadline fires
+		return ctx.Err()
+	}}
+	handler := apphttp.NewReservationHandler(svc, 30*time.Millisecond, noopLogger())
+
+	r := chi.NewRouter()
+	r.Delete("/reservations/{id}", handler.CancelReservation)
+	req := withAuthUser(httptest.NewRequest(http.MethodDelete, "/reservations/"+uuid.New().String(), nil))
+
+	rr := serveWithin(t, 2*time.Second, r, req)
+	if rr.Code != http.StatusRequestTimeout {
+		t.Errorf("expected 408, got %d", rr.Code)
+	}
+}
+
+func TestGetReservation_RequestTimeout(t *testing.T) {
+	svc := &mockReservationService{getFn: func(ctx context.Context) (*repository.Reservation, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	handler := apphttp.NewReservationHandler(svc, 30*time.Millisecond, noopLogger())
+
+	r := chi.NewRouter()
+	r.Get("/reservations/{id}", handler.GetReservation)
+	req := withAuthUser(httptest.NewRequest(http.MethodGet, "/reservations/"+uuid.New().String(), nil))
+
+	rr := serveWithin(t, 2*time.Second, r, req)
+	if rr.Code != http.StatusRequestTimeout {
+		t.Errorf("expected 408, got %d", rr.Code)
 	}
 }
 

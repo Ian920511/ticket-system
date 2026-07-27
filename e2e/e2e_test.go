@@ -172,7 +172,7 @@ func setupServer(t *testing.T, reservationTTL time.Duration) *testServer {
 
 	reservationHandler := apphttp.NewReservationHandler(reservationSvc, 10*time.Second, logger)
 	activityHandler := apphttp.NewActivityHandler(activityRepo, logger)
-	healthHandler := apphttp.NewHealthHandler(testDB, noopRedisPinger{})
+	healthHandler := apphttp.NewHealthHandler(testDB, noopRedisPinger{}, 2*time.Second)
 	authHandler := apphttp.NewAuthHandler(userRepo, refreshTokenRepo, e2eJWTSecret, e2eJWTExpiry, e2eRefreshTokenTTL, logger)
 	userHandler := apphttp.NewUserHandler(userRepo, logger)
 	paymentHandler := apphttp.NewPaymentHandler(paymentProvider, paymentRepo, "mock", logger)

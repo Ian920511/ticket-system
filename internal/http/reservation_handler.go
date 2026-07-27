@@ -439,7 +439,10 @@ func (h *ReservationHandler) GetReservation(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	res, err := h.svc.GetReservation(r.Context(), reservationID, user.ID)
+	ctx, cancel := h.requestCtx(r)
+	defer cancel()
+
+	res, err := h.svc.GetReservation(ctx, reservationID, user.ID)
 	if err != nil {
 		reqID := chimiddleware.GetReqID(r.Context())
 		switch {
@@ -449,6 +452,9 @@ func (h *ReservationHandler) GetReservation(w http.ResponseWriter, r *http.Reque
 		case errors.Is(err, appErr.ErrForbidden):
 			h.logger.WarnContext(r.Context(), "reservation owned by different user", "reservation_id", reservationID, "request_id", reqID)
 			writeForbidden(w)
+		case requestTimedOut(ctx):
+			h.logger.WarnContext(r.Context(), "request timed out", "reservation_id", reservationID, "request_id", reqID)
+			writeRequestTimedOut(w)
 		default:
 			h.logger.ErrorContext(r.Context(), "get reservation failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
 			writeError(w, "internal error", http.StatusInternalServerError)
@@ -500,7 +506,15 @@ func (h *ReservationHandler) CancelReservation(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	err = h.svc.CancelReservation(r.Context(), reservationID, user.ID)
+	// Cancel writes ticket_stock, so it needs the same request budget as the
+	// other stock-mutating paths; without it the only bound is the server's
+	// 60s WriteTimeout, which is long enough for a stalled transaction to hold
+	// a pool connection and the stock row's lock well past the point the caller
+	// gave up.
+	ctx, cancel := h.requestCtx(r)
+	defer cancel()
+
+	err = h.svc.CancelReservation(ctx, reservationID, user.ID)
 
 	reqID := chimiddleware.GetReqID(r.Context())
 
@@ -527,6 +541,10 @@ func (h *ReservationHandler) CancelReservation(w http.ResponseWriter, r *http.Re
 	case errors.Is(err, appErr.ErrReservationCancelled):
 		h.logger.WarnContext(r.Context(), "reservation already cancelled", "reservation_id", reservationID, "request_id", reqID)
 		writeError(w, "reservation already cancelled", http.StatusGone)
+
+	case requestTimedOut(ctx):
+		h.logger.WarnContext(r.Context(), "request timed out", "reservation_id", reservationID, "request_id", reqID)
+		writeRequestTimedOut(w)
 
 	default:
 		h.logger.ErrorContext(r.Context(), "cancel reservation failed", "reservation_id", reservationID, "request_id", reqID, "error", err)
