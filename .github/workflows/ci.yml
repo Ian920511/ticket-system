@@ -81,7 +81,7 @@ jobs:
           COVERAGE=$(go tool cover -func=coverage-unit.out | grep ^total | awk '{print $3}' | tr -d '%')
           echo "Unit test coverage: ${COVERAGE}%"
           awk "BEGIN{if ($COVERAGE+0 < 60) {print \"Coverage \" $COVERAGE \"% is below 60% threshold\"; exit 1}}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: coverage-unit
           path: coverage-unit.out
@@ -128,7 +128,7 @@ jobs:
           COVERAGE=$(go tool cover -func=coverage-integration.out | grep ^total | awk '{print $3}' | tr -d '%')
           echo "Integration test coverage: ${COVERAGE}%"
           awk "BEGIN{if ($COVERAGE+0 < 55) {print \"Coverage \" $COVERAGE \"% is below 55% threshold\"; exit 1}}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: coverage-integration
           path: coverage-integration.out
@@ -165,7 +165,7 @@ jobs:
           COVERAGE=$(go tool cover -func=coverage-e2e.out | grep ^total | awk '{print $3}' | tr -d '%')
           echo "E2E test coverage: ${COVERAGE}%"
           awk "BEGIN{if ($COVERAGE+0 < 25) {print \"Coverage \" $COVERAGE \"% is below 25% threshold\"; exit 1}}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: coverage-e2e
           path: coverage-e2e.out
