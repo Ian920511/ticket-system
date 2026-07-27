@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
@@ -150,6 +151,24 @@ func (r *PaymentRepo) RecordWebhookEvent(ctx context.Context, event WebhookEvent
 		ON CONFLICT (provider_payment_id) DO NOTHING
 	`, event.OrderID, event.Provider, event.ProviderPaymentID, event.AmountCents, event.PaymentStatus)
 	if err != nil {
+		// idx_payments_order_succeeded: a *different* payment succeeded for an
+		// order that already has one. The ON CONFLICT arbiter above only covers
+		// provider_payment_id, so this surfaces as an error rather than being
+		// absorbed — which is correct, because it is not a redelivery of a
+		// payment we have seen, it is a second charge.
+		//
+		// Named rather than left as a raw driver error so it becomes a 409 with
+		// a metric instead of a 500 the provider retries forever. The
+		// transaction rolls back with it, so no payments row is written and the
+		// order keeps whatever state it already had.
+		if pqErr, ok := err.(*pq.Error); ok &&
+			pqErr.Code == "23505" && pqErr.Constraint == "idx_payments_order_succeeded" {
+			err = fmt.Errorf("%w: order %d, incoming payment %s",
+				appErr.ErrDuplicateSucceededPayment, event.OrderID, event.ProviderPaymentID)
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return false, false, err
+		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		return false, false, err

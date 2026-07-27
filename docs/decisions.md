@@ -1770,6 +1770,44 @@ now pins `ORDER BY p.id LIMIT 1`. Refunding the oldest charge is still arbitrary
 arbitrary is what makes it testable and turns the leftover row into an identifiable unrefunded charge during
 reconciliation instead of a coin flip between runs.
 
+**Follow-up the same day: the invariant moved into the schema.** Everything above left "one succeeded
+payment per order" as an emergent property — it held because the provider adapter deduplicated, and the
+schema said nothing. That is the same arrangement this project keeps finding on the wrong end of: an
+invariant maintained by whoever happens to be upstream, with nothing underneath it. A partial unique index,
+`idx_payments_order_succeeded ON payments (order_id) WHERE status = 'succeeded'`, now refuses the second
+charge outright. It is partial because declines are expected to repeat, and it survives every legitimate
+sequence this system produces: decline-then-retry leaves one failed row and one succeeded one; a refund
+INSERTs a `refunded` row and leaves the `succeeded` one intact; refund-then-rebuy is a new reservation and
+therefore a new order.
+
+`RecordWebhookEvent` names the resulting `23505` as `ErrDuplicateSucceededPayment` — the `ON CONFLICT`
+arbiter covers `provider_payment_id` only, so a conflict on this index is genuinely a second charge rather
+than a redelivery, and it must not be absorbed. The webhook answers **409**, not 400: the payload is
+well-formed and correctly signed, it conflicts with state already held. `webhook_events_total{result=
+"duplicate_payment"}` is the signal, and a non-zero value means money moved twice and only the provider can
+put it back.
+
+Two existing concurrency tests fire ten *distinct* succeeded charges at one order, so nine now come back
+rejected. That was left as-is rather than rewritten: before the index those nine were silent no-ops (the
+order had already left `pending_payment`), so the race each test exercises is unchanged — only the rejection
+became explicit. Both gained an assertion that at most one succeeded row survives, which is what the index
+actually promises.
+
+`GetRefundableOrder` keeps its `ORDER BY p.id LIMIT 1` even though the index makes multiple matches
+impossible, and the reason is specific rather than reflexive: a `CONCURRENTLY`-built index that fails
+part-way is left INVALID and enforces nothing while goose still records the migration as applied — observed
+on this project, documented in `docs/runbook.md` section 6. The ordering is what stands between that silent
+state and a refund that picks differently on two runs.
+
+**Deliberately not changed: a failed payment does not release stock immediately.** The reservation stays
+`active` until its window lapses and the cleanup worker reclaims it, so the ticket returns within at most
+`PAYMENT_TTL` rather than at once. Two costs are accepted: the stock sits idle during that window, and the
+user cannot re-purchase in the meantime because their own `active` reservation blocks a new one. Immediate
+release would mirror `recordRefundedPayment` and is safe to add — the `pending_payment` guard means an
+out-of-order event cannot cancel a paid ticket — but the owner's judgement is that selling out is not the
+binding constraint here, so the delay is not worth the extra path. Recorded so that a later reader finds a
+decision rather than an oversight.
+
 `GetRefundableOrder` also had no repository-level test at all, which is how the nondeterminism stayed a prose
 note for so long. It has five now, including the two-payment case — and that one needed a second attempt to
 be worth anything. The first version seeded both payments naturally and asserted the result was stable

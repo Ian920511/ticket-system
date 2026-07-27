@@ -341,6 +341,24 @@ func TestRecordWebhookEvent_Replay(t *testing.T) {
 // before the payment succeeded event is a safe no-op — not an error, not an
 // illegal state — and that a subsequent succeeded event still correctly
 // reaches 'paid' afterward.
+// assertAtMostOneSucceededPayment pins the invariant behind
+// idx_payments_order_succeeded: however many charges are thrown at one order,
+// only one may land as succeeded. Everything else about a double charge —
+// which one a refund reverses, what the customer sees on their statement —
+// follows from whether this holds.
+func assertAtMostOneSucceededPayment(t *testing.T, orderID int64) {
+	t.Helper()
+	var n int
+	if err := testDB.QueryRow(
+		`SELECT count(*) FROM payments WHERE order_id = $1 AND status = 'succeeded'`, orderID,
+	).Scan(&n); err != nil {
+		t.Fatalf("count succeeded payments: %v", err)
+	}
+	if n > 1 {
+		t.Errorf("order %d has %d succeeded payments — the customer was charged more than once", orderID, n)
+	}
+}
+
 // setPriceCents fixes a tier's unit price so a test can reason about the exact
 // order amount a checkout will snapshot.
 func setPriceCents(t *testing.T, tierID, priceCents int64) {
@@ -871,7 +889,13 @@ func TestConcurrentExpireAndWebhookSucceeded_NoCorruption(t *testing.T) {
 				AmountCents:       amountCents,
 				PaymentStatus:     repository.PaymentStatusSucceeded,
 			})
-			if err != nil {
+			// Distinct payment ids means these are distinct charges, and
+			// idx_payments_order_succeeded now permits one per order, so all but
+			// the winner are rejected. Expected, not noise: before the index
+			// they were silent no-ops (the order had already left
+			// pending_payment), so the race being exercised is unchanged — only
+			// the rejection is now explicit instead of invisible.
+			if err != nil && !errors.Is(err, appErr.ErrDuplicateSucceededPayment) {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
@@ -883,6 +907,8 @@ func TestConcurrentExpireAndWebhookSucceeded_NoCorruption(t *testing.T) {
 	for i, err := range errs {
 		t.Errorf("call %d: unexpected error: %v", i, err)
 	}
+
+	assertAtMostOneSucceededPayment(t, orderID)
 
 	var reservationStatus, orderStatus string
 	testDB.QueryRow("SELECT status FROM reservations WHERE id = $1", resID).Scan(&reservationStatus)
@@ -964,7 +990,12 @@ func TestConcurrentFailedAndSucceeded_SameOrder_NoCorruption(t *testing.T) {
 				OrderID: orderID, Provider: "mock", ProviderPaymentID: fmt.Sprintf("pi_succeed_%d", i),
 				AmountCents: amountCents, PaymentStatus: repository.PaymentStatusSucceeded,
 			})
-			if err != nil && !errors.Is(err, appErr.ErrOrderAlreadyResolved) {
+			// ErrDuplicateSucceededPayment joins ErrOrderAlreadyResolved as an
+			// expected outcome: these are ten distinct charges against one
+			// order, and idx_payments_order_succeeded admits exactly one. The
+			// count assertion after the wait is what pins that.
+			if err != nil && !errors.Is(err, appErr.ErrOrderAlreadyResolved) &&
+				!errors.Is(err, appErr.ErrDuplicateSucceededPayment) {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
@@ -976,6 +1007,8 @@ func TestConcurrentFailedAndSucceeded_SameOrder_NoCorruption(t *testing.T) {
 	for i, err := range errs {
 		t.Errorf("call %d: unexpected error: %v", i, err)
 	}
+
+	assertAtMostOneSucceededPayment(t, orderID)
 
 	var orderStatus, reservationStatus string
 	testDB.QueryRow("SELECT status FROM orders WHERE id = $1", orderID).Scan(&orderStatus)

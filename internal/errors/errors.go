@@ -32,6 +32,7 @@ var (
 	ErrIdempotencyKeyConflict     = errors.New("idempotency key already used for a different order")
 	ErrOrderAlreadyResolved       = errors.New("order already resolved by a concurrent event")
 	ErrPaymentAmountMismatch      = errors.New("payment amount does not match the order")
+	ErrDuplicateSucceededPayment  = errors.New("order already has a succeeded payment")
 
 	ErrOrderNotFound          = errors.New("order not found")
 	ErrOrderNotRefundable     = errors.New("order not refundable")

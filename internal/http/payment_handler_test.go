@@ -74,6 +74,22 @@ func TestWebhook_AmountMismatch_Rejected(t *testing.T) {
 	}
 }
 
+// TestWebhook_DuplicateSucceededPayment_Rejected pins 409 rather than 400: the
+// payload is well-formed and correctly signed, it conflicts with state we
+// already hold. Non-2xx either way, so the provider sees a failed delivery and
+// the discrepancy is not left visible only in our logs.
+func TestWebhook_DuplicateSucceededPayment_Rejected(t *testing.T) {
+	provider := &mockPaymentProviderVerifier{event: payment.Event{
+		Type: payment.EventTypePaymentSucceeded, PaymentID: "pi_second", OrderID: 1, AmountCents: 100,
+	}}
+	repo := &mockPaymentRepository{err: appErr.ErrDuplicateSucceededPayment}
+
+	rr := postWebhook(t, `{}`, provider, repo)
+	if rr.Code != http.StatusConflict {
+		t.Errorf("expected 409 for a second succeeded charge on one order, got %d", rr.Code)
+	}
+}
+
 func TestWebhook_InvalidSignature(t *testing.T) {
 	provider := &mockPaymentProviderVerifier{err: errors.New("invalid signature")}
 	rr := postWebhook(t, `{}`, provider, &mockPaymentRepository{})

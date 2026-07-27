@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 
 	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/repository"
@@ -341,58 +342,62 @@ func TestGetRefundableOrder_NotPaid(t *testing.T) {
 	}
 }
 
-// TestGetRefundableOrder_TwoSucceededPayments_Deterministic pins the tie-break
-// when an order carries more than one succeeded payment.
+// TestPayments_SecondSucceededChargeRejected replaces an earlier test that
+// asserted which of two succeeded charges a refund would pick. That question no
+// longer arises: idx_payments_order_succeeded makes the second charge
+// impossible to record, so the tie-break it was pinning is unreachable by
+// construction rather than merely unlikely.
 //
-// Checkout now passes a per-order idempotency key, so repeat calls resolve to
-// one intent and this state should no longer be reachable through the API. It
-// remains reachable in data: rows written before that guarantee existed, or a
-// provider that ignores the key. The join matches both, and without an explicit
-// order the planner picks — so the same order could refund a different charge
-// on two runs, which is untestable and unreconcilable. Pinning the oldest makes
-// the leftover row show up as an identifiable unrefunded charge instead.
-func TestGetRefundableOrder_TwoSucceededPayments_Deterministic(t *testing.T) {
+// The rule was previously emergent — it held only because checkout passes a
+// per-order idempotency key, so repeat calls resolve to one intent. That
+// guarantee lives in the provider adapter and the schema said nothing, which is
+// the arrangement this project keeps finding on the wrong end of: an invariant
+// maintained by whoever happens to be upstream. Now the database refuses.
+//
+// GetRefundableOrder keeps its ORDER BY p.id LIMIT 1 despite this, and the
+// reason is specific rather than reflexive: a CONCURRENTLY-built index that
+// fails part-way is left INVALID and enforces nothing, while goose still
+// records the migration as applied (docs/runbook.md section 6, observed on this
+// project). The ordering is what stands between that silent state and a refund
+// that picks differently on two runs. It is deliberately not directly testable
+// here, because constructing its premise means defeating the constraint.
+func TestPayments_SecondSucceededChargeRejected(t *testing.T) {
 	truncateAll(t)
 	activityID, tierID := insertActivity(t, 10)
 	userID := insertUser(t)
 	orderID, amountCents := paidOrder(t, activityID, tierID, userID)
 
-	var existingID int64
-	if err := testDB.QueryRow(
-		`SELECT id FROM payments WHERE order_id = $1`, orderID,
-	).Scan(&existingID); err != nil {
-		t.Fatalf("read the paid order's payment: %v", err)
+	// Bypasses RecordWebhookEvent deliberately. That path already refuses a
+	// second charge for its own reasons — Decision 24's order-status guard
+	// no-ops once the order has left pending_payment — so going through it
+	// would prove the application logic, not the constraint. Writing straight
+	// to the table is the only way to ask whether the database itself refuses.
+	_, err := testDB.Exec(
+		`INSERT INTO payments (order_id, provider, provider_payment_id, amount_cents, status)
+		 VALUES ($1, 'mock', 'pi_second_charge', $2, 'succeeded')`,
+		orderID, amountCents,
+	)
+	if err == nil {
+		t.Fatal("a second succeeded payment was accepted — nothing in the schema stops one order being charged twice")
+	}
+	var pqErr *pq.Error
+	if !errors.As(err, &pqErr) || pqErr.Code != "23505" ||
+		pqErr.Constraint != "idx_payments_order_succeeded" {
+		t.Fatalf("expected unique violation on idx_payments_order_succeeded, got %v", err)
 	}
 
-	// Second succeeded payment on the same order, inserted directly: the
-	// webhook path deliberately no-ops the transition once the order has left
-	// pending_payment (Decision 24), so it cannot produce this row any more.
-	//
-	// Its id is forced *below* the existing row's, so id order and physical
-	// order disagree. That matters: this plan is a Bitmap Heap Scan, which
-	// yields rows in heap order, so without the explicit ordering the query
-	// returns the row inserted first. Leave the ids in natural order and the
-	// two orderings coincide, the query looks deterministic either way, and
-	// the test proves nothing. (Verified by removing the ORDER BY: with this
-	// setup the test fails, without it it passes.)
-	wantPaymentID := "pi_lower_id_charge"
+	// A 'failed' charge on the same order stays legal: declines repeat, and the
+	// index is partial precisely so they can.
 	if _, err := testDB.Exec(
-		`INSERT INTO payments (id, order_id, provider, provider_payment_id, amount_cents, status)
-		 VALUES ($1, $2, 'mock', $3, $4, 'succeeded')`,
-		existingID-1, orderID, wantPaymentID, amountCents,
+		`INSERT INTO payments (order_id, provider, provider_payment_id, amount_cents, status)
+		 VALUES ($1, 'mock', 'pi_declined', $2, 'failed')`,
+		orderID, amountCents,
 	); err != nil {
-		t.Fatalf("seed second succeeded payment: %v", err)
+		t.Errorf("the partial index rejected a failed charge, which must stay repeatable: %v", err)
 	}
 
-	repo := newOrderRepo()
-	for i := 0; i < 5; i++ {
-		got, err := repo.GetRefundableOrder(context.Background(), orderID, userID)
-		if err != nil {
-			t.Fatalf("GetRefundableOrder #%d: %v", i+1, err)
-		}
-		if got.ProviderPaymentID != wantPaymentID {
-			t.Fatalf("call #%d chose %q, want %q (lowest payments.id) — which charge gets refunded is left to the query plan",
-				i+1, got.ProviderPaymentID, wantPaymentID)
-		}
+	// The order is still refundable against its one surviving charge.
+	if _, err := newOrderRepo().GetRefundableOrder(context.Background(), orderID, userID); err != nil {
+		t.Errorf("GetRefundableOrder after the rejected charge: %v", err)
 	}
 }

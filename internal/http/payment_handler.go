@@ -118,6 +118,18 @@ func (h *PaymentHandler) Webhook(w http.ResponseWriter, r *http.Request) {
 		// logs. The cost is an order the provider considers settled sitting
 		// unpaid here until someone looks — which is the intended outcome, not a
 		// side effect.
+		// A second, different payment succeeded for an order that already has
+		// one: the payload is well-formed and correctly signed, it just
+		// conflicts with state we already hold — 409 rather than 400. Like the
+		// amount mismatch this fails closed, because the money has already
+		// moved and only provider-side reconciliation can put it back.
+		if errors.Is(err, appErr.ErrDuplicateSucceededPayment) {
+			appmetrics.WebhookEventsTotal.WithLabelValues("duplicate_payment").Inc()
+			h.logger.ErrorContext(r.Context(), "order already has a succeeded payment — rejected, no state change",
+				"order_id", event.OrderID, "payment_id", event.PaymentID, "error", err)
+			writeError(w, "order already has a succeeded payment", http.StatusConflict)
+			return
+		}
 		if errors.Is(err, appErr.ErrPaymentAmountMismatch) {
 			appmetrics.WebhookEventsTotal.WithLabelValues("amount_mismatch").Inc()
 			h.logger.ErrorContext(r.Context(), "webhook amount does not match order — rejected, no state change",
