@@ -47,30 +47,61 @@ These paths are high concurrency and latency-sensitive. All performance rules ar
 
 ## Known Indexes (Quick Reference)
 
-Use this to check index coverage without reading migration files.
+Use this to orient quickly — which table has roughly what coverage.
 
-> Snapshot as of 2026-07-04 — `migrations/` is the source of truth. Refresh this table whenever an index is added or dropped.
+> **`migrations/` is the source of truth; this table is a cache and caches go stale.** Snapshot as of 2026-07-27. Before you state that an index is missing, or that a query is already covered, confirm it against `migrations/`. A previous snapshot survived three months past a `DROP INDEX` and would have vouched for indexes that no longer existed.
+>
+> Refresh this table whenever an index is added or dropped.
 
 ### `reservations`
 | Index | Definition | Purpose |
 |-------|-----------|---------|
-| `idx_reservations_user_activity_active` | `(user_id, activity_id) WHERE status = 'active'` | Duplicate check in CreateReservation; leading column is `user_id` |
-| `idx_reservations_user_activity_confirmed` | unique partial index on `(user_id, activity_id) WHERE status = 'confirmed'` | Prevents duplicate confirmed reservations per user+activity |
-| `idx_reservations_active_expires_at` | `(expires_at) WHERE status = 'active'` | Batch expiration (WHERE status='active' AND expires_at<=now()) |
-| `idx_reservations_user_active_created` | `(user_id, created_at DESC) WHERE status = 'active'` | GetActiveReservations with ORDER BY |
-| `idx_reservations_activity_status` | `(activity_id, status)` | Covers `CreateReservation` subquery `WHERE activity_id = $1 AND status = 'active'`; leading column is `activity_id` — do NOT flag as missing index |
-| `idx_reservations_user_active` | `(user_id, expires_at) WHERE status = 'active'` | User's active reservations filtered/ordered by expiry |
+| `idx_reservations_user_tier_active` | UNIQUE `(user_id, tier_id) WHERE status = 'active'` | Enforces one active reservation per user per tier (`20260726114805`) — a constraint, not just an access path |
+| `idx_reservations_user_tier_confirmed` | UNIQUE `(user_id, tier_id) WHERE status = 'confirmed'` | Same rule for confirmed (`20260712192321`, rescoped from user+activity) |
+| `idx_reservations_active_by_tier` | `(activity_id, tier_id) WHERE status = 'active'` | ReconcileCounters' drift aggregate; column order matches `ticket_stock`'s composite PK (`20260726113109`) |
+| `idx_reservations_active_expires_at` | `(expires_at) WHERE status = 'active'` | Batch expiration (`WHERE status='active' AND expires_at <= now()`) |
+| `idx_reservations_user_active_created` | `(user_id, created_at DESC) WHERE status = 'active'` | GetActiveReservations with ORDER BY; also serves the one-ticket-per-activity EXISTS check |
+| `idx_reservations_activity_status` | `(activity_id, status)` | Leading column is `activity_id` — do NOT flag as missing index |
 | `idx_reservations_expires_at` | `(expires_at)` (full index, created with the table) | Legacy full index; hot expiry scans use the partial active index above |
+
+**Dropped — do not cite these as coverage** (`20260710084116`, both measured at `idx_scan = 0` under load): `idx_reservations_user_active`, `idx_reservations_user_activity_active`. Also gone: `idx_reservations_user_activity_confirmed`, replaced by the tier-scoped index above.
 
 ### `orders`
 | Index | Definition | Purpose |
 |-------|-----------|---------|
-| `idx_orders_user_created` | `(user_id, created_at DESC)` | GetOrders with ORDER BY (eliminates sort step); the old `idx_orders_user_id` was dropped in `20260604101708_fix_orders_table.sql` |
+| `idx_orders_user_created` | `(user_id, created_at DESC)` | GetOrders with ORDER BY (eliminates sort step); the old `idx_orders_user_id` was dropped in `20260604101708` |
+| UNIQUE | `(reservation_id)` | One order per reservation |
+| UNIQUE | `(idempotency_key)` | Checkout idempotency (`20260707065239`) |
 
 ### `ticket_stock`
 | Index | Definition | Purpose |
 |-------|-----------|---------|
-| PK / UNIQUE | `(activity_id)` | One stock row per activity; all stock reads use this |
+| PK / UNIQUE | `(activity_id, tier_id)` | One stock row per activity **per tier** (`20260712192319`); every stock read and write must pin both columns |
+
+### `payments`
+| Index | Definition | Purpose |
+|-------|-----------|---------|
+| PK | `(id)` | Primary key |
+| UNIQUE | `(provider_payment_id)` | Webhook idempotency |
+| `idx_payments_order_id` | `(order_id)` | Payments for an order |
+| `idx_payments_order_succeeded` | UNIQUE `(order_id) WHERE status = 'succeeded'` | At most one succeeded charge per order (`20260727104127`); partial because `failed` rows legitimately repeat |
+
+### `ticket_tiers` / `user_activity_ticket_counts`
+| Index | Definition | Purpose |
+|-------|-----------|---------|
+| `ticket_tiers` PK | `(id)`, plus UNIQUE `(id, activity_id)` | Composite unique backs the FK that keeps a tier's activity consistent |
+| `idx_ticket_tiers_activity_id` | `(activity_id)` | Tiers of an activity |
+| `user_activity_ticket_counts` PK | `(user_id, activity_id)` | Per-user purchase limit |
+| `idx_user_activity_ticket_counts_activity_id` | `(activity_id)` | Reverse lookup |
+
+### `refresh_tokens`
+| Index | Definition | Purpose |
+|-------|-----------|---------|
+| PK | `(id)`; UNIQUE `(token_hash)` | Token lookup |
+| `idx_refresh_tokens_active_by_user` | `(user_id) WHERE revoked_at IS NULL AND used_at IS NULL` | Ban/demote/logout-all revocation; partial so the hot path skips rotation history |
+| `idx_refresh_tokens_user_id` | `(user_id)` | All tokens for a user |
+| `idx_refresh_tokens_family_id` | `(family_id)` | Reuse detection across a rotation family |
+| `idx_refresh_tokens_expires_at` | `(expires_at)` | Retention sweep range predicate |
 
 ### `activities`
 | Index | Definition | Purpose |
@@ -82,7 +113,7 @@ Use this to check index coverage without reading migration files.
 | Index | Definition | Purpose |
 |-------|-----------|---------|
 | UNIQUE | `(email)` | Duplicate email prevention + login lookup |
-| `idx_users_created` | `(created_at DESC)` | ListUsers ordering |
+| `idx_users_created_desc` | `(created_at DESC)` | ListUsers ordering |
 
 ---
 
@@ -107,23 +138,22 @@ Work through each item. For each, state **PASS**, **FAIL**, **WARN**, or **N/A**
   - Filters only on a non-indexed column
   - Has no WHERE clause (full table scan)
   - Filters on a computed expression (`WHERE date_trunc('day', created_at) = ...`) — these bypass indexes
-- Exception: `ticket_stock` has at most one row per activity; Seq Scan there is acceptable at low row counts
+- Exception: `ticket_stock` has one row per activity **per tier**; Seq Scan there is acceptable at low row counts, but the PK `(activity_id, tier_id)` should be pinned anyway
 
 ### 3. Subquery in Hot Path
-- `CreateReservation` uses this subquery inside the conditional UPDATE — this is intentional to avoid counter drift. Do not remove or replace it with counter column arithmetic:
+- `CreateReservation`'s conditional UPDATE guards on the `ticket_stock` counters directly — no subquery:
   ```sql
-  SELECT COUNT(*) FROM reservations r
-  WHERE r.activity_id = $1 AND r.status = 'active'
+  WHERE activity_id = $1 AND tier_id = $2
+    AND (total_quantity - confirmed_quantity - active_reservations) >= $3
   ```
-- This subquery is scoped per-activity (`activity_id = $1`), not a global count — it counts live active reservations for a single activity
-- **Index coverage**: `idx_reservations_activity_status ON reservations(activity_id, status)` covers this subquery — `activity_id` is the leading column. PostgreSQL can use an Index Scan. Do NOT flag this as a missing index. If EXPLAIN ANALYZE shows high cost under load, a partial index `(activity_id) WHERE status = 'active'` would be smaller and faster, but is not required.
-- **Flag** any new correlated subquery (runs once per row) in the hot path
+  An earlier revision subtracted a live `SELECT COUNT(*) FROM reservations` here as an anti-drift measure. That is **obsolete** — counter trust is now established and drift is handled by ReconcileCounters instead. Flag the subquery form if it reappears in the hot path: it re-reads a growing table on every reservation.
+- **Flag** any correlated subquery (runs once per row) in the hot path
 - Suggest: rewrite correlated subqueries as JOINs or CTEs when possible
-- Even with an index, `COUNT(*)` can become a bottleneck under high concurrency — flag if the query shows high execution time in `EXPLAIN ANALYZE`
+- `COUNT(*)` over `reservations` is a bottleneck under high concurrency — the table accumulates history, so the scan grows without bound even when the live population is small. Prefer a counter column or a partial index restricted to live rows (e.g. `idx_reservations_active_by_tier`)
 
 ### 4. N+1 Query Risk
 - A loop that issues one query per row/item is an N+1 pattern
-- Known acceptable case: `ExpireReservationsBatch` loops over per-activity counts to decrement `ticket_stock` — bounded by number of distinct activities in a batch
+- Known acceptable case: `ExpireReservationsBatch` loops over per-`(activity_id, tier_id)` counts to decrement `ticket_stock` — bounded by the number of distinct stock rows touched in a batch
 - **Flag**: any new loop that issues a query per reservation ID, user ID, or order ID
 - Suggest: batch with `WHERE id = ANY($1)` or a CTE
 

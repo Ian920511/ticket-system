@@ -70,6 +70,10 @@ active_reservations >= 0
 confirmed_quantity + active_reservations <= total_quantity
 ```
 
+The invariant holds **per row**, and a `ticket_stock` row is keyed by the composite primary key `(activity_id, tier_id)` — one stock row per ticket tier, not per activity.
+
+Every `ticket_stock` statement must therefore pin both `activity_id` and `tier_id`. An `activity_id`-only predicate matches every tier of that activity and silently moves the wrong counters.
+
 Never implement stock deduction using application-level read-modify-write logic.
 
 Stock safety must be enforced by atomic SQL and, when schema changes are allowed, by database constraints.
