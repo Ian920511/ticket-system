@@ -42,8 +42,21 @@ jobs:
           done
           [ "$missing" -eq 0 ]
 
+      # The log dump is not decoration. compose reports a failed dependency as
+      # "container ticket-postgres exited (1)" and nothing else, and the only
+      # `docker compose logs` in this workflow sits in the next step — which is
+      # skipped precisely when this one fails, so the container's own stderr was
+      # unreachable exactly when it was needed.
       - name: Start services
-        run: docker compose up -d api postgres redis
+        run: |
+          docker compose up -d api postgres redis && exit 0
+          echo "::group::docker compose logs"
+          docker compose logs --no-color postgres api redis || true
+          echo "::endgroup::"
+          echo "::group::mounted cert permissions"
+          ls -ln certs/postgres || true
+          echo "::endgroup::"
+          exit 1
 
       - name: Wait for API to be healthy
         run: |
