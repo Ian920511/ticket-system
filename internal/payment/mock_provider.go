@@ -52,8 +52,26 @@ func (p *MockProvider) CreatePayment(ctx context.Context, order Order) (PaymentI
 	if p.Err != nil {
 		return PaymentIntent{}, p.Err
 	}
+	// Derive the intent ID from the idempotency key so repeat calls for one
+	// order resolve to the same intent, the way a real gateway's
+	// Idempotency-Key handling does. A real adapter forwards the key and lets
+	// the provider deduplicate; deriving it locally is how a mock with no
+	// server behind it reproduces the same observable contract.
+	//
+	// Hashed rather than interpolated so the key's own format cannot leak into
+	// an identifier other systems will treat as opaque.
+	//
+	// No key means no idempotency, deliberately: silently deduping would let a
+	// caller that forgot to supply one look correct here and be charged twice
+	// against a real provider.
+	suffix := uuid.NewString()
+	if order.IdempotencyKey != "" {
+		sum := sha256.Sum256([]byte(order.IdempotencyKey))
+		suffix = hex.EncodeToString(sum[:16])
+	}
+
 	return PaymentIntent{
-		ID:          "pi_mock_" + uuid.NewString(),
+		ID:          "pi_mock_" + suffix,
 		Status:      "pending",
 		AmountCents: order.AmountCents,
 		Currency:    order.Currency,

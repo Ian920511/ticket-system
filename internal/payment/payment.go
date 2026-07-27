@@ -20,6 +20,19 @@ type Order struct {
 	UserID        uuid.UUID
 	AmountCents   int64
 	Currency      string
+
+	// IdempotencyKey must be stable across every CreatePayment call for the
+	// same order, and distinct between orders. Checkout is idempotent on the
+	// order itself (orders.reservation_id is UNIQUE), but the provider call
+	// that follows is not: without a key, a repeat checkout mints a second
+	// payable intent for one order and the user can be charged twice. Real
+	// gateways dedupe on this — Stripe's Idempotency-Key header is the model —
+	// so an adapter should forward it rather than invent its own.
+	//
+	// Deliberately not the client-supplied Idempotency-Key header: that one is
+	// optional and caller-controlled, while this must exist and must be
+	// derived from the order.
+	IdempotencyKey string
 }
 
 // PaymentIntent is the provider's handle for an in-progress payment. Status

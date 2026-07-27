@@ -2,11 +2,13 @@ package repository_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	appErr "ticket-system/internal/errors"
 	"ticket-system/internal/repository"
 )
 
@@ -281,5 +283,116 @@ func TestGetOrders_ViaConfirmFlow(t *testing.T) {
 	}
 	if orders[0].ReservationID == nil || *orders[0].ReservationID != resID {
 		t.Errorf("expected reservation %s, got %v", resID, orders[0].ReservationID)
+	}
+}
+
+// ── GetRefundableOrder ────────────────────────────────────────────────────────
+
+func TestGetRefundableOrder_Paid(t *testing.T) {
+	truncateAll(t)
+	activityID, tierID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID, _ := paidOrder(t, activityID, tierID, userID)
+
+	got, err := newOrderRepo().GetRefundableOrder(context.Background(), orderID, userID)
+	if err != nil {
+		t.Fatalf("GetRefundableOrder: %v", err)
+	}
+	if got.ProviderPaymentID == "" {
+		t.Error("expected the succeeded payment's provider_payment_id, got empty")
+	}
+}
+
+func TestGetRefundableOrder_NotFound(t *testing.T) {
+	truncateAll(t)
+	userID := insertUser(t)
+
+	_, err := newOrderRepo().GetRefundableOrder(context.Background(), 999999, userID)
+	if !errors.Is(err, appErr.ErrOrderNotFound) {
+		t.Errorf("expected ErrOrderNotFound, got %v", err)
+	}
+}
+
+func TestGetRefundableOrder_WrongUser(t *testing.T) {
+	truncateAll(t)
+	activityID, tierID := insertActivity(t, 10)
+	owner := insertUser(t)
+	stranger := insertUser(t)
+	orderID, _ := paidOrder(t, activityID, tierID, owner)
+
+	_, err := newOrderRepo().GetRefundableOrder(context.Background(), orderID, stranger)
+	if !errors.Is(err, appErr.ErrForbidden) {
+		t.Errorf("expected ErrForbidden for a different user's order, got %v", err)
+	}
+}
+
+// TestGetRefundableOrder_NotPaid covers an order that exists and belongs to the
+// caller but has no succeeded payment: refundability is a property of the
+// payment, not of ownership.
+func TestGetRefundableOrder_NotPaid(t *testing.T) {
+	truncateAll(t)
+	activityID, tierID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID, _ := checkoutOrder(t, activityID, tierID, userID) // pending_payment, never paid
+
+	_, err := newOrderRepo().GetRefundableOrder(context.Background(), orderID, userID)
+	if !errors.Is(err, appErr.ErrOrderNotRefundable) {
+		t.Errorf("expected ErrOrderNotRefundable for an unpaid order, got %v", err)
+	}
+}
+
+// TestGetRefundableOrder_TwoSucceededPayments_Deterministic pins the tie-break
+// when an order carries more than one succeeded payment.
+//
+// Checkout now passes a per-order idempotency key, so repeat calls resolve to
+// one intent and this state should no longer be reachable through the API. It
+// remains reachable in data: rows written before that guarantee existed, or a
+// provider that ignores the key. The join matches both, and without an explicit
+// order the planner picks — so the same order could refund a different charge
+// on two runs, which is untestable and unreconcilable. Pinning the oldest makes
+// the leftover row show up as an identifiable unrefunded charge instead.
+func TestGetRefundableOrder_TwoSucceededPayments_Deterministic(t *testing.T) {
+	truncateAll(t)
+	activityID, tierID := insertActivity(t, 10)
+	userID := insertUser(t)
+	orderID, amountCents := paidOrder(t, activityID, tierID, userID)
+
+	var existingID int64
+	if err := testDB.QueryRow(
+		`SELECT id FROM payments WHERE order_id = $1`, orderID,
+	).Scan(&existingID); err != nil {
+		t.Fatalf("read the paid order's payment: %v", err)
+	}
+
+	// Second succeeded payment on the same order, inserted directly: the
+	// webhook path deliberately no-ops the transition once the order has left
+	// pending_payment (Decision 24), so it cannot produce this row any more.
+	//
+	// Its id is forced *below* the existing row's, so id order and physical
+	// order disagree. That matters: this plan is a Bitmap Heap Scan, which
+	// yields rows in heap order, so without the explicit ordering the query
+	// returns the row inserted first. Leave the ids in natural order and the
+	// two orderings coincide, the query looks deterministic either way, and
+	// the test proves nothing. (Verified by removing the ORDER BY: with this
+	// setup the test fails, without it it passes.)
+	wantPaymentID := "pi_lower_id_charge"
+	if _, err := testDB.Exec(
+		`INSERT INTO payments (id, order_id, provider, provider_payment_id, amount_cents, status)
+		 VALUES ($1, $2, 'mock', $3, $4, 'succeeded')`,
+		existingID-1, orderID, wantPaymentID, amountCents,
+	); err != nil {
+		t.Fatalf("seed second succeeded payment: %v", err)
+	}
+
+	repo := newOrderRepo()
+	for i := 0; i < 5; i++ {
+		got, err := repo.GetRefundableOrder(context.Background(), orderID, userID)
+		if err != nil {
+			t.Fatalf("GetRefundableOrder #%d: %v", i+1, err)
+		}
+		if got.ProviderPaymentID != wantPaymentID {
+			t.Fatalf("call #%d chose %q, want %q (lowest payments.id) — which charge gets refunded is left to the query plan",
+				i+1, got.ProviderPaymentID, wantPaymentID)
+		}
 	}
 }

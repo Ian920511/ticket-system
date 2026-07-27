@@ -53,9 +53,11 @@ func (m *mockReservationRepo) Checkout(_ context.Context, _ uuid.UUID, _ uuid.UU
 type mockPaymentProvider struct {
 	intent payment.PaymentIntent
 	err    error
+	orders []payment.Order // every order passed to CreatePayment, in call order
 }
 
-func (m *mockPaymentProvider) CreatePayment(_ context.Context, _ payment.Order) (payment.PaymentIntent, error) {
+func (m *mockPaymentProvider) CreatePayment(_ context.Context, order payment.Order) (payment.PaymentIntent, error) {
+	m.orders = append(m.orders, order)
 	return m.intent, m.err
 }
 
@@ -263,6 +265,54 @@ func TestCheckout_Success(t *testing.T) {
 	}
 	if intent != wantIntent {
 		t.Errorf("expected intent %+v, got %+v", wantIntent, intent)
+	}
+}
+
+// TestCheckout_PassesStableIdempotencyKeyPerOrder is the service's half of the
+// one-order-one-intent guarantee. The provider deduplicates, but only if it is
+// handed a key that is the same on every retry for one order and different
+// between orders — so that is what this asserts, rather than asserting on the
+// intent the mock hands back, which would pass even if the field were never set.
+//
+// Checkout being safe to retry is precisely what made this reachable: a client
+// retrying after a timeout cannot know an intent already exists, and before the
+// key each retry minted another payable one.
+func TestCheckout_PassesStableIdempotencyKeyPerOrder(t *testing.T) {
+	repo := &mockReservationRepo{checkoutResult: repository.CheckoutResult{
+		OrderID: 42, AmountCents: 150000, Currency: "TWD", Status: "pending_payment",
+	}}
+	provider := &mockPaymentProvider{intent: payment.PaymentIntent{ID: "pi_mock_abc"}}
+	svc := newSvcWithProvider(&mockQueue{}, repo, provider)
+
+	reservationID := uuid.New()
+	for i := 0; i < 3; i++ {
+		if _, _, err := svc.Checkout(context.Background(), reservationID, uuid.Nil, nil); err != nil {
+			t.Fatalf("Checkout #%d: %v", i+1, err)
+		}
+	}
+
+	if len(provider.orders) != 3 {
+		t.Fatalf("expected 3 provider calls, got %d", len(provider.orders))
+	}
+	first := provider.orders[0].IdempotencyKey
+	if first == "" {
+		t.Fatal("no idempotency key passed to the provider — nothing makes the repeat calls resolve to one intent")
+	}
+	for i, o := range provider.orders {
+		if o.IdempotencyKey != first {
+			t.Errorf("call #%d used key %q, first used %q — repeat checkouts would mint separate intents",
+				i+1, o.IdempotencyKey, first)
+		}
+	}
+
+	// A different order must produce a different key, or unrelated payments
+	// would collapse onto one intent.
+	repo.checkoutResult.OrderID = 43
+	if _, _, err := svc.Checkout(context.Background(), uuid.New(), uuid.Nil, nil); err != nil {
+		t.Fatalf("Checkout for second order: %v", err)
+	}
+	if last := provider.orders[len(provider.orders)-1].IdempotencyKey; last == first {
+		t.Errorf("orders 42 and 43 shared idempotency key %q", last)
 	}
 }
 

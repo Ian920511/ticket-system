@@ -132,11 +132,22 @@ func (r *OrderRepo) GetRefundableOrder(ctx context.Context, orderID int64, userI
 	var ownerID uuid.UUID
 	var status string
 	var providerPaymentID sql.NullString
+	// The join can still match more than one row, so the order is pinned rather
+	// than left to the planner. One order acquiring two succeeded payments is
+	// now prevented upstream — checkout passes a per-order idempotency key, so
+	// repeat calls resolve to one intent instead of minting a payable second
+	// one — but that guarantee lives in the provider adapter, and rows written
+	// before it existed are still in the table. Refunding the oldest charge is
+	// arbitrary too; being *deterministically* arbitrary is what makes the
+	// behaviour testable and makes a second row show up as an unrefunded charge
+	// in reconciliation rather than as a coin flip between two runs.
 	err := r.db.QueryRowContext(ctx, `
 		SELECT o.user_id, o.status, p.provider_payment_id
 		FROM orders o
 		LEFT JOIN payments p ON p.order_id = o.id AND p.status = 'succeeded'
 		WHERE o.id = $1
+		ORDER BY p.id
+		LIMIT 1
 	`, orderID).Scan(&ownerID, &status, &providerPaymentID)
 	if err != nil {
 		if err == sql.ErrNoRows {

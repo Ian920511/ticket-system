@@ -21,6 +21,70 @@ func sign(secret string, payload []byte) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// TestMockProvider_CreatePayment_IdempotencyKey_SameIntent pins the property
+// that stops one order from acquiring two payable intents.
+//
+// Checkout is idempotent on the order — orders.reservation_id is UNIQUE, so a
+// repeat call returns the same order row — but the provider call afterwards ran
+// unconditionally and minted a fresh intent every time. Two live intents means
+// two payable handles for one order, so a user can be charged twice; the second
+// succeeded webhook then no-ops the transition (Decision 24's guard holds, so
+// stock stays correct) and leaves a second succeeded payments row that only
+// provider-side reconciliation can resolve.
+//
+// The system's half of the contract is passing a key that is stable across
+// retries for the same order; honouring it is the provider's. This asserts the
+// mock honours it, which is what makes the end-to-end behaviour testable at all.
+func TestMockProvider_CreatePayment_IdempotencyKey_SameIntent(t *testing.T) {
+	p := payment.NewMockProvider(testWebhookSecret)
+	order := payment.Order{OrderID: 42, AmountCents: 150000, Currency: "TWD", IdempotencyKey: "order-42"}
+
+	first, err := p.CreatePayment(context.Background(), order)
+	if err != nil {
+		t.Fatalf("first CreatePayment: %v", err)
+	}
+	second, err := p.CreatePayment(context.Background(), order)
+	if err != nil {
+		t.Fatalf("second CreatePayment: %v", err)
+	}
+
+	if first.ID != second.ID {
+		t.Errorf("same idempotency key produced two intents: %q then %q — one order is now payable twice",
+			first.ID, second.ID)
+	}
+
+	// A different order must still get its own intent, or the key would be
+	// collapsing unrelated payments into one.
+	other := payment.Order{OrderID: 43, AmountCents: 150000, Currency: "TWD", IdempotencyKey: "order-43"}
+	otherIntent, err := p.CreatePayment(context.Background(), other)
+	if err != nil {
+		t.Fatalf("CreatePayment for other order: %v", err)
+	}
+	if otherIntent.ID == first.ID {
+		t.Errorf("distinct orders collapsed onto one intent %q", first.ID)
+	}
+}
+
+// TestMockProvider_CreatePayment_NoIdempotencyKey_StaysDistinct keeps the
+// absence of a key visible. Silently deduping without one would make a caller
+// that forgot to pass it look correct here and fail against a real provider.
+func TestMockProvider_CreatePayment_NoIdempotencyKey_StaysDistinct(t *testing.T) {
+	p := payment.NewMockProvider(testWebhookSecret)
+	order := payment.Order{OrderID: 42, AmountCents: 150000, Currency: "TWD"}
+
+	first, err := p.CreatePayment(context.Background(), order)
+	if err != nil {
+		t.Fatalf("first CreatePayment: %v", err)
+	}
+	second, err := p.CreatePayment(context.Background(), order)
+	if err != nil {
+		t.Fatalf("second CreatePayment: %v", err)
+	}
+	if first.ID == second.ID {
+		t.Errorf("no key supplied, yet the mock deduped anyway (%q) — a caller omitting the key would look correct here and fail against a real provider", first.ID)
+	}
+}
+
 func TestMockProvider_CreatePayment_Success(t *testing.T) {
 	p := payment.NewMockProvider(testWebhookSecret)
 	order := payment.Order{OrderID: 42, AmountCents: 150000, Currency: "TWD"}

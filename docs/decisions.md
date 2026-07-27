@@ -1713,12 +1713,10 @@ The reservation goes to `'cancelled'`, not a new status: cancellation frees
   in its own change.
 - **All-or-nothing refunds.** The event's `amount_cents` is recorded on the `payments` row but not validated
   against the order — the same no-amount-validation stance Decision 23 already took.
-- **`GetRefundableOrder` is nondeterministic under double-succeeded payments.** If checkout is called twice
-  (two intents) and both get paid, the second succeeded event records a payments row but no-ops the
-  transition (Decision 23), leaving two `status='succeeded'` rows; the LEFT JOIN then picks an arbitrary one
-  to refund. Order state and stock remain exactly correct either way — only *which charge* gets reversed is
-  undefined. Accepted in the mock-first world; a real double-charge needs provider-side reconciliation
-  regardless.
+- ~~**`GetRefundableOrder` is nondeterministic under double-succeeded payments.**~~ **Resolved 2026-07-27 —
+  see the addendum below.** The original note accepted both the double charge and the arbitrary refund. The
+  first was wrong to accept: it was reachable through the documented API, by an ordinary caller, with no
+  exploit.
 - **Unbounded refund window.** Any paid order is refundable forever; refund deadlines/fees are product
   policy, out of scope.
 
@@ -1732,6 +1730,53 @@ remain the final net and this path cannot violate them (`confirmed_quantity > 0`
 the first service-layer consumer of `OrderRepo`; `MockProvider.Refund` graduated from stub to controllable
 implementation (`RefundErr`). Phase 1's user journey is closed end to end: register → reserve → checkout →
 pay → refund → someone else buys the seat.
+
+### Addendum (2026-07-27): the double charge was the defect, not the arbitrary refund
+
+The known-gaps note above treated one order acquiring two succeeded payments as a given and worried about
+which of them a refund would reverse. That accepted the wrong half. The duplicate charge was reachable
+through the documented API by an ordinary caller — and the reason it was reachable is worth stating plainly,
+because the design looked idempotent and was not.
+
+Checkout is idempotent **on the order**: `orders.reservation_id` is UNIQUE and the upsert returns the
+existing row, so a repeat call cannot create a second order. `TestCheckout_Idempotent_SingleOrder` already
+proved that. What no one checked is that the provider call *after* the transaction ran unconditionally, and
+`CreatePayment` minted a fresh `pi_mock_<uuid>` every time. One order, N payable intents. A client retrying
+after a timeout — which this API explicitly invites, since checkout is documented as safe to retry — has no
+way to know an intent already exists.
+
+The second charge does not corrupt anything: Decision 24's order-status guard means the second succeeded
+event no-ops its transition, so the reservation is confirmed once and the stock moves once. The damage is
+confined to the customer's card, which is precisely the kind of damage the system cannot repair afterwards.
+
+**Fix: an idempotency key derived from the order.** `payment.Order` carries an `IdempotencyKey`, set by the
+service to `order-<id>` — keyed on the order because that is the unit checkout is already idempotent over,
+so the provider call becomes idempotent over exactly the same thing. Real gateways deduplicate on this
+(Stripe's `Idempotency-Key` header is the model); `MockProvider` reproduces the observable contract by
+deriving the intent ID from a hash of the key, since it has no server to deduplicate for it.
+
+Deliberately *not* the client-supplied `Idempotency-Key` header: that one is optional, so leaning on it
+would make the guarantee depend on the caller remembering. For the same reason the mock does **not**
+deduplicate when the key is absent — silently doing so would let a caller that forgot to set it look correct
+in tests and be charged twice against a real provider.
+
+This also makes the existing machinery behave as designed: one intent means one `provider_payment_id`, so a
+webhook arriving twice for it is now a genuine replay and `ON CONFLICT (provider_payment_id) DO NOTHING`
+handles it, rather than two distinct payments that each look legitimate.
+
+**The refund tie-break is kept anyway, as defence in depth.** `GetRefundableOrder`'s LEFT JOIN can still
+match more than one row — rows written before this fix existed, or a provider that ignores the key — so it
+now pins `ORDER BY p.id LIMIT 1`. Refunding the oldest charge is still arbitrary; being *deterministically*
+arbitrary is what makes it testable and turns the leftover row into an identifiable unrefunded charge during
+reconciliation instead of a coin flip between runs.
+
+`GetRefundableOrder` also had no repository-level test at all, which is how the nondeterminism stayed a prose
+note for so long. It has five now, including the two-payment case — and that one needed a second attempt to
+be worth anything. The first version seeded both payments naturally and asserted the result was stable
+across calls; it passed with the `ORDER BY` removed, because on a two-row table id order and heap order
+coincide. The plan is a Bitmap Heap Scan, which yields heap order, so the test only has teeth once the
+seeded row is given an id *below* the existing one, making the two orderings disagree. A test that passes
+with the fix reverted is not a test.
 
 ---
 

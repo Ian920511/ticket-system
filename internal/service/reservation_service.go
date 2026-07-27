@@ -266,12 +266,22 @@ func (s *ReservationService) Checkout(
 		return repository.CheckoutResult{}, payment.PaymentIntent{}, err
 	}
 
+	// Keyed on the order, which is the unit checkout is idempotent over: the
+	// repo call above returns the same order row for every repeat, so keying
+	// on it makes the provider call idempotent over exactly the same thing.
+	// Without it each repeat minted another payable intent for one order —
+	// checkout being safe to retry is what made that reachable, since a client
+	// that retries after a timeout has no way to know an intent already exists.
+	//
+	// Not the caller's Idempotency-Key header: that is optional, so it would
+	// leave the guarantee up to the client.
 	intent, perr := s.paymentProvider.CreatePayment(ctx, payment.Order{
-		OrderID:       result.OrderID,
-		ReservationID: reservationID,
-		UserID:        userID,
-		AmountCents:   result.AmountCents,
-		Currency:      result.Currency,
+		OrderID:        result.OrderID,
+		ReservationID:  reservationID,
+		UserID:         userID,
+		AmountCents:    result.AmountCents,
+		Currency:       result.Currency,
+		IdempotencyKey: fmt.Sprintf("order-%d", result.OrderID),
 	})
 	if perr != nil {
 		metrics.CheckoutTotal.WithLabelValues("provider_error").Inc()
