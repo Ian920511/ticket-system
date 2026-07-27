@@ -2230,3 +2230,107 @@ in both.
 4. Tokens were minted with the server's own `JWT_SECRET` and standard claims (2 h exp) — the
    auth path exercised per request (HS256 verify + `RequireActive` DB/status check) is the
    production one; only the *issuance* was offloaded.
+
+## Experiment: Cleanup Reclaim Throughput vs. Reservation Creation Rate
+
+Date: 2026-07-27
+
+### Objective
+
+`CleanupService`'s capacity was only ever stated as arithmetic:
+`maxBatchesPerTick(10) × CLEANUP_BATCH_SIZE(100)` per `CLEANUP_INTERVAL(5s)` = **200 rows/sec per
+pod**. Nobody had measured it, and the arithmetic assumes a batch costs nothing.
+
+Two things make that worth checking. A batch is one transaction doing a `FOR UPDATE SKIP LOCKED`
+scan, a data-modifying CTE across `reservations` and `orders`, and a stock decrement per tier —
+if it costs more than 400 ms then `CLEANUP_RUN_TIMEOUT(4s)` binds before the batch count does and
+the real ceiling is *lower* than quoted. And `maxBatchesPerTick` is hardcoded
+(`cleanup_service.go:44`) — the only cleanup parameter that is not configurable — so whatever the
+gap is between the two limits, nothing can use it.
+
+This matters because reclaim is the *only* path back for a silently abandoned reservation.
+Cancelling releases stock synchronously, but a bot or a closed browser tab does not cancel, and
+in a ticket rush that is the common case, not the exception. If reclaim runs slower than
+creation, `active_reservations` stays above reality and the tier reports sold out while seats are
+actually free.
+
+### Setup
+
+- Test Postgres on 5433 (tmpfs), the usual convention.
+- Backlog seeded in bulk: N users and N already-lapsed `active` reservations on one tier, with
+  `ticket_stock.active_reservations` set to match so the per-tier decrement lands on a consistent
+  counter. One user per reservation because `idx_reservations_user_tier_active` permits a single
+  active reservation per (user, tier).
+- Two independent measurements:
+  1. `BenchmarkExpireReservationsBatch` (`internal/repository`) — one batch of 100, averaged over
+     draining a whole backlog. Backlog is `100 × b.N`, so `-benchtime=Nx` selects its size.
+  2. `TestCleanupServiceRealDB_TickThroughput` (`internal/service`) — one real `runOnce()` against
+     a 5,000-row backlog, i.e. the whole tick including its loop and break conditions.
+
+### Results — per-batch cost does not degrade with backlog
+
+| Backlog | ns/op | ms per 100-row batch |
+|---|---|---|
+| 5,000 | 38,238,147 | 38.2 |
+| 20,000 | 38,026,417 | 38.0 |
+| 50,000 | 37,811,486 | 37.8 |
+
+Flat across a 10× range, and marginally *faster* at the largest size — noise, not a trend. This is
+`idx_reservations_active_expires_at` (partial, `WHERE status='active'`) doing its job: the scan
+reads ~100 index entries regardless of how many rows are behind them. Worth stating because the
+R-19 experiment established the opposite for `COUNT(*)`-shaped queries, whose cost *is* a function
+of the active population — the difference is `LIMIT 100` on an ordered index.
+
+### Results — one real tick
+
+```
+tick reclaimed 1000 rows in 381ms
+  per-row cost      : 381µs
+  duty cycle        : 7.6% of the 5s tick interval
+  run-timeout budget: 9.5% of 4s used
+  sustained rate    : 200 rows/sec per pod (1000 rows every 5s)
+  rows the run-timeout would allow: 10493 (10.5x the hardcoded batch cap)
+```
+
+### Interpretation
+
+**The quoted 200 rows/sec/pod is correct**, and `maxBatchesPerTick` — not the run timeout — is what
+sets it. 10 batches × 38 ms = 381 ms, which is **9.5% of the 4-second budget the tick already
+grants itself**. The worker stops because a constant says 10, having spent a fifteenth of its own
+deadline; the other 90% is unreachable.
+
+**Against the creation rate that gap matters.** The hot-row experiment above measured reservation
+creation topping out at ~480/s (the `W=8` admission ceiling). Under heavy silent abandonment:
+
+| Pods | Reclaim | vs. ~480/s creation |
+|---|---|---|
+| 1 | 200/s | falls behind by 280/s |
+| 2 | 400/s | falls behind by 80/s |
+| 3 | 600/s | keeps up |
+
+At 2 pods — the configured `minReplicas` — a fully-abandoning rush accumulates roughly 80 stale
+rows per second. Each one is a seat that reads as sold while nobody holds it, and the backlog only
+drains once creation slows.
+
+**Raising the cap is close to free**, which is the part the arithmetic hid. `runOnce` breaks out of
+its loop as soon as a batch returns fewer rows than `batchSize`, so in steady state — no backlog —
+a higher cap changes nothing at all; it costs extra work only in exactly the situation that needs
+it. At the measured 38 ms/batch, 50 batches would take ~1.9 s (48% of the run timeout, leaving
+real margin on slower hardware) and reclaim **1,000 rows/sec per pod** — comfortably above the
+creation ceiling even on a single pod.
+
+### Honest caveats
+
+1. **Single-tier backlog.** All seeded rows share one tier, so each batch performs one stock
+   decrement. A backlog spread over many tiers does one `UPDATE ticket_stock` per tier per batch,
+   which would raise per-batch cost. The measured figure is therefore a best case for that
+   dimension.
+2. **No concurrent live traffic.** The batch takes the tier's stock row lock, contending with live
+   `CreateReservation`. Measured in isolation, so a real rush would be somewhat slower — though
+   `SKIP LOCKED` means the *scan* never blocks.
+3. **Local hardware, not the deployment target.** The absolute milliseconds are machine-specific.
+   The ratio that carries the conclusion — 9.5% of the run-timeout budget — is not, since both
+   numbers move together.
+4. **`maxBatchesPerTick` is left unchanged by this experiment.** Measuring it is not the same as
+   deciding what it should be; changing a default that governs database load under pressure is the
+   owner's call, and this section exists so that call can be made against numbers.

@@ -405,3 +405,74 @@ func TestCleanupServiceRealDB_PoisonedActivityQuarantined(t *testing.T) {
 		t.Errorf("counter_drift_reconcile_total delta = %v, want 0 (nothing fixable here)", delta)
 	}
 }
+
+// TestCleanupServiceRealDB_TickThroughput measures what one tick actually
+// reclaims and what it costs, because the quoted ceiling is arithmetic rather
+// than a measurement.
+//
+// CleanupService's capacity is described as maxBatchesPerTick(10) ×
+// CLEANUP_BATCH_SIZE(100) per CLEANUP_INTERVAL(5s) = 200 rows/sec per pod. That
+// assumes a batch is free, and a tick has a second limit: it abandons the loop
+// at CLEANUP_RUN_TIMEOUT(4s). Whichever binds first is the real ceiling, and
+// the gap between them is headroom the hardcoded batch count cannot use.
+//
+// Reported rather than asserted — this is a capacity measurement, and a
+// threshold here would fail on whatever machine happens to be slower rather
+// than telling anyone something true. Run with -v to read it.
+func TestCleanupServiceRealDB_TickThroughput(t *testing.T) {
+	skipIfNoDB(t)
+	truncateAllSvc(t)
+	ctx := context.Background()
+	repo := repository.NewReservationRepo(testDB)
+
+	const (
+		batchSize = 100
+		backlog   = 5000 // far more than one tick can drain, so the tick runs full
+	)
+	actID, tierID := insertActivitySvc(t, backlog)
+
+	if _, err := testDB.Exec(`
+		INSERT INTO users (id, email, password)
+		SELECT gen_random_uuid(), 'tickbench-' || g || '@test.com', 'x'
+		FROM generate_series(1, $1) g
+	`, backlog); err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+	if _, err := testDB.Exec(`
+		INSERT INTO reservations (id, activity_id, tier_id, user_id, status, expires_at, quantity)
+		SELECT gen_random_uuid(), $1, $2, u.id, 'active', now() - interval '1 minute', 1
+		FROM users u WHERE u.email LIKE 'tickbench-%'
+	`, actID, tierID); err != nil {
+		t.Fatalf("seed reservations: %v", err)
+	}
+	if _, err := testDB.Exec(
+		`UPDATE ticket_stock SET active_reservations = $3 WHERE activity_id = $1 AND tier_id = $2`,
+		actID, tierID, backlog,
+	); err != nil {
+		t.Fatalf("seed stock counter: %v", err)
+	}
+
+	svc := newCleanupSvcDB(repo, batchSize)
+
+	before := getActiveCount(t, actID)
+	start := time.Now()
+	svc.runOnce(ctx)
+	elapsed := time.Since(start)
+	reclaimed := before - getActiveCount(t, actID)
+
+	// CLEANUP_INTERVAL in production; the service under test uses time.Hour so
+	// the ticker never fires during the measurement.
+	const prodInterval = 5 * time.Second
+	const prodRunTimeout = 4 * time.Second
+
+	t.Logf("tick reclaimed %d rows in %v", reclaimed, elapsed.Round(time.Millisecond))
+	t.Logf("  per-row cost      : %v", (elapsed / time.Duration(max(reclaimed, 1))).Round(time.Microsecond))
+	t.Logf("  duty cycle        : %.1f%% of the %v tick interval", 100*elapsed.Seconds()/prodInterval.Seconds(), prodInterval)
+	t.Logf("  run-timeout budget: %.1f%% of %v used", 100*elapsed.Seconds()/prodRunTimeout.Seconds(), prodRunTimeout)
+	t.Logf("  sustained rate    : %.0f rows/sec per pod (%d rows every %v)", float64(reclaimed)/prodInterval.Seconds(), reclaimed, prodInterval)
+	if elapsed > 0 {
+		t.Logf("  rows the run-timeout would allow: %.0f (%.1fx the hardcoded batch cap)",
+			float64(reclaimed)*prodRunTimeout.Seconds()/elapsed.Seconds(),
+			prodRunTimeout.Seconds()/elapsed.Seconds())
+	}
+}
