@@ -25,8 +25,11 @@ Create a new goose migration for this ticket-system project.
 
 6. Only after explicit confirmation, run:
    ```
-   goose -dir migrations postgres "postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable" up
+   make migrate-test
    ```
+   (The Makefile is the single entry point — see CLAUDE.md. `migrate-test` expands to
+   `goose -dir migrations postgres "$TEST_DATABASE_URL" up`, whose default DSN is the
+   5433 test database.)
 
 ## Rules
 - Never touch the `activities` table for stock data

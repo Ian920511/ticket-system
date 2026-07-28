@@ -9,7 +9,7 @@ Sync the test database schema to the latest migration.
 
 1. Run goose up on the test database:
    ```
-   goose -dir migrations postgres "postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable" up
+   make migrate-test
    ```
 
 2. Show the output. If migrations were applied, list which ones. If already up to date, say so.
@@ -19,5 +19,8 @@ Sync the test database schema to the latest migration.
    - Run `docker compose up -d` if not running
 
 ## Notes
-- Always targets port 5433 (test DB). Never port 5432 (production).
+- Always targets port 5433 (test DB). Never port 5432 (production). `make migrate-test`
+  expands to `goose -dir migrations postgres "$TEST_DATABASE_URL" up`, and the Makefile's
+  default `TEST_DATABASE_URL` is the 5433 test DB — go through the make target rather than
+  a hand-written goose command, so this guarantee holds in one place.
 - Does not run tests — just migrates the schema.

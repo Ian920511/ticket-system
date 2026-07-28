@@ -3,7 +3,8 @@ name: pr-review
 description: >
   Run a structured pre-merge review for a high-concurrency ticket booking system.
   Detects concurrency, database, and migration risks with strict correctness rules.
-  Use after modifying repository, service, or migration files.
+  Use after modifying repository, service, payment, migration files, or the
+  reservation/order/payment-webhook HTTP handlers.
   Do NOT use for config-only changes, documentation updates, or Auth/Activity
   CRUD changes unrelated to inventory logic.
 ---
@@ -47,11 +48,25 @@ Run:
 ```
 
 Filter relevant files:
-- `internal/repository/*.go`
-- `internal/service/*.go`
+- `internal/repository/**/*.go`
+- `internal/service/**/*.go`
+- `internal/payment/**/*.go`
+- `internal/http/**/*.go` — only the reservation / order / payment-webhook handlers
+  and the middleware they run under. These carry request validation (e.g. `tier_id`
+  is required) and the status-code contract, so an inventory bug can live here.
 - `migrations/*.sql`
 
-Ignore all unrelated files (Auth, Activity CRUD, config, docs, etc.).
+`internal/payment/` and `internal/http/` are on this list because they are where real
+inventory bugs have landed: `fix(payment): stop one order from acquiring two payable
+intents` touched `internal/payment/` only, and `fix(payment): enforce one succeeded
+payment per order in the database` touched `internal/http/` and `internal/errors/`.
+Payment/order-callback idempotency is a CLAUDE.md hard requirement, and it does not
+live in the repository layer.
+
+Ignore Auth handlers, Activity CRUD handlers, config, and docs — being in
+`internal/http/` is not enough on its own; the route has to touch reservation, order,
+stock, or payment. Use the `**` globs so subpackages such as
+`internal/http/middleware/` are not silently missed.
 
 SQL Detected = YES if:
 - SQL queries are present in modified Go files, OR
@@ -62,6 +77,9 @@ Otherwise = NO
 Output:
 ```
 Repository/Service Files:
+- <list or NONE>
+
+Payment/Handler Files:
 - <list or NONE>
 
 Migration Files:
@@ -83,7 +101,7 @@ Focus only on modified code blocks.
 
 ## Step 2a: Concurrency Audit (Conditional)
 
-Run ONLY if repository or service files were modified.
+Run ONLY if repository, service, or payment files were modified.
 
 Load skill:
 ```
@@ -139,18 +157,32 @@ Produce the structured review output exactly as defined in the skill's Output Fo
 
 Run:
 ```bash
-TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable go test -race -p 1 ./...
+TEST_REDIS_URL=localhost:6379 make test-all
 ```
+
+Go through the Makefile, never a hand-written `go test` — it is the single entry point
+per CLAUDE.md, and two things silently break when a review reinvents the command:
+
+- **`-count=1`.** Without it `go test` replays a cached `ok` without opening a single
+  database connection, so a pre-merge review can report PASS having verified nothing.
+  `make test-all` carries the flag; a hand-written command historically did not.
+- **`TEST_REDIS_URL`.** Without it every real-Redis queue case in `internal/queue`
+  skips in silence. CI runs them, so a review that does not is weaker than CI.
 
 Report:
 - **PASS** / **FAIL**
 - Any race conditions detected
 - Any failing tests with exact error output
+- Whether the real-Redis queue cases ran or skipped — state it explicitly, never let a
+  silent skip be absorbed into a PASS
 
 If the test DB is unavailable (connection refused on port 5433), report:
 > Test DB unavailable on port 5433. Skipping tests.
 
-Do not treat unavailability as a test failure.
+If Redis is unavailable, rerun as plain `make test-all` and report:
+> Redis unavailable on 6379. Queue real-Redis cases skipped.
+
+Do not treat either unavailability as a test failure.
 
 ---
 
