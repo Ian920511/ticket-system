@@ -225,12 +225,16 @@ Postgres TLS cert (see [§16](#16-tls--transport-security)):
 
 ```bash
 cp .env.example .env   # then set POSTGRES_PASSWORD + two openssl rand -hex 32 secrets
-make db-certs
 ```
 
 ```bash
-docker compose up -d
+make up   # = make db-certs && docker compose up -d
 ```
+
+`make up` exists so the cert can never be missing at first start. Compose also
+hard-fails (naming the variable) if any of the three secrets is unset — without
+that guard, an empty `POSTGRES_PASSWORD` leaves initdb having created `PGDATA`
+but not `ticketdb`, and the volume stays broken until `docker compose down -v`.
 
 Services start in dependency order: postgres → redis → api. Jaeger starts in parallel.
 
@@ -321,21 +325,30 @@ All routes are prefixed with `/v1`. Authentication uses `Authorization: Bearer <
 | POST | `/v1/refresh` | `{"refresh_token":".."}` | 200 `{"access_token":"..","refresh_token":".."}` / 401 | Rotate a refresh token for a new pair (R-26) |
 | POST | `/v1/logout` | `{"refresh_token":".."}` | 204 | Revoke a single refresh token (R-26) |
 
+### Payments (no user auth — signature-verified)
+
+| Method | Path | Body | Response | Description |
+|--------|------|------|----------|-------------|
+| POST | `/v1/payments/webhook` | provider event | 200 | Payment provider callback; authenticated by HMAC signature (`PAYMENT_WEBHOOK_SECRET`), not by `RequireAuth`. Idempotent on the event ID |
+
 ### Activities (public read, admin write)
 
 | Method | Path | Auth | Response | Description |
 |--------|------|------|----------|-------------|
-| GET | `/v1/activities` | — | 200 `[{...}]` | List activities |
+| GET | `/v1/activities` | — | 200 `{"activities":[...],"next_cursor":{"after_id":N}\|null}` | List activities (keyset paginated); each activity carries its `tiers` |
 | GET | `/v1/activities/{id}` | — | 200 `{...}` | Get activity |
-| POST | `/v1/activities` | Admin | 201 `{...}` | Create activity |
-| PUT | `/v1/activities/{id}` | Admin | 200 `{...}` | Update activity |
+| POST | `/v1/activities` | Admin | 201 `{...}` | Create activity (with its first tier) |
+| PUT | `/v1/activities/{id}` | Admin | 200 `{...}` | Update activity metadata: `{"name":"..","max_tickets_per_user":N}` only — pricing/capacity live on tiers |
+| POST | `/v1/activities/{id}/tiers` | Admin | 201 `{...}` | Add a ticket tier |
+| PUT | `/v1/activities/{id}/tiers/{tierId}` | Admin | 200 `{...}` | Update a tier (`name`, `total_tickets`, `price_cents`, `currency`) |
 
 ### Reservations (user auth)
 
 | Method | Path | Body | Response | Description |
 |--------|------|------|----------|-------------|
-| POST | `/v1/reservations` | `{"activity_id":N}` | 201 `{"reservation_id":"..."}` | Create reservation |
+| POST | `/v1/reservations` | `{"activity_id":N,"tier_id":N,"quantity":N}` — all three required | 201 `{"reservation_id":"..."}` | Create reservation. Stock is per tier, so `tier_id` is not optional; a nonexistent tier reads as 409 sold out |
 | POST | `/v1/reservations/{id}/confirm` | — | 200 `{}` | Confirm reservation |
+| POST | `/v1/reservations/{id}/checkout` | — | 200 `{...}` / 502 | Start payment; renews the payment window up to `RESERVATION_MAX_HOLD` |
 | GET | `/v1/reservations/{id}` | — | 200 `{...}` | Get reservation |
 | DELETE | `/v1/reservations/{id}` | — | 204 | Cancel reservation |
 
@@ -343,21 +356,22 @@ All routes are prefixed with `/v1`. Authentication uses `Authorization: Bearer <
 
 | Method | Path | Response | Description |
 |--------|------|----------|-------------|
-| GET | `/v1/orders` | 200 `[{...}]` | My confirmed orders |
+| GET | `/v1/orders` | 200 `{"orders":[...],"next_cursor":{...}\|null}` | My orders (keyset paginated) |
+| POST | `/v1/orders/{id}/refund` | 202 / 502 | Request a refund; settled asynchronously by the `charge.refunded` webhook |
 
 ### User Profile (user auth)
 
 | Method | Path | Response | Description |
 |--------|------|----------|-------------|
-| GET | `/v1/users/me` | 200 `{id,email,role,active_reservations:[...],orders:[...]}` | My profile |
+| GET | `/v1/users/me` | 200 `{id,email,role,reservations:[...],orders:[...]}` | My profile |
 
 ### Admin (admin auth)
 
 | Method | Path | Response | Description |
 |--------|------|----------|-------------|
-| GET | `/v1/admin/users` | 200 `[{...}]` | List all users |
-| POST | `/v1/users/{id}/ban` | 200 | Ban user (also revokes their refresh tokens, R-26) |
-| DELETE | `/v1/users/{id}/ban` | 200 | Unban user |
+| GET | `/v1/admin/users` | 200 `{"total":N,"users":[...]}` | List all users (`?limit=&offset=`) |
+| POST | `/v1/users/{id}/ban` | 204 | Ban user (also revokes their refresh tokens, R-26) |
+| DELETE | `/v1/users/{id}/ban` | 204 | Unban user |
 | POST | `/v1/users/{id}/role` | 204 | Promote/demote user (`{"role":"admin"\|"user"}`); demotion revokes refresh tokens (R-26) |
 
 ### Notable Status Codes
@@ -365,12 +379,14 @@ All routes are prefixed with `/v1`. Authentication uses `Authorization: Bearer <
 | Code | Meaning | Trigger |
 |------|---------|---------|
 | 201 | Created | Reservation or activity created |
-| 204 | No Content | Reservation cancelled |
+| 202 | Accepted | Refund requested; settled by the `charge.refunded` webhook |
+| 204 | No Content | Reservation cancelled; user banned/unbanned; role changed |
 | 408 | Request Timeout | Request budget (`REQUEST_TIMEOUT`) exhausted while waiting in queue |
 | 409 | Conflict | Sold out, duplicate reservation, or already ordered |
 | 410 | Gone | Reservation expired or already cancelled |
 | 429 | Too Many Requests | Queue at `QUEUE_SIZE` capacity or rate limited |
-| 503 | Service Unavailable | DB or Redis unreachable (readyz only) |
+| 502 | Bad Gateway | Payment provider call failed (checkout / refund) |
+| 503 | Service Unavailable | DB or Redis unreachable (`/readyz`); also `POST /v1/reservations` after the queue closes during graceful shutdown |
 
 ---
 
@@ -380,11 +396,13 @@ All routes are prefixed with `/v1`. Authentication uses `Authorization: Bearer <
 
 | Table | Key Columns | Purpose |
 |-------|-------------|---------|
-| `activities`   | `id`, `name` | Event metadata |
-| `ticket_stock` | `activity_id` (FK), `total_quantity`, `confirmed_quantity`, `active_reservations` | Inventory (1:1 with activities) |
+| `activities`   | `id`, `name`, `max_tickets_per_user` | Event metadata (no pricing or stock columns — both moved to tiers) |
+| `ticket_tiers` | `id`, `activity_id` (FK), `name`, `price_cents`, `currency` | Ticket tiers of an activity |
+| `ticket_stock` | **PK `(activity_id, tier_id)`**, `total_quantity`, `confirmed_quantity`, `active_reservations` | Inventory — **one row per tier**, not per activity |
 | `users` | `id UUID`, `email`, `password` (bcrypt), `role`, `status` | Accounts |
-| `reservations` | `id UUID`, `activity_id`, `user_id`, `status`, `expires_at` | Booking lease |
-| `orders` | `id`, `activity_id`, `user_id`, `reservation_id` | Confirmed tickets |
+| `reservations` | `id UUID`, `activity_id`, `tier_id`, `quantity`, `user_id`, `status`, `expires_at` | Booking lease |
+| `orders` | `id`, `activity_id`, `tier_id`, `quantity`, `user_id`, `reservation_id` (UNIQUE), `idempotency_key` (UNIQUE) | Confirmed tickets |
+| `user_activity_ticket_counts` | `user_id`, `activity_id`, count | Enforces `max_tickets_per_user` |
 
 **Reservation lifecycle states:** `active` → `confirmed` | `expired` | `cancelled`
 
@@ -523,19 +541,24 @@ in section 12.
 
 ### Useful Queries
 
+A `ticket_stock` row is one **tier**, keyed by `(activity_id, tier_id)`. Every query
+below carries `tier_id` for that reason — an `activity_id`-only predicate silently
+spans every tier of the activity.
+
 Check inventory state:
 ```sql
-SELECT a.id, a.name,
+SELECT a.id, a.name, t.id AS tier_id, t.name AS tier_name,
        ts.total_quantity, ts.confirmed_quantity, ts.active_reservations,
        ts.total_quantity - ts.confirmed_quantity - ts.active_reservations AS remaining
 FROM activities a
 JOIN ticket_stock ts ON ts.activity_id = a.id
-ORDER BY a.id;
+JOIN ticket_tiers t  ON t.id = ts.tier_id
+ORDER BY a.id, t.id;
 ```
 
 Check active reservations with expiry:
 ```sql
-SELECT r.id, r.activity_id, u.email, r.status, r.expires_at,
+SELECT r.id, r.activity_id, r.tier_id, r.quantity, u.email, r.status, r.expires_at,
        r.expires_at - now() AS ttl_remaining
 FROM reservations r
 JOIN users u ON u.id = r.user_id
@@ -543,22 +566,17 @@ WHERE r.status = 'active'
 ORDER BY r.expires_at;
 ```
 
-Manually reconcile counter drift:
-```sql
-UPDATE ticket_stock
-SET active_reservations = (
-    SELECT COUNT(*) FROM reservations r
-    WHERE r.activity_id = ticket_stock.activity_id AND r.status = 'active'
-)
-WHERE activity_id = <activity_id>;
-```
+Manually reconcile counter drift: use the per-tier `SUM(quantity)` statement in
+[Counter Drift](#counter-drift--counter_drift_reconcile_total--0) (section 12), one
+tier at a time. Do **not** write an `activity_id`-only `UPDATE` with `COUNT(*)` — that
+is the pre-R-31 shape and it corrupts every tier of the activity.
 
 Count expired-but-unprocessed reservations (cleanup backlog):
 ```sql
-SELECT activity_id, COUNT(*) AS backlog
+SELECT activity_id, tier_id, COUNT(*) AS backlog, SUM(quantity) AS units
 FROM reservations
 WHERE status = 'active' AND expires_at <= now()
-GROUP BY activity_id;
+GROUP BY activity_id, tier_id;
 ```
 
 ---
@@ -862,10 +880,10 @@ TEST_REDIS_URL=localhost:6379 \
 
 ```bash
 # Smoke test (1 VU, quick validation)
-docker compose --profile loadtest run --rm k6 run /scripts/smoke.js
+docker compose --profile loadtest run --rm k6 run /loadtest/smoke.js
 
 # Load test (up to 1,333 VUs)
-docker compose --profile loadtest run --rm k6 run /scripts/load.js
+docker compose --profile loadtest run --rm k6 run /loadtest/load.js
 ```
 
 ### CI Pipeline
@@ -918,12 +936,19 @@ Two standalone workflows also run outside `ci.yml` (R-30):
 
 **Symptom:** `reservation_create_total{result="sold_out"}` > 0 or HTTP 409 responses.
 
-**Cause:** `active_reservations + confirmed_quantity >= total_quantity` in `ticket_stock` for the requested activity.
+**Cause:** `active_reservations + confirmed_quantity >= total_quantity` in `ticket_stock` for the requested **tier** (stock is per `(activity_id, tier_id)`, not per activity).
 
 **Resolution:**
 - Expected behavior when inventory is exhausted
-- To add tickets: `UPDATE ticket_stock SET total_quantity = <new_total> WHERE activity_id = <id>;`
-- Ensure new total is ≥ existing `confirmed_quantity`
+- To add tickets, pin both key columns — an `activity_id`-only predicate rewrites
+  every tier of the activity to the same total:
+  ```sql
+  UPDATE ticket_stock
+  SET total_quantity = <new_total>
+  WHERE activity_id = <activity_id> AND tier_id = <tier_id>;
+  ```
+- Ensure new total is ≥ existing `confirmed_quantity + active_reservations`, or
+  `chk_ts_active_plus_confirmed_le_total` rejects the update
 
 ---
 

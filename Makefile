@@ -7,7 +7,13 @@ TEST_REDIS_URL ?=
 # Extra go test flags injected by CI (e.g. -coverprofile=...).
 GOTEST_FLAGS ?=
 
-.PHONY: test test-integration test-e2e test-all lint migrate-test db-certs
+.PHONY: up test test-integration test-e2e test-all lint migrate-test db-certs
+
+# Quick Start steps 2+3 in one. db-certs is idempotent, so this is safe to
+# re-run and makes it impossible to start the stack before the Postgres TLS
+# cert exists — which used to leave the pgdata volume permanently broken.
+up: db-certs
+	docker compose up -d
 
 # Unit tests: no external services; DB/Redis-gated tests self-skip.
 # Env vars are force-cleared so the result is deterministic regardless of shell env.
@@ -45,8 +51,8 @@ db-certs:
 # --- Kubernetes (R-20): local kind cluster deploy/verify workflow ---
 KIND_CLUSTER_NAME ?= ticket-system
 K8S_NAMESPACE     ?= ticket-system
-# Overlay to build/apply. overlays/prod is aspirational (no git remote is
-# configured in this repo, so no image has ever been pushed to ghcr.io).
+# Overlay to build/apply. overlays/prod is aspirational: images are published to
+# ghcr.io by CI, but no production cluster has ever consumed them.
 K8S_OVERLAY       ?= deploy/k8s/overlays/dev
 IMAGE_TAG         ?= ticket-system:local
 MIGRATE_TIMEOUT   ?= 120s
@@ -135,13 +141,16 @@ k8s-smoke:
 	sleep 2; \
 	BASE_URL=http://localhost:18080 k6 run loadtest/smoke.js
 
+# k8s-secrets-check runs first on purpose: it is the one step that depends on a
+# hand-created file, and everything after it (cluster create, cert-manager
+# install, image build) costs minutes before the missing file would surface.
 k8s-dev-up:
+	$(MAKE) k8s-secrets-check
 	$(MAKE) k8s-dev-deps-up
 	$(MAKE) k8s-cluster-up
 	$(MAKE) k8s-cert-manager-install
 	$(MAKE) k8s-cert-issuer-apply
 	$(MAKE) k8s-image-load
-	$(MAKE) k8s-secrets-check
 	$(MAKE) k8s-migrate
 	$(MAKE) k8s-deploy
 	$(MAKE) k8s-cert-check

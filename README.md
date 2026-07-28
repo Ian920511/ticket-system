@@ -19,9 +19,11 @@ clean "sold out", and zero 5xx / timeouts / hung requests.** Re-run as a 30,000-
 After every run, SQL confirms the stock counter equals the actual reservation rows and there are
 zero invariant violations. *(see `docs/experiments.md` → "Sellout at Scale", 2026-07-14)*
 
-**See it for yourself in ~30 seconds:** with the stack running (`docker compose up -d`), run
-`make demo-sellout` — it fires a concurrent reservation burst at a fresh small-stock tier and
-prints the SQL proof that exactly the stock sells and zero overselling occurs.
+**See it for yourself in ~30 seconds:** complete [Quick Start](#quick-start) (two steps — the
+stack refuses to start before you do), then run `make demo-sellout`. It fires a concurrent
+reservation burst at a fresh small-stock tier and prints the SQL proof that exactly the stock
+sells and zero overselling occurs. It spends 9 of the 10 requests in the per-IP `auth` bucket,
+so run it as your *first* API call after startup — otherwise wait a minute for the window to roll.
 
 **And the limit of that claim:** sell throughput is capped by a *global* admission window
 (`W = 8`), so adding replicas does not raise it — ~480 reservations/s is the ceiling, by design,
@@ -32,8 +34,9 @@ If you only read three things, read these:
 
 1. **The atomic sell decision.** Availability check and reservation increment happen in a single
    SQL statement — a conditional `UPDATE ticket_stock SET active_reservations = active_reservations + n
-   WHERE (total_quantity - confirmed_quantity - active_reservations) >= n`. Zero rows affected means
-   sold out, not a system error. → [`internal/repository/reservation_repo.go`](internal/repository/reservation_repo.go)
+   WHERE activity_id = $1 AND tier_id = $2 AND (total_quantity - confirmed_quantity - active_reservations) >= n`.
+   Both key columns are pinned because a `ticket_stock` row is one *tier*, not one activity. Zero
+   rows affected means sold out, not a system error. → [`internal/repository/reservation_repo.go`](internal/repository/reservation_repo.go)
 
 2. **The database physically cannot oversell — even if the app logic is wrong.** A
    `CHECK (active_reservations + confirmed_quantity <= total_quantity)` constraint on `ticket_stock`
@@ -48,7 +51,7 @@ If you only read three things, read these:
    `TestCreateReservation_ConcurrentBlockedUpdate_NoStaleAvailabilityCheck` in
    [`internal/repository/reservation_repo_test.go`](internal/repository/reservation_repo_test.go)
 
-Want more? [Architecture](#system-architecture) · [Run it in 3 steps](#quick-start) ·
+Want more? [Architecture](#system-architecture) · [Run it in 2 steps](#quick-start) ·
 [Testing](#testing). Full engineering narrative lives in `docs/decisions.md` (30 ADRs).
 
 ---
@@ -131,7 +134,8 @@ POST /v1/reservations
         ▼
  CreateReservation (DB)
   ├── Conditional UPDATE on ticket_stock (atomic availability check)
-  ├── Check: total_quantity - confirmed_quantity - active > 0
+  │   WHERE activity_id = $1 AND tier_id = $2
+  │     AND (total_quantity - confirmed_quantity - active_reservations) >= $3
   ├── Increment ticket_stock.active_reservations
   └── Insert reservation (status=active, TTL=30s)
         │
@@ -148,9 +152,12 @@ POST /v1/reservations/{id}/confirm    DELETE /v1/reservations/{id}
   ├── Check status=active AND          ├── Check status=active AND owner
   │   expires_at > now()               ├── Set reservation status=cancelled
   ├── Conditional UPDATE ticket_stock   └── Decrement ticket_stock
-  │   SET confirmed_quantity += 1,          .active_reservations
-  │       active_reservations -= 1          204 (slot released immediately)
-  │   WHERE active_reservations > 0
+  │   SET confirmed_quantity  += $3,        .active_reservations
+  │       active_reservations -= $3         204 (slot released immediately)
+  │   WHERE activity_id = $1
+  │     AND tier_id = $2
+  │     AND confirmed_quantity + $3 <= total_quantity
+  │     AND active_reservations >= $3
   │   ├── 0 rows affected →
   │   │   ErrActiveReservationsDrift (500)
   │   └── 1 row affected → continue
@@ -231,9 +238,20 @@ reservations stop. Full reasoning in `docs/decisions.md` (Decision 26, 2026-07-2
 
 ### Prerequisites
 
-- Docker + Docker Compose
+Needed to run the stack:
+
+- Docker + Docker Compose (v2.24+, for `env_file` with `required: false`)
+- `make`, `curl`, `openssl` — used from step 1 onward
 - `jq` (used by the curl examples below)
-- Go 1.26+ (only needed for seeding demo data and running tests)
+
+Needed for the optional sections:
+
+| Tool | Needed for |
+|------|-----------|
+| Go **1.26.5+** (matching `go.mod`; earlier 1.26.x will refuse to build) | seeding demo data, `make test*` |
+| [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/) | the load tests run natively (`k6 run loadtest/hotspot.js`); the smoke/load tests can use the containerized `k6` compose service instead |
+| `kubectl` + [kind](https://kind.sigs.k8s.io/) | the `make k8s-*` targets in [Deployment](#deployment) |
+| [goose](https://github.com/pressly/goose) CLI | `make migrate-test` only — the test suites apply migrations themselves via embedded goose, so this is not needed to run tests |
 
 ### 1. Create `.env` and set real secrets
 
@@ -251,29 +269,24 @@ least 32 characters; startup exits otherwise):
 | `JWT_SECRET` | output of `openssl rand -hex 32` |
 | `PAYMENT_WEBHOOK_SECRET` | output of `openssl rand -hex 32` |
 
-### 2. Generate the Postgres TLS certificate
-
-The `postgres` service runs with `ssl=on`; the self-signed cert/key it needs
-are gitignored and must be generated once:
+### 2. Generate the TLS cert and start all services
 
 ```bash
-make db-certs
+make up
 ```
 
-### 3. Start All Services
+Equivalent to `make db-certs && docker compose up -d`. The `postgres` service
+runs with `ssl=on` and needs a self-signed cert/key that is gitignored;
+`make db-certs` generates it and is idempotent, so `make up` is safe to re-run.
 
-```bash
-docker compose up -d
-```
+The first run builds the API image (takes a few minutes). This starts: `api` (8080), `postgres` (5432), `redis` (6379), `jaeger` (16686), plus the test database `postgres-test` (5433) and a one-shot `migrate-test` job that migrates it and then exits — `Exited (0)` for `ticket-migrate-test` in `docker compose ps` is the expected steady state, not a failure.
 
-The first run builds the API image (takes a few minutes). This starts: `api` (8080), `postgres` (5432), `redis` (6379), `jaeger` (16686), plus the test database `postgres-test` (5433) and a one-shot `migrate-test` job that migrates it.
-
-> **If you ran `docker compose up` before completing steps 1–2**, reset the
-> half-initialized database volume before retrying: `docker compose down -v`.
-> A cluster initialized without a password (or interrupted by the missing TLS
-> cert) is left without the `ticketdb` database, and the API then crash-loops
-> on `FATAL: database "ticketdb" does not exist` even though `postgres` reports
-> healthy.
+> Compose refuses to start if `POSTGRES_PASSWORD`, `JWT_SECRET`, or
+> `PAYMENT_WEBHOOK_SECRET` is unset, and names the missing one. This is
+> deliberate: an empty password lets Postgres initialize a cluster *without*
+> the `ticketdb` database, after which `pg_isready` reports healthy while the
+> API crash-loops on `FATAL: database "ticketdb" does not exist`. If you hit
+> that state from an older checkout, reset the volume with `docker compose down -v`.
 
 Note: the initial migration used to seed a `demo activity` row; migration `20260713060258` removes it automatically (skipped if the row has ever been referenced).
 
@@ -363,6 +376,12 @@ make k8s-smoke     # port-forward + k6 run loadtest/smoke.js against it
 make k8s-dev-down  # tear down the kind cluster
 ```
 
+`make k8s-smoke` runs the same `loadtest/smoke.js` as the [k6 section](#k6-load-tests), so it
+needs the same load-test admin account seeded first — the dev overlay points at this repo's own
+compose Postgres, so seeding it once covers both. Run the `loadtest/seed/main.go` command from
+[Smoke Test](#smoke-test--quick-sanity-check-1-vu-30s) before `make k8s-smoke`, or its `setup()`
+aborts with `Admin login failed`.
+
 `make k8s-dev-up` runs 2 replicas behind a PodDisruptionBudget — killing one pod (`make k8s-kill-pod`)
 or a rolling restart (`kubectl rollout restart deployment/ticket-api -n ticket-system`) should never
 produce a failed request; this is exactly what R-20's acceptance criteria verify.
@@ -390,7 +409,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | POST | `/v1/register` | — | Register new user |
 | POST | `/v1/login` | — | Login, returns access + refresh tokens |
 | POST | `/v1/refresh` | — | Rotate refresh token, returns a new token pair |
-| POST | `/v1/logout` | User | Revoke the presented refresh token |
+| POST | `/v1/logout` | Public | Revoke the presented refresh token (no Bearer token: the caller is identified by the `refresh_token` in the body, so logout still works after the access token expires) |
 | GET | `/v1/activities` | — | List activities (keyset-paginated, `?limit=&after_id=`, default 20, max 100; response carries `next_cursor`) |
 | GET | `/v1/activities/{id}` | — | Get activity details |
 | POST | `/v1/payments/webhook` | — (HMAC-signed) | Payment provider callback; idempotent on `provider_payment_id` |
@@ -403,7 +422,7 @@ Authentication: `Authorization: Bearer <jwt>`
 | GET | `/v1/orders` | User | My orders (keyset-paginated, `?limit=&after_created_at=&after_id=`, default 20, max 100; response carries `next_cursor`) |
 | POST | `/v1/orders/{id}/refund` | User | Request a refund for a paid order (202; completed by the `charge.refunded` webhook) |
 | POST | `/v1/activities` | Admin | Create activity |
-| PUT | `/v1/activities/{id}` | Admin | Update activity (name, total_quantity, price_cents, currency) |
+| PUT | `/v1/activities/{id}` | Admin | Update activity metadata (`name`, `max_tickets_per_user`) — pricing and capacity live on tiers, see the tier endpoint below |
 | POST | `/v1/activities/{id}/tiers` | Admin | Add a ticket tier to an activity |
 | PUT | `/v1/activities/{id}/tiers/{tierId}` | Admin | Update a tier (name, total_tickets, price_cents, currency) |
 | GET | `/v1/admin/users` | Admin | List all users (paginated, `?limit=&offset=`, default 20, max 100) |
@@ -417,7 +436,8 @@ Authentication: `Authorization: Bearer <jwt>`
 |------|---------|
 | 200 | Success (confirm, GET endpoints) |
 | 201 | Reservation / resource created successfully |
-| 204 | Reservation cancelled successfully |
+| 202 | Refund accepted — settled asynchronously by the `charge.refunded` webhook |
+| 204 | No content: reservation cancelled, user banned/unbanned, role changed |
 | 400 | Invalid input (UUID parse failure, validation error) |
 | 401 | Missing or invalid JWT token |
 | 403 | Banned user / resource owned by another user / non-admin on admin route |
@@ -428,7 +448,8 @@ Authentication: `Authorization: Bearer <jwt>`
 | 413 | Request body exceeds `MAX_BODY_BYTES` (default 1 MB) |
 | 429 | Queue full / rate limited / retry limit exceeded |
 | 500 | System error; also returned when counter drift (`ErrActiveReservationsDrift`) is detected during confirm |
-| 503 | `/readyz` — DB or Redis unavailable |
+| 502 | Payment provider call failed (checkout / refund) |
+| 503 | `/readyz` — DB or Redis unavailable; also `POST /v1/reservations` once the queue is closed during graceful shutdown |
 
 ---
 
@@ -448,25 +469,20 @@ make test
 ### Integration Tests (requires PostgreSQL; Redis optional)
 
 Covers the repository, queue, and service packages. Uses the `postgres-test`
-container (port 5433, in-memory tmpfs for speed):
+container (port 5433, in-memory tmpfs for speed) — `make up` already started it,
+so this needs no extra setup:
 
 ```bash
-docker compose up -d postgres-test
-
 make test-integration
 
 # Include the real-Redis queue cases (skipped when TEST_REDIS_URL is unset):
 TEST_REDIS_URL=localhost:6379 make test-integration
 ```
 
-> The `postgres-test` container is initialized with `POSTGRES_PASSWORD` from
-> your `.env`, while the Makefile's default `TEST_DATABASE_URL` assumes the
-> password `ticket`. If your password differs, pass the DSN explicitly:
->
-> ```bash
-> TEST_DATABASE_URL="postgres://ticket:<your POSTGRES_PASSWORD>@localhost:5433/ticketdb_test?sslmode=disable" \
->   make test-integration   # same override applies to make test-all / test-e2e
-> ```
+> `postgres-test` is pinned to the credentials `ticket:ticket` regardless of the
+> `POSTGRES_PASSWORD` you chose in step 1 — it is a disposable tmpfs database and
+> CI uses the same fixed DSN. That is why the Makefile's default
+> `TEST_DATABASE_URL` works unmodified.
 
 > Schema setup is automatic: the repository/service/e2e `TestMain`s apply the
 > real goose migrations (embedded via `migrations/embed.go`, idempotent), so a
@@ -563,6 +579,11 @@ k6 run loadtest/hotspot.js
 MODE=sellout POOL=400 TOTAL_TICKETS=200 k6 run loadtest/hotspot.js
 ```
 
+> Both prerequisites from [Smoke Test](#smoke-test--quick-sanity-check-1-vu-30s) apply here too,
+> and `setup()` throws rather than degrades if either is missing: it logs in as the load-test
+> admin to create the hot activity, then registers `POOL` users in a tight loop — with rate
+> limiting on, registration #11 gets a 429 and the run aborts with `setup register failed (429)`.
+
 #### Dual-replica runs
 
 `docker-compose.dual.yml` adds a second API replica (8081/9091) sharing the same Postgres and
@@ -618,9 +639,9 @@ Metrics are served on a separate port from the API to prevent scraping from skew
 | `queue_depth` | Gauge | Tokens currently waiting in queue |
 | `queue_enqueue_total` | Counter | Enqueue results: `success`/`queue_full`/`closed` |
 | `queue_wait_duration_seconds` | Histogram | Time from enqueue to WaitTurn |
-| `reservation_create_total` | Counter | Create outcomes: success/sold_out/timeout/error |
+| `reservation_create_total` | Counter | Create outcomes: `success`/`sold_out`/`queue_full`/`queue_closed`/`queue_timeout`/`already_in_queue`/`already_purchased`/`purchase_limit_exceeded`/`error` |
 | `reservation_confirm_total` | Counter | Confirm outcomes: success/expired/drift/error |
-| `reservation_cancel_total` | Counter | Cancel outcomes: success/already_confirmed/expired/error |
+| `reservation_cancel_total` | Counter | Cancel outcomes: `success`/`already_cancelled`/`already_confirmed`/`expired`/`error` |
 | `reservation_expired_total` | Counter | Cumulative expirations from cleanup |
 | `checkout_total` | Counter | Checkout attempts by result |
 | `refund_total` | Counter | Refund initiation attempts by result |
@@ -742,6 +763,19 @@ This creates: `admin@ticket.test` / `Admin123!` (admin), `user1-3@ticket.test` /
 | `DB_CONN_MAX_LIFETIME` | `30m` | Connection max lifetime |
 | `DB_CONN_MAX_IDLE_TIME` | `5m` | How long a connection may sit idle before being closed |
 
+These three are read by `docker-compose.yml`, not by the Go binary — they
+initialize the `postgres` container and must stay consistent with the
+`DATABASE_URL` you use from the host:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `POSTGRES_USER` | `ticket` | Role the `postgres` container is initialized with |
+| `POSTGRES_PASSWORD` | *(required)* | Password for that role; compose refuses to start if unset |
+| `POSTGRES_DB` | `ticketdb` | Database the `postgres` container is initialized with |
+
+`postgres-test` (5433) is deliberately **not** governed by these — it is pinned
+to `ticket:ticket` so the Makefile's default `TEST_DATABASE_URL` always works.
+
 ### Redis
 
 Redis sits on the queue and rate-limit hot paths, so the client uses explicit
@@ -809,7 +843,7 @@ Four independent Redis-backed (Lua-script atomic) fixed-window buckets, each wit
 
 - **`auth`** (per-IP): `POST /v1/register`, `POST /v1/login`, `POST /v1/refresh`.
 - **`public`** (per-IP): the unauthenticated read routes `GET /v1/activities` and `GET /v1/activities/{id}` — IP-keyed because there is no user identity before `RequireAuth`, and namespaced separately so browsing never eats the `auth` bucket's login allowance. Shares `RATE_LIMIT_REQUESTS`/`RATE_LIMIT_WINDOW` with `auth`/`default`.
-- **`default`** (per authenticated user ID): `GET /v1/users/me`, `GET /v1/reservations/{id}`, `GET /v1/orders`, `POST /v1/reservations/{id}/confirm`, `POST /v1/reservations/{id}/checkout`, `DELETE /v1/reservations/{id}`, `POST /v1/orders/{id}/refund`, and the admin-only routes (`POST /v1/activities`, `PUT /v1/activities/{id}`, `GET /v1/admin/users`, `POST /v1/users/{id}/role`, `POST`/`DELETE /v1/users/{id}/ban`).
+- **`default`** (per authenticated user ID): `GET /v1/users/me`, `GET /v1/reservations/{id}`, `GET /v1/orders`, `POST /v1/reservations/{id}/confirm`, `POST /v1/reservations/{id}/checkout`, `DELETE /v1/reservations/{id}`, `POST /v1/orders/{id}/refund`, and the admin-only routes (`POST /v1/activities`, `PUT /v1/activities/{id}`, `POST /v1/activities/{id}/tiers`, `PUT /v1/activities/{id}/tiers/{tierId}`, `GET /v1/admin/users`, `POST /v1/users/{id}/role`, `POST`/`DELETE /v1/users/{id}/ban`).
 - **`reservation`** (per authenticated user ID): `POST /v1/reservations` only — sized more generously than `default` since it's the only route that interacts with the admission queue, and a saturated sale legitimately drives a higher per-user retry rate (limit co-designed with queue capacity).
 
 | Variable | Default | Description |
@@ -844,7 +878,7 @@ Four independent Redis-backed (Lua-script atomic) fixed-window buckets, each wit
 | `METRICS_ADDR` | `:9090` | Prometheus metrics listen address |
 | `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error` |
 | `LOG_FORMAT` | `json` | Log format: `json` or `text` |
-| `TRACING_ENABLED` | `false` | Enable OpenTelemetry tracing |
+| `TRACING_ENABLED` | `false` (code default; `.env.example` ships `true` because compose runs Jaeger) | Enable OpenTelemetry tracing |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `localhost:4317` | Jaeger OTLP/gRPC endpoint |
 | `OTEL_SERVICE_NAME` | `ticket-system` | Service name in traces |
 | `OTEL_SAMPLING_RATIO` | `1.0` | Trace sampling rate (0.0–1.0) |

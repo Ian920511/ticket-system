@@ -23,21 +23,27 @@ services:
         condition: service_healthy
       jaeger:
         condition: service_started
+    # Mirrors the `api` service in docker-compose.yml — the two replicas must
+    # run identical config or the 1-vs-2 comparison measures the config drift
+    # instead of the replica count.
+    env_file:
+      - path: .env
+        required: false
     environment:
-      DATABASE_URL: "postgres://${POSTGRES_USER:-ticket}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ticketdb}?sslmode=require"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-ticket}:${POSTGRES_PASSWORD:?not set — see README Quick Start step 1}@postgres:5432/${POSTGRES_DB:-ticketdb}?sslmode=require"
       DB_MAX_OPEN_CONNS: "${DB_MAX_OPEN_CONNS:-50}"
       DB_MAX_IDLE_CONNS: "${DB_MAX_IDLE_CONNS:-10}"
       DB_CONN_MAX_LIFETIME: "${DB_CONN_MAX_LIFETIME:-30m}"
       DB_CONN_MAX_IDLE_TIME: "${DB_CONN_MAX_IDLE_TIME:-5m}"
       REDIS_URL: "redis:6379"
-      TRACING_ENABLED: "true"
+      TRACING_ENABLED: "${TRACING_ENABLED:-true}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger:4317"
       OTEL_SERVICE_NAME: "ticket-system"
       OTEL_SAMPLING_RATIO: "1.0"
-      JWT_SECRET: "${JWT_SECRET}"
-      JWT_EXPIRY: "${JWT_EXPIRY:-24h}"
+      JWT_SECRET: "${JWT_SECRET:?not set — see README Quick Start step 1}"
+      JWT_EXPIRY: "${JWT_EXPIRY:-15m}"
       AUTH_STATUS_CACHE_TTL: "${AUTH_STATUS_CACHE_TTL:-30s}"
-      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET}"
+      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:?not set — see README Quick Start step 1}"
       RATE_LIMIT_ENABLED: "${RATE_LIMIT_ENABLED:-true}"
       RATE_LIMIT_REQUESTS: "${RATE_LIMIT_REQUESTS:-10}"
       RATE_LIMIT_WINDOW: "${RATE_LIMIT_WINDOW:-1m}"
@@ -48,6 +54,8 @@ services:
       QUEUE_ADMISSION_WINDOW: "${QUEUE_ADMISSION_WINDOW:-8}"
       QUEUE_WAIT_LEASE_TTL: "${QUEUE_WAIT_LEASE_TTL:-6s}"
       QUEUE_PROCESSING_SLOT_TTL: "${QUEUE_PROCESSING_SLOT_TTL:-10s}"
+      REQUEST_TIMEOUT: "${REQUEST_TIMEOUT:-10s}"
+      RESERVATION_TTL: "${RESERVATION_TTL:-30s}"
     ports:
       - "8081:8080"
       - "9091:9090"

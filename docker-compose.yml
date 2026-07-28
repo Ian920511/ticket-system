@@ -9,21 +9,34 @@ services:
         condition: service_healthy
       jaeger:
         condition: service_started
+    # The api container reads ~60 env vars (internal/config/config.go); the
+    # `environment:` block below only covers the ones compose must rewrite for
+    # the container network. env_file makes every other .env knob (LOG_FORMAT,
+    # CORS_*, CLEANUP_*, STOCK_CACHE_*, ...) actually take effect — without it
+    # they were silently inert. `environment:` still wins over env_file, so the
+    # container-network overrides below are unaffected.
+    #
+    # required: false — .github/workflows/loadtest.yml starts this stack from
+    # job-level env vars with no .env file on disk.
+    env_file:
+      - path: .env
+        required: false
     environment:
-      DATABASE_URL: "postgres://${POSTGRES_USER:-ticket}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ticketdb}?sslmode=require"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-ticket}:${POSTGRES_PASSWORD:?not set — run 'cp .env.example .env' and fill in POSTGRES_PASSWORD, JWT_SECRET, PAYMENT_WEBHOOK_SECRET (README Quick Start step 1)}@postgres:5432/${POSTGRES_DB:-ticketdb}?sslmode=require"
       DB_MAX_OPEN_CONNS: "${DB_MAX_OPEN_CONNS:-50}"
       DB_MAX_IDLE_CONNS: "${DB_MAX_IDLE_CONNS:-10}"
       DB_CONN_MAX_LIFETIME: "${DB_CONN_MAX_LIFETIME:-30m}"
       DB_CONN_MAX_IDLE_TIME: "${DB_CONN_MAX_IDLE_TIME:-5m}"
       REDIS_URL: "redis:6379"
-      TRACING_ENABLED: "true"
+      # Defaults on because compose brings up jaeger; still overridable via .env.
+      TRACING_ENABLED: "${TRACING_ENABLED:-true}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger:4317"
       OTEL_SERVICE_NAME: "ticket-system"
       OTEL_SAMPLING_RATIO: "1.0"
-      JWT_SECRET: "${JWT_SECRET}"
+      JWT_SECRET: "${JWT_SECRET:?not set — must be >= 32 chars, e.g. openssl rand -hex 32 (README Quick Start step 1)}"
       JWT_EXPIRY: "${JWT_EXPIRY:-15m}"
       AUTH_STATUS_CACHE_TTL: "${AUTH_STATUS_CACHE_TTL:-30s}"
-      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET}"
+      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:?not set — must be >= 32 chars, e.g. openssl rand -hex 32 (README Quick Start step 1)}"
       RATE_LIMIT_ENABLED: "${RATE_LIMIT_ENABLED:-true}"
       RATE_LIMIT_REQUESTS: "${RATE_LIMIT_REQUESTS:-10}"
       RATE_LIMIT_WINDOW: "${RATE_LIMIT_WINDOW:-1m}"
@@ -52,7 +65,11 @@ services:
     container_name: ticket-postgres
     environment:
       POSTGRES_USER: "${POSTGRES_USER:-ticket}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      # `:?` on purpose: an empty password lets initdb abort *after* creating
+      # PGDATA but *before* creating the database, which permanently poisons the
+      # pgdata volume while pg_isready still reports healthy. Failing before the
+      # container starts is the only way to keep that from happening.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?not set — run 'cp .env.example .env' and fill in POSTGRES_PASSWORD, JWT_SECRET, PAYMENT_WEBHOOK_SECRET (README Quick Start step 1)}"
       POSTGRES_DB: "${POSTGRES_DB:-ticketdb}"
     ports:
       - "5432:5432"
@@ -66,7 +83,9 @@ services:
     # on the client side, so a self-signed cert is sufficient.
     command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/etc/postgresql-certs/server.crt", "-c", "ssl_key_file=/etc/postgresql-certs/server.key"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ticket -d ticketdb"]
+      # Must track POSTGRES_USER/POSTGRES_DB above — hardcoding them means a
+      # customized user never passes the check and `api` never starts.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ticket} -d ${POSTGRES_DB:-ticketdb}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -80,15 +99,20 @@ services:
         condition: service_healthy
     environment:
       GOOSE_DRIVER: postgres
-      GOOSE_DBSTRING: "postgres://${POSTGRES_USER:-ticket}:${POSTGRES_PASSWORD}@postgres-test:5432/ticketdb_test?sslmode=disable"
+      GOOSE_DBSTRING: "postgres://ticket:ticket@postgres-test:5432/ticketdb_test?sslmode=disable"
     restart: "no"
 
   postgres-test:
     image: postgres:16
     container_name: ticket-postgres-test
+    # Credentials are deliberately fixed, NOT taken from .env: this is the
+    # disposable tmpfs test database, and Makefile / .env.example / CLAUDE.md /
+    # .github/workflows/ci.yml all hardcode the same ticket:ticket DSN. Wiring
+    # it to POSTGRES_PASSWORD meant `make test-integration` failed auth for
+    # anyone who chose their own password in step 1 of the Quick Start.
     environment:
-      POSTGRES_USER: "${POSTGRES_USER:-ticket}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      POSTGRES_USER: ticket
+      POSTGRES_PASSWORD: ticket
       POSTGRES_DB: ticketdb_test
     ports:
       - "5433:5432"

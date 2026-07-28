@@ -3,7 +3,7 @@
 // Prerequisites:
 //   - A reachable PostgreSQL database; TestMain applies the goose migrations.
 //   - Set TEST_DATABASE_URL before running, e.g.:
-//     TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5432/ticketdb_test?sslmode=disable
+//     TEST_DATABASE_URL=postgres://ticket:ticket@localhost:5433/ticketdb_test?sslmode=disable
 //
 // Run:
 //
